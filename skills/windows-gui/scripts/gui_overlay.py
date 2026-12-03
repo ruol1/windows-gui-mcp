@@ -320,7 +320,7 @@ def detect_ui_lang() -> str:
 
 
 def preferences_path() -> Path:
-    base = os.environ.get("AGENT_DESKTOP_HOME")
+    base = os.environ.get("AGENT_DESKTOP_HOME") or os.environ.get("PLUGIN_DATA")
     if base:
         p = Path(base)
     else:

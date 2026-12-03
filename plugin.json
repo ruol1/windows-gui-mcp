@@ -8,12 +8,21 @@
     "url": "https://github.com/ruol1"
   },
   "homepage": "https://github.com/ruol1/windows-gui-mcp",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/ruol1/windows-gui-mcp"
-  },
+  "repository": "https://github.com/ruol1/windows-gui-mcp",
+  "license": "MIT",
+  "keywords": [
+    "windows",
+    "gui",
+    "desktop",
+    "automation",
+    "ui-automation",
+    "ocr",
+    "win32",
+    "computer-use",
+    "mcp"
+  ],
   "logo": "assets/logo.png",
-  "description": "Full-featured Windows desktop automation (27 MCP tools): Codex-style capture-excluded macro-task HUD, smooth cursor glide, auto focus restore, minimal system tray daemon, Esc/mouse-override emergency stop fence, privacy-redacted action audit log, UIA accessibility tree, Set-of-Mark annotations, warm persistent WinRT OCR/UIA/OS worker, pure-PIL icon matching, full Win32 SendInput keyboard/mouse, rich clipboard, Windows 11 OS controls, and optional Chrome/Edge CDP hybrid bridge.",
+  "description": "Operate any Windows desktop app (27 MCP tools) with UIA, warm WinRT OCR, pure-PIL icon matching, single-turn macros, Esc takeover, and invisible HUD.",
   "suggestedPrompts": [
     "List currently open Windows apps and inspect the UI elements of a target window",
     "Capture a coordinate-ruled screenshot or use OCR and icon matching to operate a desktop app",

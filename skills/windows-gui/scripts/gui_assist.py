@@ -32,7 +32,22 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_DIR = SCRIPT_DIR.parent
 PLUGIN_ROOT = SKILL_DIR.parent.parent
-AGENT_DESKTOP_EXE = SKILL_DIR / "bin" / "agent-desktop.exe"
+def _resolve_agent_desktop_exe() -> Path:
+    env_exe = os.environ.get("AGENT_DESKTOP_EXE", "").strip()
+    if env_exe:
+        return Path(env_exe)
+    bundled = SKILL_DIR / "bin" / "agent-desktop.exe"
+    if bundled.is_file():
+        return bundled
+    plugin_data = os.environ.get("PLUGIN_DATA", "").strip()
+    if plugin_data:
+        data_exe = Path(plugin_data) / "bin" / "agent-desktop.exe"
+        if data_exe.is_file():
+            return data_exe
+    return bundled
+
+
+AGENT_DESKTOP_EXE = _resolve_agent_desktop_exe()
 WIN_OCR_PS1 = SCRIPT_DIR / "win_ocr.ps1"
 WIN_UIA_TEXT_PS1 = SCRIPT_DIR / "win_uia_text.ps1"
 TEMP_DIR = Path(tempfile.gettempdir()) / "agy_windows_gui"
@@ -105,7 +120,9 @@ if not os.environ.get("AGENT_DESKTOP_HOME"):
         _is_adm = bool(ctypes.WinDLL("shell32", use_last_error=True).IsUserAnAdmin())
     except Exception:
         _is_adm = False
-    _ad_home = PLUGIN_ROOT / "state" / ("elevated" if _is_adm else "standard")
+    _plugin_data = os.environ.get("PLUGIN_DATA", "").strip()
+    _state_base = Path(_plugin_data) if _plugin_data else (PLUGIN_ROOT / "state")
+    _ad_home = _state_base / ("elevated" if _is_adm else "standard")
     _harden_agent_desktop_home(_ad_home)
     os.environ["AGENT_DESKTOP_HOME"] = str(_ad_home)
 

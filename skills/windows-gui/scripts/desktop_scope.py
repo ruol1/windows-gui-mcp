@@ -273,9 +273,15 @@ def harden_private_dir_dacl(directory: Path) -> bool:
 
 
 def agent_desktop_state_dir(plugin_root: Path) -> Path:
-    """Isolate agent-desktop state root by token elevation and harden its DACL against untrusted inherited ACEs."""
+    """Isolate agent-desktop state root by token elevation and harden its DACL against untrusted inherited ACEs.
+
+    Prefers Antigravity's writable `PLUGIN_DATA` directory when provided so read-only
+    Marketplace/CLI installs never write runtime state inside `${PLUGIN_ROOT}`.
+    """
     bucket = "elevated" if is_elevated() else "standard"
-    state_dir = plugin_root / "state" / bucket
+    plugin_data = os.environ.get("PLUGIN_DATA", "").strip()
+    base_root = Path(plugin_data) if plugin_data else (plugin_root / "state")
+    state_dir = base_root / bucket
     harden_private_dir_dacl(state_dir)
     return state_dir
 

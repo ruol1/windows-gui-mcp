@@ -145,7 +145,7 @@ v2.0 已通过**零 UIA / 零文字 / 禁用粘贴 HTML5 `<canvas>` 地狱压测
 
 ![v2.0 实战压测与六类异构桌面栈验收矩阵](docs/images/eval_matrix.png)
 
-随时可运行零外部测试依赖的自动化回归套件（**33/33 测试约 13 秒全绿**，含 `WDA_EXCLUDEFROMCAPTURE` 多轮连续控屏会话 HUD 与看门狗、200ms 平滑光标滑行与落点停顿、焦点自动归还、中/英双语纯 Win32 系统托盘、隐私脱敏审计日志轮转、物理/注入 `Esc`/`double_esc`/`mouse_override` 钩子、CJK 自动节流、Worker 强杀自愈与内置 Mock RFC 6455 CDP 服务器）：
+随时可运行零外部测试依赖的自动化回归套件（**34/34 测试约 13 秒全绿**，含 Google Antigravity 插件 Schema 与 `PLUGIN_DATA` 严格合规校验、`WDA_EXCLUDEFROMCAPTURE` 多轮连续控屏会话 HUD 与看门狗、200ms 平滑光标滑行与落点停顿、焦点自动归还、中/英双语纯 Win32 系统托盘、隐私脱敏审计日志轮转、物理/注入 `Esc`/`double_esc`/`mouse_override` 钩子、CJK 自动节流、Worker 强杀自愈与内置 Mock RFC 6455 CDP 服务器）：
 
 ```powershell
 # 离线单元测试 + 集成测试 + Worker 强杀自愈 + Mock RFC 6455 CDP 验证

@@ -20,7 +20,7 @@ _MAX_BYTES = 1024 * 1024  # 1 MB before single-file rotation -> audit.1.jsonl
 
 
 def audit_log_path() -> Path:
-    base = os.environ.get("AGENT_DESKTOP_HOME")
+    base = os.environ.get("AGENT_DESKTOP_HOME") or os.environ.get("PLUGIN_DATA")
     if base:
         p = Path(base)
     else:

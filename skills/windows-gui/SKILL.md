@@ -1,22 +1,19 @@
 ---
 name: windows-gui
+license: MIT
+compatibility: Windows 10/11 (x64), Python 3.10+, mcp and Pillow
 description: >-
   Use the windows-gui MCP server (27 tools) to inspect and operate any Windows
-  desktop application (including elevated admin apps when running the HTTP
-  daemon), context menus, taskbar, system tray, notification center, OS controls
-  (volume, brightness, virtual desktops, keep-awake, processes, multi-monitor),
-  rich clipboard (text/image read & write/files/HTML/RTF), and optional local
-  Chrome/Edge CDP debugging ports. Features a Codex-style capture-excluded
-  macro-task HUD & click ripple (WDA_EXCLUDEFROMCAPTURE), smooth ease-out cursor
-  glide, automatic focus restore after idle, minimal system tray control in HTTP
-  daemon mode, privacy-redacted action audit log, hardware-level Esc /
-  double-Esc / mouse-override emergency stop with MCP pause fence (gui_control),
-  in-process helper execution, a persistent warm PowerShell JSON-RPC worker
-  (6-45x faster OCR/UIA/OS ops), fast Win32 GDI BitBlt screenshots with 4-edge
-  ruler, full Win32 SendInput keyboard and mouse engine, pure-PIL coarse-to-fine
-  icon matching (gui_find_image), pixel/cursor/caret probing (gui_inspect_point),
-  visual & OCR smart waits, 8-snapshot LRU ref caching, and high-speed gui_batch
-  macros.
+  desktop app (including elevated admin apps in HTTP daemon mode), menus,
+  taskbar, system tray, notifications, OS controls (volume, brightness, virtual
+  desktops, keep-awake, processes, monitors), rich clipboard (text/image/files/
+  HTML/RTF), and optional local Chrome/Edge CDP ports. Features a capture-
+  excluded macro-task HUD and click ripple (WDA_EXCLUDEFROMCAPTURE), smooth
+  cursor glide, auto focus restore, system tray control, redacted audit log,
+  hardware Esc/double-Esc/mouse-override emergency stop (gui_control), warm
+  WinRT OCR/UIA/OS worker (6-45x faster), GDI BitBlt screenshots with 4-edge
+  ruler, Win32 SendInput keyboard/mouse, pure-PIL icon matching, pixel/cursor/
+  caret probing, visual/OCR waits, 8-snapshot LRU caching, and gui_batch macros.
 ---
 
 # Windows desktop tools

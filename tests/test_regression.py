@@ -22,6 +22,7 @@ import json
 import os
 from pathlib import Path
 import py_compile
+import re
 import socket
 import struct
 import subprocess
@@ -1350,6 +1351,76 @@ class TestGroup8V22UXUpgrades(unittest.TestCase):
         self.assertEqual(gui_overlay.status()["cancel_mode"], "off")
         mgr._handle_menu_cmd(gui_tray.ID_ESC_SINGLE)
         self.assertEqual(gui_overlay.status()["cancel_mode"], "esc")
+
+    def test_antigravity_plugin_schema_and_plugin_data(self):
+        """Verify strict compliance with https://antigravity.google/schemas/v1/plugin.json and PLUGIN_DATA."""
+        manifest_path = PLUGIN_ROOT / "plugin.json"
+        self.assertTrue(manifest_path.is_file(), "plugin.json missing")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+        allowed_keys = {
+            "$schema", "name", "displayName", "description", "version", "disabled",
+            "logo", "suggestedPrompts", "skills", "author", "homepage",
+            "repository", "license", "keywords", "extensions",
+        }
+        unknown = set(manifest.keys()) - allowed_keys
+        self.assertFalse(unknown, f"Unknown plugin.json keys rejected by schema: {unknown}")
+
+        # Required & Marketplace fields
+        self.assertRegex(manifest["name"], r"^[a-z0-9]+(-[a-z0-9]+)*$")
+        for bad_prefix in ("antigravity", "gemini", "claude", "cursor"):
+            self.assertFalse(manifest["name"].lower().startswith(bad_prefix))
+            self.assertFalse(manifest.get("displayName", "").lower().startswith(bad_prefix))
+        self.assertIsInstance(manifest.get("repository"), str)
+        self.assertTrue(manifest["repository"].startswith("https://"))
+        self.assertIsInstance(manifest.get("homepage"), str)
+        self.assertTrue(manifest["homepage"].startswith("https://"))
+        self.assertIsInstance(manifest.get("license"), str)
+        self.assertTrue(manifest["license"])
+        self.assertIsInstance(manifest.get("keywords"), list)
+        self.assertTrue(all(isinstance(k, str) and k == k.lower() for k in manifest["keywords"]))
+        self.assertLessEqual(len(manifest.get("description", "")), 200)
+        prompts = manifest.get("suggestedPrompts", [])
+        self.assertTrue(1 <= len(prompts) <= 3)
+
+        # Logo exists, is square, and >= 128x128
+        logo_path = PLUGIN_ROOT / manifest["logo"]
+        self.assertTrue(logo_path.is_file(), f"Bundled logo missing: {logo_path}")
+        with Image.open(logo_path) as im:
+            self.assertEqual(im.width, im.height, "Plugin logo must be 1:1 square")
+            self.assertGreaterEqual(im.width, 128, "Plugin logo must be >= 128x128")
+
+        # SKILL.md frontmatter name matches folder and description is 1..1024 chars
+        skill_md = PLUGIN_ROOT / "skills" / "windows-gui" / "SKILL.md"
+        skill_txt = skill_md.read_text(encoding="utf-8")
+        fm = re.match(r"^---\s*\n(.*?)\n---", skill_txt, re.S)
+        self.assertIsNotNone(fm, "SKILL.md YAML frontmatter missing")
+        fm_body = fm.group(1)
+        self.assertRegex(fm_body, r"(?m)^name:\s*windows-gui\s*$")
+        desc_m = re.search(r"(?m)^description:\s*>-\s*\n((?:  .*\n?)+)", fm_body)
+        self.assertIsNotNone(desc_m, "SKILL.md folded description missing")
+        desc_flat = " ".join(line.strip() for line in desc_m.group(1).strip().splitlines())
+        self.assertTrue(1 <= len(desc_flat) <= 1024, f"SKILL.md description len={len(desc_flat)} > 1024")
+
+        # mcp_config.json must not duplicate PLUGIN_ROOT / PLUGIN_DATA in env
+        mcp_cfg = json.loads((PLUGIN_ROOT / "mcp_config.json").read_text(encoding="utf-8"))
+        for srv_name, srv in mcp_cfg.get("mcpServers", {}).items():
+            env_map = srv.get("env") or {}
+            self.assertNotIn("PLUGIN_ROOT", env_map, f"{srv_name} must not duplicate PLUGIN_ROOT")
+            self.assertNotIn("PLUGIN_DATA", env_map, f"{srv_name} must not duplicate PLUGIN_DATA")
+
+        # PLUGIN_DATA redirection for read-only Marketplace installs
+        with tempfile.TemporaryDirectory(prefix="agy_plugin_data_") as td:
+            orig_pd = os.environ.get("PLUGIN_DATA")
+            try:
+                os.environ["PLUGIN_DATA"] = td
+                resolved = desktop_scope.agent_desktop_state_dir(PLUGIN_ROOT)
+                self.assertEqual(resolved.parent.resolve(), Path(td).resolve())
+            finally:
+                if orig_pd is None:
+                    os.environ.pop("PLUGIN_DATA", None)
+                else:
+                    os.environ["PLUGIN_DATA"] = orig_pd
 
 
 if __name__ == "__main__":
