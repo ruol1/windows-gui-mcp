@@ -9,7 +9,8 @@
     <a href="README.md">English</a> | <strong>简体中文</strong>
   </p>
   <p>
-    <img src="https://img.shields.io/badge/version-2.2.0-2563EB?style=flat-square" alt="版本 2.2.0" />
+    <a href="https://github.com/ruol1/windows-gui-mcp/actions/workflows/ci.yml"><img src="https://github.com/ruol1/windows-gui-mcp/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="https://github.com/ruol1/windows-gui-mcp/releases"><img src="https://img.shields.io/badge/version-2.2.0-2563EB?style=flat-square" alt="版本 2.2.0" /></a>
     <img src="https://img.shields.io/badge/MCP%20Tools-27-059669?style=flat-square" alt="27 个 MCP 工具" />
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?style=flat-square" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/deps-Python%203.10%2B%20%7C%20Pillow%20%7C%20mcp%3C2-4F46E5?style=flat-square" alt="极简依赖" />

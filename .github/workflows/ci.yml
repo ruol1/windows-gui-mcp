@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  windows-regression:
+    name: Windows Regression Suite (Python ${{ matrix.python-version }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Validate plugin manifest & repo hygiene
+        shell: pwsh
+        run: |
+          python -X utf8 -c "import json, pathlib; d = json.loads(pathlib.Path('plugin.json').read_text('utf-8')); assert d['name'] == 'windows-gui' and d['version']; print('plugin.json OK:', d['version'])"
+          $bad = git ls-files | Where-Object { $_ -match '\.(exe|log)$' -or $_ -match 'http_token\.txt$' }
+          if ($bad) {
+            Write-Error "Unexpected binary or secret tracked in git: $($bad -join ', ')"
+            exit 1
+          }
+
+      - name: Run 33-test automated regression suite
+        shell: pwsh
+        env:
+          CI: "true"
+        run: |
+          python -X utf8 tests/run_tests.py
