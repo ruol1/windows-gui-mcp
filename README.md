@@ -144,7 +144,7 @@ Every capability in v2.0 has been stress-tested across a **zero-UIA / zero-text 
 
 ![v2.0 Adversarial Eval & 6-Framework Real Desktop App Matrix](docs/images/eval_matrix.png)
 
-Run the zero-dependency `unittest` regression suite anytime (**32/32 tests pass in ~9.7s**, including `WDA_EXCLUDEFROMCAPTURE` macro-task HUD, smooth cursor glide, auto focus restore, pure-Win32 tray icon & HICON rendering, privacy-redacted audit log rotation, physical vs injected `Esc`/`double_esc`/`mouse_override` hooks, CJK pacing, worker `taskkill` recovery, and a built-in mock RFC 6455 CDP server):
+Run the zero-dependency `unittest` regression suite anytime (**33/33 tests pass in ~13s**, including `WDA_EXCLUDEFROMCAPTURE` continuous multi-turn Task Session HUD & watchdog, smooth cursor glide + pre-click pause, auto focus restore, OS-language localized Win32 tray icon, privacy-redacted audit log rotation, physical vs injected `Esc`/`double_esc`/`mouse_override` hooks, CJK pacing, worker `taskkill` recovery, and a built-in mock RFC 6455 CDP server):
 
 ```powershell
 # Offline unit + integration + worker crash-recovery + mock RFC 6455 CDP tests

@@ -977,6 +977,7 @@ class TestGroup8V22UXUpgrades(unittest.TestCase):
         os.environ["AGENT_DESKTOP_HOME"] = self._tmp_home.name
 
     def tearDown(self):
+        gui_overlay.end_task(restore_focus=False)
         gui_overlay.resume(force=True)
         gui_overlay.set_task("")
         gui_overlay.register_focus_restorer(mcp_server._restore_hwnd_focus)
@@ -990,6 +991,7 @@ class TestGroup8V22UXUpgrades(unittest.TestCase):
             mouse_override=False,
             mouse_override_px=180,
             idle_hide_ms=2200,
+            session_watchdog_s=30.0,
             cancel_window_s=6.0,
             resume_cooldown_s=2.0,
             persist=False,
@@ -1004,15 +1006,90 @@ class TestGroup8V22UXUpgrades(unittest.TestCase):
         import inspect
 
         batch_sig = inspect.signature(mcp_server.gui_batch)
-        self.assertIn("task", batch_sig.parameters)
-        self.assertIn("restore_focus", batch_sig.parameters)
+        for p in ("task", "restore_focus", "keep_session", "end_task"):
+            self.assertIn(p, batch_sig.parameters)
 
         ctrl_sig = inspect.signature(mcp_server.gui_control)
-        for p in ("task", "smooth_cursor", "restore_focus", "limit"):
+        for p in ("task", "smooth_cursor", "restore_focus", "session_watchdog_s", "limit"):
             self.assertIn(p, ctrl_sig.parameters)
 
         self.assertTrue(gui_overlay.is_smooth_cursor())
         self.assertTrue(gui_overlay.is_restore_focus())
+
+    def test_continuous_task_session_heartbeat_watchdog_and_end_task(self):
+        from unittest import mock
+
+        restored: list[int] = []
+        gui_overlay.register_focus_restorer(lambda hwnd: restored.append(hwnd) or True)
+        gui_overlay.configure(
+            hud_enabled=True,
+            cancel_mode="esc",
+            restore_focus=True,
+            idle_hide_ms=500,
+            session_watchdog_s=1.2,
+            persist=False,
+        )
+
+        fg_state = {"hwnd": 55555}
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(gui_overlay.user32, "GetForegroundWindow", side_effect=lambda: fg_state["hwnd"]), \
+            mock.patch.object(gui_overlay.user32, "IsWindow", return_value=1), \
+            mock.patch.object(gui_overlay.user32, "IsWindowVisible", return_value=1), \
+            mock.patch.object(gui_overlay.user32, "IsIconic", return_value=0):
+
+            # Turn 1: keep_session=True keeps pill/hook alive & holds focus across thinking gap (> idle_hide_ms)
+            r1 = mcp_server.gui_batch(
+                task="连续多轮测试",
+                keep_session=True,
+                steps=[{"action": "wait", "ms": 20}],
+            )
+            self.assertTrue(json.loads(r1[0].text)["ok"])
+            fg_state["hwnd"] = 77777  # target app took foreground
+            time.sleep(0.75)  # exceeds idle_hide_ms (500ms) -> must STILL stay active & NOT restore focus!
+            st_mid = gui_overlay.status()
+            self.assertTrue(st_mid["session_active"], f"Session dropped during thinking gap: {st_mid}")
+            self.assertTrue(st_mid["hud_visible"], f"HUD blinked off during thinking gap: {st_mid}")
+            self.assertTrue(st_mid["hooks_armed"], f"Esc hook unhooked during thinking gap: {st_mid}")
+            self.assertEqual(st_mid["task"], "连续多轮测试")
+            self.assertEqual(restored, [], "Focus must NOT restore between turns of an active session")
+
+            # Read-only heartbeat extends session past original watchdog window
+            gui_overlay.heartbeat()
+            time.sleep(0.65)
+            self.assertTrue(gui_overlay.is_session_active())
+            self.assertEqual(restored, [])
+
+            # Turn 2 (final): end_task=True closes session immediately, restores focus ONCE to original 55555, fades HUD
+            r2 = mcp_server.gui_batch(
+                end_task=True,
+                steps=[{"action": "wait", "ms": 20}],
+            )
+            o2 = json.loads(r2[0].text)
+            self.assertTrue(o2["ok"] and o2.get("session_ended") and o2.get("focus_restored"))
+            self.assertEqual(restored, [55555])
+            self.assertFalse(gui_overlay.is_session_active())
+            time.sleep(0.50)
+            st_done = gui_overlay.status()
+            self.assertFalse(st_done["hud_visible"], f"HUD did not fade out after end_task: {st_done}")
+            self.assertFalse(st_done["hooks_armed"], f"Esc hook stayed armed after end_task: {st_done}")
+
+            # Safety watchdog: orphaned start_task auto-expires after session_watchdog_s (prevents stuck HUD)
+            restored.clear()
+            fg_state["hwnd"] = 66666
+            gui_overlay.configure(session_watchdog_s=0.55, persist=False)
+            st_start = mcp_server.gui_control(action="start_task", task="看门狗兜底测试")
+            self.assertTrue(st_start["session_active"])
+            fg_state["hwnd"] = 88888
+            time.sleep(0.80)
+            st_exp = gui_overlay.status()
+            self.assertFalse(st_exp["session_active"], f"Watchdog failed to expire session: {st_exp}")
+            self.assertFalse(st_exp["hud_visible"], f"Watchdog failed to hide HUD: {st_exp}")
+            self.assertEqual(restored, [66666])
+
+            # Standalone heartbeat when completely idle must NEVER pop up the HUD
+            gui_overlay.heartbeat()
+            time.sleep(0.10)
+            self.assertFalse(gui_overlay.status()["hud_visible"])
 
     def test_macro_task_friendly_app_and_prefs_persistence(self):
         self.assertEqual(gui_overlay.friendly_app_label("chrome.exe", lang="zh"), "操作 Chrome")

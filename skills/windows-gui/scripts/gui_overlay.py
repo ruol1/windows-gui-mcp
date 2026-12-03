@@ -871,6 +871,10 @@ class SafetyOverlayManager:
         self.mouse_override: bool = _env_bool("WINDOWS_GUI_MOUSE_OVERRIDE", False)
         self.mouse_override_px: int = _env_int("WINDOWS_GUI_MOUSE_OVERRIDE_PX", 180, 60, 1000)
         self.idle_hide_ms: int = _env_int("WINDOWS_GUI_IDLE_HIDE_MS", 2200, 500, 30000)
+        self.session_watchdog_s: float = max(
+            0.4,
+            min(180.0, float(os.getenv("WINDOWS_GUI_SESSION_WATCHDOG_S", "30.0") or 30.0)),
+        )
         self.cancel_window_s: float = max(
             0.0,
             min(60.0, float(os.getenv("WINDOWS_GUI_CANCEL_WINDOW_S", "6.0") or 6.0)),
@@ -880,7 +884,7 @@ class SafetyOverlayManager:
             min(30.0, float(os.getenv("WINDOWS_GUI_RESUME_COOLDOWN_S", "2.0") or 2.0)),
         )
 
-        # Execution / pause / macro task / focus-restore state
+        # Execution / pause / continuous task-session / focus-restore state
         self._active_ops: int = 0
         self._active_mutating_ops: int = 0
         self._current_action: str = ""
@@ -888,6 +892,10 @@ class SafetyOverlayManager:
         self._task_had_activity: bool = False
         self._app_caption: str = ""
         self._preview_label: str = ""
+        self._session_active: bool = False
+        self._session_last_touch: float = 0.0
+        self._fade_out_until: float = 0.0
+        self._fade_caption: str = ""
         self._origin_hwnd: int = 0
         self._suppress_restore: bool = False
         self._focus_restored: bool = False
@@ -952,6 +960,7 @@ class SafetyOverlayManager:
             "mouse_override": "WINDOWS_GUI_MOUSE_OVERRIDE",
             "mouse_override_px": "WINDOWS_GUI_MOUSE_OVERRIDE_PX",
             "idle_hide_ms": "WINDOWS_GUI_IDLE_HIDE_MS",
+            "session_watchdog_s": "WINDOWS_GUI_SESSION_WATCHDOG_S",
             "cancel_window_s": "WINDOWS_GUI_CANCEL_WINDOW_S",
             "resume_cooldown_s": "WINDOWS_GUI_RESUME_COOLDOWN_S",
         }
@@ -969,6 +978,8 @@ class SafetyOverlayManager:
                         self.mouse_override_px = max(60, min(1000, int(val)))
                     elif key == "idle_hide_ms":
                         self.idle_hide_ms = max(500, min(30000, int(val)))
+                    elif key == "session_watchdog_s":
+                        self.session_watchdog_s = max(0.4, min(180.0, float(val)))
                     elif key == "cancel_window_s":
                         self.cancel_window_s = max(0.0, min(60.0, float(val)))
                     elif key == "resume_cooldown_s":
@@ -988,6 +999,7 @@ class SafetyOverlayManager:
                 "mouse_override": self.mouse_override,
                 "mouse_override_px": self.mouse_override_px,
                 "idle_hide_ms": self.idle_hide_ms,
+                "session_watchdog_s": self.session_watchdog_s,
                 "cancel_window_s": self.cancel_window_s,
                 "resume_cooldown_s": self.resume_cooldown_s,
             }
@@ -1100,9 +1112,11 @@ class SafetyOverlayManager:
 
     def _maybe_finish_idle_burst_locked(self, now: float, *, paused: bool) -> int:
         """
-        Called once a burst transitions to fully idle (active_ops == 0, grace elapsed, not in preview).
+        Called once a burst/session transitions to fully idle (active_ops == 0, grace/watchdog elapsed, not in preview).
         Clears burst task/app caption and returns origin HWND to restore focus to (or 0 if none/suppressed).
         """
+        self._session_active = False
+        self._session_last_touch = 0.0
         if self._task_had_activity:
             self._task_label = ""
             self._task_had_activity = False
@@ -1122,8 +1136,133 @@ class SafetyOverlayManager:
         self._suppress_restore = False
         return target
 
+    def is_session_active(self) -> bool:
+        with self._lock:
+            return self._session_active
+
+    def start_task(
+        self,
+        task: str | None = None,
+        *,
+        app_hint: str | None = None,
+        suppress_focus_restore: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Begin a continuous multi-turn Task Session so the HUD pill, edge aura, Esc hook,
+        and pre-automation origin window stay rock-steady across LLM thinking pauses until
+        `end_task()` is called (auto-protected by `session_watchdog_s` safety timeout).
+        """
+        self.check_cancelled()
+        started_ui = self._ensure_ui_started()
+        with self._lock:
+            now = time.monotonic()
+            self._clear_expired_pause_locked(now)
+            if self._paused or self._cancel_event.is_set():
+                raise UserCancelledError(self._build_cancel_payload())
+            was_inactive = (not self._session_active) and (self._active_ops == 0)
+            if was_inactive:
+                self._arm_ts = now
+                self._esc_press_times.clear()
+                self._phys_mouse_samples.clear()
+                if not self._origin_hwnd and not self._suppress_restore:
+                    try:
+                        fg = int(user32.GetForegroundWindow() or 0)
+                    except Exception:
+                        fg = 0
+                    if fg and not self._is_own_overlay_hwnd(fg):
+                        self._origin_hwnd = fg
+                        self._focus_restored = False
+                self._suppress_restore = bool(suppress_focus_restore)
+            elif suppress_focus_restore:
+                self._suppress_restore = True
+            self._session_active = True
+            self._session_last_touch = now
+            self._last_activity_ts = now
+            self._fade_out_until = 0.0
+            self._fade_caption = ""
+            self._resumed_banner_until = 0.0
+            if task is not None:
+                cleaned = str(task).strip()
+                if cleaned:
+                    if len(cleaned) > 32:
+                        cleaned = cleaned[:31] + "…"
+                    self._task_label = cleaned
+                    self._task_had_activity = True
+            if app_hint:
+                cleaned_app = str(app_hint).strip()
+                if cleaned_app:
+                    self._app_caption = cleaned_app[:24]
+            self._last_pill_sig = None
+        if started_ui:
+            self._notify_ui()
+        else:
+            self._schedule_idle_restore_fallback()
+        return self.status()
+
+    def heartbeat(self) -> None:
+        """
+        Keep an already-active Task Session / HUD alive during read-only observe steps
+        (e.g. gui_screenshot / gui_find / gui_ocr_find). Never pops up HUD when idle.
+        """
+        with self._lock:
+            if not (self._session_active or self._hud_visible or self._active_ops > 0):
+                return
+            now = time.monotonic()
+            self._last_activity_ts = now
+            if self._session_active:
+                self._session_last_touch = now
+
+    def end_task(self, *, restore_focus: bool | None = None) -> dict[str, Any]:
+        """
+        End the active Task Session immediately: smoothly fade out the HUD (~350ms),
+        unhook Esc once hidden, and restore focus to the user's pre-task window if eligible.
+        """
+        target_hwnd = 0
+        with self._lock:
+            now = time.monotonic()
+            was_active = self._session_active
+            if self._idle_restore_timer is not None:
+                try:
+                    self._idle_restore_timer.cancel()
+                except Exception:
+                    pass
+                self._idle_restore_timer = None
+            prev_caption = self._task_label or self._app_caption or ""
+            self._session_active = False
+            self._session_last_touch = 0.0
+            if restore_focus is False:
+                self._suppress_restore = True
+            want_restore = self.restore_focus if restore_focus is None else bool(restore_focus)
+            if (
+                want_restore
+                and not self._paused
+                and not self._cancel_event.is_set()
+                and not self._suppress_restore
+                and self._origin_hwnd
+                and not self._focus_restored
+            ):
+                target_hwnd = self._origin_hwnd
+                self._focus_restored = True
+            self._origin_hwnd = 0
+            self._suppress_restore = False
+            self._task_label = ""
+            self._task_had_activity = False
+            self._app_caption = ""
+            self._last_activity_ts = 0.0
+            if self._hud_visible and not self._paused:
+                self._fade_caption = prev_caption
+                self._fade_out_until = now + 0.35
+            else:
+                self._fade_caption = ""
+                self._fade_out_until = 0.0
+            self._last_pill_sig = None
+
+        self._notify_ui()
+        restored = self._dispatch_focus_restore(target_hwnd, sync=True) if target_hwnd else False
+        return {"ok": True, "session_ended": was_active, "focus_restored": restored, **self.status()}
+
     def _schedule_idle_restore_fallback(self) -> None:
-        """Fallback timer for auto focus restore when the Win32 HUD UI thread is disabled."""
+        """Fallback timer for auto focus restore / watchdog when the Win32 HUD UI thread is disabled."""
         with self._lock:
             if self._idle_restore_timer is not None:
                 try:
@@ -1131,9 +1270,14 @@ class SafetyOverlayManager:
                 except Exception:
                     pass
                 self._idle_restore_timer = None
-            if not self.restore_focus or not self._origin_hwnd or self._suppress_restore:
+            need_watchdog = self._session_active
+            need_restore = self.restore_focus and bool(self._origin_hwnd) and (not self._suppress_restore)
+            if not (need_watchdog or need_restore):
                 return
-            delay_s = max(0.05, (self.idle_hide_ms + 80) / 1000.0)
+            if need_watchdog:
+                delay_s = max(0.05, self.session_watchdog_s + 0.05)
+            else:
+                delay_s = max(0.05, (self.idle_hide_ms + 80) / 1000.0)
             t = threading.Timer(delay_s, self._on_idle_restore_fallback)
             t.daemon = True
             self._idle_restore_timer = t
@@ -1141,15 +1285,25 @@ class SafetyOverlayManager:
 
     def _on_idle_restore_fallback(self) -> None:
         target = 0
+        reschedule = False
         now = time.monotonic()
         with self._lock:
             self._idle_restore_timer = None
             if self._active_ops > 0 or now < self._preview_until:
                 return
-            if self._last_activity_ts > 0.0 and (now - self._last_activity_ts) * 1000.0 < self.idle_hide_ms:
-                return
-            target = self._maybe_finish_idle_burst_locked(now, paused=self._paused)
-        if target:
+            if self._session_active:
+                if (now - self._session_last_touch) < self.session_watchdog_s:
+                    reschedule = True
+                else:
+                    target = self._maybe_finish_idle_burst_locked(now, paused=self._paused)
+            else:
+                if self._last_activity_ts > 0.0 and (now - self._last_activity_ts) * 1000.0 < self.idle_hide_ms:
+                    reschedule = True
+                else:
+                    target = self._maybe_finish_idle_burst_locked(now, paused=self._paused)
+        if reschedule:
+            self._schedule_idle_restore_fallback()
+        elif target:
             self._dispatch_focus_restore(target, sync=False)
 
     def configure(
@@ -1164,6 +1318,7 @@ class SafetyOverlayManager:
         mouse_override: bool | None = None,
         mouse_override_px: int | None = None,
         idle_hide_ms: int | None = None,
+        session_watchdog_s: float | None = None,
         cancel_window_s: float | None = None,
         resume_cooldown_s: float | None = None,
         persist: bool = True,
@@ -1190,6 +1345,8 @@ class SafetyOverlayManager:
                 self.mouse_override_px = max(60, min(1000, int(mouse_override_px)))
             if idle_hide_ms is not None:
                 self.idle_hide_ms = max(500, min(30000, int(idle_hide_ms)))
+            if session_watchdog_s is not None:
+                self.session_watchdog_s = max(0.4, min(180.0, float(session_watchdog_s)))
             if cancel_window_s is not None:
                 self.cancel_window_s = max(0.0, min(60.0, float(cancel_window_s)))
             if resume_cooldown_s is not None:
@@ -1243,6 +1400,8 @@ class SafetyOverlayManager:
                 "pause_expires_in_s": expires_in,
                 "resume_cooldown_remaining_s": cooldown_rem,
                 "active_operations": self._active_ops,
+                "session_active": self._session_active,
+                "session_watchdog_s": self.session_watchdog_s,
                 "task": self._task_label or self._app_caption or None,
                 "task_explicit": self._task_label or None,
                 "current_action": self._current_action or None,
@@ -1312,7 +1471,14 @@ class SafetyOverlayManager:
             # Codex-style instant dismiss on physical Esc/mouse cancel (no lingering amber banner)
             self._pause_banner_until = (now + 2.4) if is_manual else 0.0
             self._resumed_banner_until = 0.0
-            # Never yank focus back after user cancelled/took over
+            # Terminate any active multi-turn session & never yank focus back after user takeover
+            self._session_active = False
+            self._session_last_touch = 0.0
+            self._fade_out_until = 0.0
+            self._fade_caption = ""
+            self._task_label = ""
+            self._task_had_activity = False
+            self._app_caption = ""
             self._origin_hwnd = 0
             self._suppress_restore = True
             self._cancel_event.set()
@@ -1451,13 +1617,15 @@ class SafetyOverlayManager:
         task: str | None = None,
         app_hint: str | None = None,
         suppress_focus_restore: bool = False,
+        keep_session: bool = False,
     ):
         """
         Context manager wrapping GUI tool calls:
           - Rejects immediately if paused by user (when mutating=True)
           - Starts HUD + arms physical Esc/mouse hooks while active
           - Displays calm macro task title or friendly app caption (never per-step micro flicker)
-          - Remembers pre-automation foreground HWND and auto-restores focus on idle
+          - Supports continuous multi-turn Task Sessions (`keep_session=True` / `start_task` -> `end_task`)
+          - Remembers pre-automation foreground HWND and auto-restores focus on idle / task end
         """
         if mutating:
             self.check_cancelled()
@@ -1471,7 +1639,7 @@ class SafetyOverlayManager:
             self._clear_expired_pause_locked(now)
             if mutating and (self._paused or self._cancel_event.is_set()):
                 raise UserCancelledError(self._build_cancel_payload())
-            was_idle = (self._active_ops == 0) and (
+            was_idle = (not self._session_active) and (self._active_ops == 0) and (
                 self._last_activity_ts <= 0.0 or (now - self._last_activity_ts) * 1000.0 > self.idle_hide_ms
             )
             self._active_ops += 1
@@ -1501,8 +1669,15 @@ class SafetyOverlayManager:
                     self._origin_hwnd = fg
                     self._focus_restored = False
                 self._suppress_restore = bool(suppress_focus_restore)
-            elif suppress_focus_restore:
+            elif suppress_focus_restore and not self._session_active:
                 self._suppress_restore = True
+
+            if mutating and keep_session:
+                self._session_active = True
+            if self._session_active:
+                self._session_last_touch = now
+            self._fade_out_until = 0.0
+            self._fade_caption = ""
 
             if task is not None:
                 cleaned_task = str(task).strip()
@@ -1532,8 +1707,13 @@ class SafetyOverlayManager:
                 self._active_ops = max(0, self._active_ops - 1)
                 if mutating:
                     self._active_mutating_ops = max(0, self._active_mutating_ops - 1)
-                self._last_activity_ts = time.monotonic()
-                if self._active_ops == 0 and not started_ui and self.restore_focus and self._origin_hwnd and not self._suppress_restore:
+                now_end = time.monotonic()
+                self._last_activity_ts = now_end
+                if self._session_active:
+                    self._session_last_touch = now_end
+                if self._active_ops == 0 and not started_ui and (
+                    self._session_active or (self.restore_focus and self._origin_hwnd and not self._suppress_restore)
+                ):
                     need_fallback_timer = True
             if started_ui:
                 self._notify_ui()
@@ -1660,6 +1840,7 @@ class SafetyOverlayManager:
                         # Strict arm_ts check prevents stale/ghost Esc cancellation (Codex #60301)
                         should_watch = (
                             self._active_ops > 0
+                            or self._session_active
                             or ((now - self._last_activity_ts) * 1000.0 <= self.idle_hide_ms)
                             or now < self._preview_until
                         )
@@ -1769,19 +1950,40 @@ class SafetyOverlayManager:
             pause_until = self._pause_banner_until
             resumed_until = self._resumed_banner_until
             preview_until = self._preview_until
+            fade_until = self._fade_out_until
             last_act = self._last_activity_ts
             idle_ms = self.idle_hide_ms
             in_preview = now < preview_until
-            within_grace = (last_act > 0.0) and ((now - last_act) * 1000.0 <= idle_ms)
+
+            # Watchdog safety guard: auto-expire orphaned multi-turn session after session_watchdog_s of total silence
+            if self._session_active and active_ops == 0 and (now - self._session_last_touch) >= self.session_watchdog_s:
+                self._session_active = False
+                self._session_last_touch = 0.0
+                self._last_activity_ts = 0.0
+                last_act = 0.0
+
+            session_active = self._session_active
+            within_grace = (not session_active) and (last_act > 0.0) and ((now - last_act) * 1000.0 <= idle_ms)
+            in_fade_out = (not paused) and (not session_active) and (active_ops == 0) and (now < fade_until)
             if not in_preview and self._preview_label:
                 self._preview_label = ""
-            # Macro-level calm pill subtitle priority: preview > explicit task > friendly app > minimal ""
-            macro_caption = self._preview_label if in_preview else (self._task_label or self._app_caption or "")
+            if not in_fade_out and self._fade_caption:
+                self._fade_caption = ""
+                self._fade_out_until = 0.0
+
+            # Macro-level calm pill subtitle priority: preview > fade > explicit task > friendly app > minimal ""
+            if in_preview:
+                macro_caption = self._preview_label
+            elif in_fade_out:
+                macro_caption = self._fade_caption
+            else:
+                macro_caption = self._task_label or self._app_caption or ""
+
             hud_on = self.hud_enabled
             border_on = self.border_enabled
             cancel_mode = self.cancel_mode
             mouse_ovr = self.mouse_override
-            if active_ops == 0 and not within_grace and not in_preview and (
+            if active_ops == 0 and not session_active and not within_grace and not in_preview and (
                 self._origin_hwnd or self._task_had_activity or self._app_caption
             ):
                 restore_hwnd = self._maybe_finish_idle_burst_locked(now, paused=paused)
@@ -1792,13 +1994,13 @@ class SafetyOverlayManager:
         if restore_hwnd:
             self._dispatch_focus_restore(restore_hwnd, sync=False)
 
-        show_active = active_ops > 0 or within_grace or in_preview
+        show_active = active_ops > 0 or session_active or within_grace or in_preview or in_fade_out
         show_paused_banner = paused and (now < pause_until)
         show_resumed_banner = (not paused) and (now < resumed_until)
         waiting_auto_reset = paused and (pause_expires_at > 0.0) and (now < pause_expires_at)
 
-        # Hook arming: unhook automatically when fully idle (no stale hooks after auto-reset!)
-        want_kbd = (cancel_mode != "off" and show_active) or paused
+        # Hook arming: Esc stays armed across multi-turn thinking pauses, unhooks automatically once idle
+        want_kbd = (cancel_mode != "off" and (active_ops > 0 or session_active or within_grace or in_preview)) or paused
         want_mouse = mouse_ovr and (not paused) and (mutating_ops > 0)
         self._sync_hooks(want_kbd=want_kbd, want_mouse=want_mouse)
 
@@ -1817,13 +2019,15 @@ class SafetyOverlayManager:
         if pill_state is not None:
             mx, my, mw, mh, sc = self._get_primary_monitor_rect()
             if pill_state == "active":
-                self._pulse_phase = (self._pulse_phase + 0.18) % (2.0 * math.pi)
+                # Slightly calmer breathing cadence during between-turn LLM thinking pauses
+                step_phase = 0.18 if active_ops > 0 else 0.10
+                self._pulse_phase = (self._pulse_phase + step_phase) % (2.0 * math.pi)
                 # Quantize pulse into 8 discrete buckets to minimize bitmap rebuilds
                 pulse_bucket = int(round(4.0 + 4.0 * math.sin(self._pulse_phase)))
             else:
                 pulse_bucket = 0
 
-            # Compute fade alpha near end of banner / grace
+            # Compute fade alpha near end of banner / grace / end_task fade-out
             alpha = 255
             if pill_state == "paused":
                 rem = pause_until - now
@@ -1833,7 +2037,10 @@ class SafetyOverlayManager:
                 rem = resumed_until - now
                 if rem < 0.40:
                     alpha = int(max(0, min(255, (rem / 0.40) * 255)))
-            elif active_ops == 0 and not in_preview and within_grace:
+            elif in_fade_out:
+                rem_f = fade_until - now
+                alpha = int(max(0, min(255, (rem_f / 0.35) * 255)))
+            elif active_ops == 0 and not session_active and not in_preview and within_grace:
                 rem_s = (idle_ms / 1000.0) - (now - last_act)
                 if rem_s < 0.40:
                     alpha = int(max(0, min(255, (rem_s / 0.40) * 255)))
@@ -2010,6 +2217,27 @@ def set_task(task: str | None) -> dict[str, Any]:
     return _MANAGER.set_task(task)
 
 
+def start_task(
+    task: str | None = None,
+    *,
+    app_hint: str | None = None,
+    suppress_focus_restore: bool = False,
+) -> dict[str, Any]:
+    return _MANAGER.start_task(task=task, app_hint=app_hint, suppress_focus_restore=suppress_focus_restore)
+
+
+def end_task(*, restore_focus: bool | None = None) -> dict[str, Any]:
+    return _MANAGER.end_task(restore_focus=restore_focus)
+
+
+def heartbeat() -> None:
+    _MANAGER.heartbeat()
+
+
+def is_session_active() -> bool:
+    return _MANAGER.is_session_active()
+
+
 def current_task() -> str | None:
     return _MANAGER.current_task()
 
@@ -2066,6 +2294,7 @@ def operation(
     task: str | None = None,
     app_hint: str | None = None,
     suppress_focus_restore: bool = False,
+    keep_session: bool = False,
 ):
     return _MANAGER.operation(
         label,
@@ -2074,6 +2303,7 @@ def operation(
         task=task,
         app_hint=app_hint,
         suppress_focus_restore=suppress_focus_restore,
+        keep_session=keep_session,
     )
 
 

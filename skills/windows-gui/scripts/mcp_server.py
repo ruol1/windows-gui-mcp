@@ -56,12 +56,15 @@ mcp = FastMCP(
         "gui_inspect_point for pure-visual icon matching & pixel/cursor/caret probing, "
         "gui_snapshot/gui_find/gui_annotate for interactive control refs (8-snapshot LRU), "
         "gui_browser_cdp when a browser exposes --remote-debugging-port, and gui_control for "
-        "the capture-excluded Safety HUD, macro task label (action='set_task'), Esc emergency "
-        "stop fence, smooth cursor / auto focus restore preferences, and redacted audit_log. "
-        "Prefer gui_batch (passing a concise human-readable `task` title for the HUD pill) to "
-        "chain multi-step interactions. If any tool returns error_code USER_CANCELLED_ESC or "
-        "USER_CANCELLED_MOUSE (do_not_retry=true), STOP immediately and ask the user how to proceed. "
-        "If any other GUI tool fails, call gui_recover to self-heal before reporting failure."
+        "the capture-excluded Safety HUD, continuous multi-turn task sessions "
+        "(action='start_task'/'end_task'/'set_task'), Esc emergency stop fence, smooth cursor / "
+        "auto focus restore preferences, and redacted audit_log. Prefer gui_batch (passing a "
+        "concise human-readable `task` title, `keep_session=True` on intermediate turns of a "
+        "multi-turn workflow, and `end_task=True` on the final turn so the HUD stays rock-steady "
+        "across LLM thinking pauses) to chain multi-step interactions. If any tool returns "
+        "error_code USER_CANCELLED_ESC or USER_CANCELLED_MOUSE (do_not_retry=true), STOP "
+        "immediately and ask the user how to proceed. If any other GUI tool fails, call "
+        "gui_recover to self-heal before reporting failure."
     ),
     log_level="WARNING",
     json_response=True,
@@ -128,7 +131,7 @@ SystemSurface = Literal[
     "action-center",
     "quick-settings",
 ]
-ControlAction = Literal["status", "resume", "pause", "configure", "test_hud", "set_task", "audit_log"]
+ControlAction = Literal["status", "resume", "pause", "configure", "test_hud", "set_task", "start_task", "end_task", "audit_log"]
 CancelMode = Literal["esc", "double_esc", "off"]
 CdpAction = Literal[
     "discover",
@@ -319,6 +322,8 @@ def _safety_guard(
                 else False
             )
             t0 = time.perf_counter()
+            if not is_mut:
+                gui_overlay.heartbeat()
             _AUDIT_CTX.depth = depth + 1
             try:
                 with gui_overlay.operation(
@@ -745,6 +750,7 @@ def gui_control(
     mouse_override: bool | None = None,
     mouse_override_px: int | None = None,
     idle_hide_ms: int | None = None,
+    session_watchdog_s: float | None = None,
     cancel_window_s: float | None = None,
     resume_cooldown_s: float | None = None,
     label: str = "HUD 预览测试",
@@ -754,14 +760,17 @@ def gui_control(
     limit: int = 30,
 ) -> dict:
     """
-    Inspect, configure, pause, resume, label tasks, inspect redacted audit logs, or preview the Safety HUD & Esc takeover fence:
-    - action='status': report pause/cancel state, active macro task, HUD visibility, capture exclusion, and persisted preferences.
-    - action='set_task': set (or clear when `task=""`) a calm high-level macro task title on the HUD pill across consecutive steps.
+    Inspect, configure, pause, resume, manage continuous multi-turn task sessions, inspect redacted audit logs, or preview the Safety HUD:
+    - action='status': report pause/cancel state, active session/macro task, HUD visibility, capture exclusion, and persisted preferences.
+    - action='start_task': start a continuous multi-turn desktop session (`task="..."`) so the HUD pill, edge aura, Esc hook, and
+      original window focus stay seamlessly connected across LLM thinking pauses until `end_task` (or `session_watchdog_s` safety timeout).
+    - action='end_task': finish the active session immediately, smoothly fading out the HUD (~350ms) and restoring focus (pass `restore_focus=False` to stay).
+    - action='set_task': update (or clear when `task=""`) the calm macro task title on the HUD pill.
     - action='resume': resume desktop control immediately (enforces short anti-auto-resume cooldown right after Esc).
     - action='pause': disable AI desktop control persistently until re-enabled via tray menu, gui_control(action='resume'), or Ctrl+Alt+R.
     - action='configure': live-update & persist `hud_enabled`, `border_enabled`, `click_ripple`, `smooth_cursor` (default True),
       `restore_focus` (default True), `cancel_mode` ('esc'|'double_esc'|'off'), `mouse_override`, `mouse_override_px` (60–1000),
-      `idle_hide_ms`, `cancel_window_s` (auto-reset window after Esc, default 6.0s), and `resume_cooldown_s`.
+      `idle_hide_ms`, `session_watchdog_s` (default 30.0s), `cancel_window_s` (default 6.0s), and `resume_cooldown_s`.
     - action='audit_log': read the most recent `limit` (1–200) privacy-redacted action audit entries from `<state_dir>/audit.jsonl`.
     - action='test_hud': preview the capture-excluded status pill, screen border, and optional click ripple at (x, y).
     """
@@ -769,6 +778,13 @@ def gui_control(
         return gui_overlay.status()
     if action == "set_task":
         return gui_overlay.set_task(task)
+    if action == "start_task":
+        try:
+            return gui_overlay.start_task(task=task)
+        except gui_overlay.UserCancelledError as exc:
+            return dict(exc.payload)
+    if action == "end_task":
+        return gui_overlay.end_task(restore_focus=restore_focus)
     if action == "audit_log":
         return gui_audit.read_recent(limit=limit)
     if action == "resume":
@@ -786,6 +802,7 @@ def gui_control(
             mouse_override=mouse_override,
             mouse_override_px=mouse_override_px,
             idle_hide_ms=idle_hide_ms,
+            session_watchdog_s=session_watchdog_s,
             cancel_window_s=cancel_window_s,
             resume_cooldown_s=resume_cooldown_s,
         )
@@ -1035,6 +1052,7 @@ def gui_recover(
 @mcp.tool(annotations=READ)
 def gui_list_windows(app: str | None = None) -> dict:
     """List live visible Windows desktop windows (optional case-insensitive app/title filter)."""
+    gui_overlay.heartbeat()
     with lock:
         _require_desktop()
         ok, targets, err = _list_live_windows(app=app)
@@ -1178,6 +1196,7 @@ def gui_snapshot(
         raise ValueError("max_depth must be between 1 and 15.")
     if not 500 <= timeout_ms <= 30000:
         raise ValueError("timeout_ms must be between 500 and 30000.")
+    gui_overlay.heartbeat()
     with lock:
         _require_desktop()
         window = None
@@ -1282,6 +1301,7 @@ def gui_screenshot(
     downsample width via `max_width` (e.g. 1280 or 1440 for ~50KB), adjust JPEG `quality` (40-95),
     or overlay a non-intrusive 4-edge coordinate ruler (`grid=True`).
     """
+    gui_overlay.heartbeat()
     with lock:
         _require_desktop()
         result, jpeg_bytes = _capture_screenshot_bytes(
@@ -1330,6 +1350,7 @@ def gui_extract_text(
         raise ValueError("max_chars must be between 500 and 200000.")
 
     t0 = time.perf_counter()
+    gui_overlay.heartbeat()
     with lock:
         _require_desktop()
         window = _window(window_id, auto_restore=True)
@@ -1529,6 +1550,7 @@ def gui_annotate(
     if monitor_index < 0:
         raise ValueError("monitor_index must be >= 0.")
     region_str = _format_region_arg(region)
+    gui_overlay.heartbeat()
     with lock, tempfile.TemporaryDirectory(prefix="windows-gui-mcp-") as tmp:
         _require_desktop()
         use_screen = screen or window_id is None
@@ -1734,6 +1756,7 @@ def gui_inspect_point(
     active text caret bounds, and window under physical screen coordinate (x, y) (or current cursor pos).
     Set `move_to=True` with `(x, y)` to hover that point briefly first so the app updates its cursor shape.
     """
+    gui_overlay.heartbeat()
     with lock:
         _require_desktop()
         if move_to and x is not None and y is not None:
@@ -2585,6 +2608,7 @@ def gui_find(
         raise ValueError("timeout_ms must be between 1000 and 60000.")
     if not 0 <= limit <= 200:
         raise ValueError("limit must be between 0 and 200.")
+    gui_overlay.heartbeat()
     with lock:
         _require_desktop()
         window = _window(window_id, auto_restore=True) if window_id else None
@@ -2634,6 +2658,7 @@ def gui_get(
     window_id: str | None = None,
 ) -> dict:
     """Read a single UIA property (text, value, title, bounds, role, states) from an observed ref."""
+    gui_overlay.heartbeat()
     with lock:
         _require_desktop()
         window = _window(window_id, auto_restore=True) if window_id else None
@@ -2846,14 +2871,19 @@ def gui_batch(
     screenshot_grid: bool = False,
     task: str | None = None,
     restore_focus: bool | None = None,
+    keep_session: bool = False,
+    end_task: bool = False,
 ) -> list:
     """
     Execute 1-25 sequential GUI actions in a single MCP call (3-5x faster), optionally returning inline JPEG screenshots!
 
     Key power features:
-    - Macro HUD task label: pass a concise human-readable `task` (e.g. `"新建 GitHub 仓库"`, `"整理下载文件夹"`) to keep the
-      floating Safety HUD pill calm and legible across the whole workflow instead of showing raw step names.
-    - Smart auto focus restore: remembers the user's pre-automation window and returns focus automatically once idle
+    - Continuous multi-turn Task Session (zero HUD flicker): pass a concise macro `task` title (e.g. `"新建 GitHub 仓库"`)
+      and `keep_session=True` on intermediate turns so the floating HUD pill, edge aura, Esc hook, and original window
+      stay rock-steady while the LLM inspects screenshots and plans the next step (auto-protected by a 30s safety watchdog).
+      Pass `end_task=True` on the final turn (or call `gui_control(action='end_task')`) to fade out cleanly in ~350ms and
+      restore focus once.
+    - Smart auto focus restore: remembers the user's pre-automation window and returns focus automatically once idle/ended
       (pass `restore_focus=True` to restore immediately at batch end, or `restore_focus=False` to stay in the target app).
     - Inline screenshot step OR trailing capture: include `{"action": "screenshot", "window_id": "...", "max_width": 1440, "grid": true}`
       anywhere in `steps`, OR pass `screenshot_after=True` to automatically inspect the result in the same turn!
@@ -2892,6 +2922,7 @@ def gui_batch(
     cancelled_payload: dict[str, Any] | None = None
     step_action_names: list[str] = []
     focus_restored_immediate: bool | None = None
+    session_ended_flag: bool | None = None
 
     CLIPBOARD_FLAT = {
         "clipboard_get": "get",
@@ -3005,7 +3036,9 @@ def gui_batch(
             "center", "move_to_monitor", "set_topmost", "wait", "screenshot",
         }
         only_window_open = bool(declared_actions) and all(a in _KEEP_OPEN_ACTIONS for a in declared_actions)
-        suppress_batch_restore = (restore_focus is False) or (restore_focus is None and only_window_open)
+        suppress_batch_restore = (restore_focus is False) or (
+            restore_focus is None and only_window_open and (not keep_session) and (not gui_overlay.is_session_active())
+        )
 
         _batch_op = None
         prev_audit_depth = getattr(_AUDIT_CTX, "depth", 0)
@@ -3018,6 +3051,7 @@ def gui_batch(
                 task=task,
                 app_hint=batch_app_hint or None,
                 suppress_focus_restore=suppress_batch_restore,
+                keep_session=bool(keep_session and not end_task),
             )
             _batch_op.__enter__()
             for idx, raw_step in enumerate(steps):
@@ -3266,7 +3300,11 @@ def gui_batch(
             except Exception as exc:
                 screenshot_after_meta = {"ok": False, "error": str(exc)}
 
-        if restore_focus is True and cancelled_payload is None:
+        if end_task and cancelled_payload is None:
+            end_res = gui_overlay.end_task(restore_focus=restore_focus)
+            session_ended_flag = True
+            focus_restored_immediate = bool(end_res.get("focus_restored"))
+        elif restore_focus is True and cancelled_payload is None:
             focus_restored_immediate = gui_overlay.restore_origin_focus_now()
         elif restore_focus is False:
             gui_overlay.suppress_origin_focus_restore()
@@ -3300,6 +3338,8 @@ def gui_batch(
         "elapsed_ms": elapsed_ms,
         "results": results,
     }
+    if session_ended_flag is not None:
+        summary["session_ended"] = session_ended_flag
     if focus_restored_immediate is not None:
         summary["focus_restored"] = focus_restored_immediate
     if cancelled_payload is not None:

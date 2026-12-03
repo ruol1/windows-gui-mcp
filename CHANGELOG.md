@@ -8,9 +8,9 @@ All notable bug fixes, capability expansions, performance upgrades, and verifica
 
 Codex-inspired desktop UX & usability upgrade (zero new external dependencies; still pure Win32 `ctypes` + Pillow):
 
-- **Macro Task Pill (zero per-step flicker)** (`gui_overlay.py`, `mcp_server.py`):
-  - Replaced noisy per-step captions (`批量 3/10: wait`) with calm high-level macro task titles via `gui_batch(..., task="...")` and `gui_control(action="set_task", task="...")`.
-  - Automatically falls back to friendly target app names (`操作 Chrome`, `操作微信`, `操作任务管理器`, etc.) or minimal `AI 控制中 | [Esc] 停止` when no explicit task is provided, and resets cleanly once a burst finishes.
+- **Macro Task Pill & Continuous Multi-Turn Task Sessions (zero flicker across LLM thinking pauses)** (`gui_overlay.py`, `mcp_server.py`):
+  - Replaced noisy per-step captions (`批量 3/10: wait`) with calm high-level macro task titles via `gui_batch(..., task="...")` and `gui_control(action="start_task"|"set_task", task="...")`, falling back cleanly to friendly localized app names (`操作 Chrome` / `Chrome`, `操作微信` / `WeChat`, etc.) or minimal `AI 控制中` / `AI Controlling`.
+  - Added continuous multi-turn **Task Session** lifecycle (`gui_batch(..., keep_session=True)` → `end_task=True`, or `gui_control(action="start_task"|"end_task")`) + read-only tool heartbeats + 30 s safety watchdog (`session_watchdog_s`), keeping the HUD pill, edge aura, `Esc` hook, and pre-task window rock-steady across multi-turn screenshot-and-think pauses, then fading out smoothly in ~350 ms on completion.
 - **Smooth Ease-Out Cursor Glide + Pre-Click Pause (`smooth_cursor=True` by default)** (`win32_input.py`, `mcp_server.py`):
   - Added `win32_input.mouse_glide_to()` (~200 ms ease-out cubic trajectory + 200 ms interruptible hover pause before clicking, skipping tiny <24 px hops) before physical clicks, drags, and coordinate inputs so users can clearly anticipate every click and press `Esc` mid-flight or during the hover pause.
 - **Automatic Focus Restore (`restore_focus=True` by default)** (`gui_overlay.py`, `mcp_server.py`):

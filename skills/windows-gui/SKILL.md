@@ -44,10 +44,19 @@ windows like Task Manager or installers).
     matte obsidian status pill (`AI 控制中 | <task> | [Esc] 停止`), diffused screen
     edge aura, and click ripples show calm high-level status while remaining
     **100% invisible to screenshots/OCR**.
-  - **Pass a concise macro `task` title** (e.g. `gui_batch(..., task="新建 GitHub 仓库")`
-    or `gui_control(action="set_task", task="整理下载目录")`) for multi-step jobs
-    so the pill stays calm and readable instead of showing raw step names. If
-    omitted, it cleanly falls back to the target app name (e.g. `操作 Chrome`).
+  - **Continuous multi-turn Task Sessions (zero HUD flicker across thinking pauses)**:
+    - Pass a concise macro `task` title (`gui_batch(..., task="新建 GitHub 仓库")`)
+      plus **`keep_session=True`** on intermediate turns of a multi-turn desktop
+      workflow (or start with `gui_control(action="start_task", task="...")`) so
+      the HUD pill, edge aura, `Esc` hook, and original window stay continuously
+      active while you inspect screenshots and plan the next turn (read-only
+      tools automatically send heartbeats, and a 30 s watchdog prevents stuck
+      overlays).
+    - Pass **`end_task=True`** on the final `gui_batch` (or call
+      `gui_control(action="end_task")`) to fade out the HUD smoothly in ~350 ms
+      and restore focus to the user's original window once at the end.
+    - For one-shot single-turn actions, leave `keep_session=False` (default) so
+      the HUD auto-hides quickly after ~2.2 s.
   - **Smooth cursor glide (`smooth_cursor=True`)** and **auto focus restore
     (`restore_focus=True`)** are enabled by default (returning focus cleanly to
     the user's original window once the automation burst goes idle; automatically
