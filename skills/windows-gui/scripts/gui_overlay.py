@@ -185,6 +185,8 @@ kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 kernel32.GetCurrentThreadId.argtypes = []
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+kernel32.GetUserDefaultUILanguage.argtypes = []
+kernel32.GetUserDefaultUILanguage.restype = wintypes.LANGID
 
 user32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
 user32.RegisterClassExW.restype = wintypes.ATOM
@@ -298,6 +300,25 @@ def _env_str(name: str, default: str, allowed: tuple[str, ...]) -> str:
     return raw if raw in allowed else default
 
 
+def detect_ui_lang() -> str:
+    """
+    Detect UI language ('zh' or 'en') from WINDOWS_GUI_LANG env override or Windows UI language.
+    Uses kernel32.GetUserDefaultUILanguage() (primary LANGID 0x04 == LANG_CHINESE).
+    """
+    override = (os.getenv("WINDOWS_GUI_LANG") or "").strip().lower()
+    if override.startswith("zh"):
+        return "zh"
+    if override.startswith("en"):
+        return "en"
+    try:
+        lang_id = int(kernel32.GetUserDefaultUILanguage() or 0)
+        if (lang_id & 0x3FF) == 0x04:  # LANG_CHINESE (zh-CN / zh-TW / zh-HK / zh-SG)
+            return "zh"
+        return "en"
+    except Exception:
+        return "en"
+
+
 def preferences_path() -> Path:
     base = os.environ.get("AGENT_DESKTOP_HOME")
     if base:
@@ -308,7 +329,7 @@ def preferences_path() -> Path:
     return p / "preferences.json"
 
 
-_APP_FRIENDLY_MAP: dict[str, str] = {
+_APP_FRIENDLY_MAP_ZH: dict[str, str] = {
     "chrome": "操作 Chrome",
     "google chrome": "操作 Chrome",
     "msedge": "操作 Edge",
@@ -353,41 +374,96 @@ _APP_FRIENDLY_MAP: dict[str, str] = {
     "qqmusic": "操作 QQ 音乐",
 }
 
+_APP_FRIENDLY_MAP_EN: dict[str, str] = {
+    "chrome": "Chrome",
+    "google chrome": "Chrome",
+    "msedge": "Edge",
+    "edge": "Edge",
+    "microsoft edge": "Edge",
+    "firefox": "Firefox",
+    "weixin": "WeChat",
+    "wechat": "WeChat",
+    "qq": "QQ",
+    "feishu": "Feishu",
+    "lark": "Lark",
+    "dingtalk": "DingTalk",
+    "code": "VS Code",
+    "cursor": "Cursor",
+    "antigravity": "Antigravity",
+    "chatgpt": "Codex",
+    "codex": "Codex",
+    "taskmgr": "Task Manager",
+    "notepad": "Notepad",
+    "explorer": "File Explorer",
+    "systemsettings": "Settings",
+    "windowsterminal": "Terminal",
+    "wt": "Terminal",
+    "powershell": "Terminal",
+    "pwsh": "Terminal",
+    "cmd": "Terminal",
+    "clash-verge": "Clash Verge",
+    "winword": "Word",
+    "excel": "Excel",
+    "powerpnt": "PowerPoint",
+    "wps": "WPS",
+    "calc": "Calculator",
+    "calculatorapp": "Calculator",
+    "mspaint": "Paint",
+    "obsidian": "Obsidian",
+    "notion": "Notion",
+    "slack": "Slack",
+    "discord": "Discord",
+    "telegram": "Telegram",
+    "spotify": "Spotify",
+    "cloudmusic": "NetEase Music",
+    "qqmusic": "QQ Music",
+}
+
 _IGNORED_APP_STEMS = {
     "python", "pythonw", "agent-desktop", "conhost", "dwm", "csrss", "svchost",
     "applicationframehost", "shellexperiencehost", "searchhost", "textinputhost",
 }
 
 
-def friendly_app_label(app_name: str | None = None, window_title: str | None = None) -> str:
-    """Map an app/process name (or fallback title) to a calm macro HUD label (e.g. '操作 Chrome')."""
+def friendly_app_label(
+    app_name: str | None = None,
+    window_title: str | None = None,
+    lang: str | None = None,
+) -> str:
+    """Map an app/process name (or fallback title) to a calm macro HUD label in the OS UI language."""
+    eff_lang = lang or detect_ui_lang()
+    fmap = _APP_FRIENDLY_MAP_ZH if eff_lang == "zh" else _APP_FRIENDLY_MAP_EN
     if app_name:
         raw = str(app_name).strip()
-        # Strip path and .exe extension
         stem = Path(raw).stem if ("\\" in raw or "/" in raw or raw.lower().endswith(".exe")) else raw
         low = stem.strip().lower()
-        if low in _APP_FRIENDLY_MAP:
-            return _APP_FRIENDLY_MAP[low]
+        if low in fmap:
+            return fmap[low]
         norm = low.replace(" ", "").replace("-", "").replace("_", "")
-        for k, v in _APP_FRIENDLY_MAP.items():
+        for k, v in fmap.items():
             if k.replace(" ", "").replace("-", "").replace("_", "") == norm:
                 return v
         if low and low not in _IGNORED_APP_STEMS and len(stem) <= 18:
             nice = stem.capitalize() if stem.isascii() and stem.islower() else stem
-            return f"操作 {nice}"
+            return f"操作 {nice}" if eff_lang == "zh" else nice
     if window_title:
         tl = str(window_title).strip().lower()
-        for k, v in (
-            ("google chrome", "操作 Chrome"),
-            ("microsoft edge", "操作 Edge"),
-            ("visual studio code", "操作 VS Code"),
-            ("微信", "操作微信"),
-            ("任务管理器", "操作任务管理器"),
-            ("记事本", "操作记事本"),
-            ("设置", "操作系统设置"),
-        ):
+        title_rules = (
+            ("google chrome", "操作 Chrome", "Chrome"),
+            ("microsoft edge", "操作 Edge", "Edge"),
+            ("visual studio code", "操作 VS Code", "VS Code"),
+            ("微信", "操作微信", "WeChat"),
+            ("wechat", "操作微信", "WeChat"),
+            ("任务管理器", "操作任务管理器", "Task Manager"),
+            ("task manager", "操作任务管理器", "Task Manager"),
+            ("记事本", "操作记事本", "Notepad"),
+            ("notepad", "操作记事本", "Notepad"),
+            ("设置", "操作系统设置", "Settings"),
+            ("settings", "操作系统设置", "Settings"),
+        )
+        for k, v_zh, v_en in title_rules:
             if k in tl:
-                return v
+                return v_zh if eff_lang == "zh" else v_en
     return ""
 
 
@@ -519,6 +595,7 @@ def render_pill_image(
     cancel_mode: str = "esc",
     pulse_phase: float = 0.0,
     scale: float = 1.0,
+    lang: str | None = None,
 ) -> Image.Image:
     """
     Render a sleek, Codex / macOS-inspired matte obsidian glass status pill (2x supersampled RGBA)
@@ -527,6 +604,8 @@ def render_pill_image(
     """
     ss = 2  # supersampling for ultra-crisp anti-aliasing
     sc = max(0.85, min(2.0, float(scale)))
+    eff_lang = lang or detect_ui_lang()
+    is_zh = eff_lang == "zh"
     font_main = _get_font(int(round(13.5 * sc * ss)), bold=True)
     font_sub = _get_font(int(round(12.5 * sc * ss)), bold=False)
     font_key = _get_mono_font(int(round(11 * sc * ss)))
@@ -542,19 +621,19 @@ def render_pill_image(
     key_rim = (76, 76, 86, 245)
     key_fg = (234, 234, 240, 250)
 
-    primary_txt = "AI 控制中"
+    primary_txt = "AI 控制中" if is_zh else "AI Controlling"
     secondary_txt = ""
     keycap_txt = ""
     suffix_txt = ""
 
     if state == "paused":
-        primary_txt = "已关闭控屏"
+        primary_txt = "已关闭控屏" if is_zh else "AI Control Off"
         keycap_txt = "Ctrl+Alt+R"
-        suffix_txt = "开启"
+        suffix_txt = "开启" if is_zh else "Enable"
         dot_core = (245, 158, 11, 255)
         dot_halo = (84, 58, 20, 240)
     elif state == "resumed":
-        primary_txt = "已开启控屏"
+        primary_txt = "已开启控屏" if is_zh else "AI Control On"
         dot_core = (52, 211, 153, 255)
         dot_halo = (24, 68, 54, 240)
     else:
@@ -570,10 +649,10 @@ def render_pill_image(
         dot_halo = (v_halo, v_halo, v_halo + 4, 240)
         if cancel_mode == "double_esc":
             keycap_txt = "Esc ×2"
-            suffix_txt = "停止"
+            suffix_txt = "停止" if is_zh else "Stop"
         elif cancel_mode == "esc":
             keycap_txt = "Esc"
-            suffix_txt = "停止"
+            suffix_txt = "停止" if is_zh else "Stop"
 
     tmp = Image.new("RGBA", (10, 10), (0, 0, 0, 0))
     td = ImageDraw.Draw(tmp)
@@ -1182,6 +1261,7 @@ class SafetyOverlayManager:
                 "hooks_armed": self._hooks_armed,
                 "hud_visible": self._hud_visible,
                 "ui_thread_alive": bool(self._ui_thread and self._ui_thread.is_alive()),
+                "ui_lang": detect_ui_lang(),
                 "preferences_path": str(preferences_path()),
             }
 

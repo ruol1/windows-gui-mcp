@@ -683,12 +683,14 @@ def get_cursor_pos() -> tuple[int, int]:
 def mouse_glide_to(
     x: int,
     y: int,
-    duration_ms: int = 110,
+    duration_ms: int = 200,
+    settle_ms: int = 0,
     cancel_check=None,
 ) -> dict:
     """
-    Smoothly glide pointer to physical screen coordinate (x, y) along an ease-out cubic curve.
-    Gives users visual continuity and a brief window to react with Esc before clicking.
+    Smoothly glide pointer to physical screen coordinate (x, y) along an ease-out cubic curve,
+    optionally pausing `settle_ms` on target before clicking so users can see the exact aim
+    and press Esc to cancel before the click lands.
     Skips animation automatically for tiny distances (<24px) or duration_ms <= 0.
     """
     tx, ty = int(x), int(y)
@@ -698,11 +700,19 @@ def mouse_glide_to(
         if cancel_check is not None:
             cancel_check()
         _move_pointer_abs(tx, ty)
-        return {"ok": True, "engine": "win32_sendinput", "action": "mouse_glide", "steps": 1, "x": tx, "y": ty}
+        return {
+            "ok": True,
+            "engine": "win32_sendinput",
+            "action": "mouse_glide",
+            "steps": 1,
+            "settle_ms": 0,
+            "x": tx,
+            "y": ty,
+        }
 
-    # Scale duration smoothly with distance: short hop ~65ms, across-screen ~130ms
-    eff_ms = min(max(55, int(duration_ms)), max(60, int(round(55 + dist * 0.06))))
-    steps = max(6, min(14, eff_ms // 10))
+    # Scale smoothly with distance: short hop ~110-160ms, medium/long hop full duration_ms (~200ms)
+    eff_ms = max(90, min(int(duration_ms), int(round(90 + dist * 0.25))))
+    steps = max(10, min(28, eff_ms // 8))
     step_s = (eff_ms / 1000.0) / steps
     for i in range(1, steps + 1):
         if cancel_check is not None:
@@ -714,7 +724,28 @@ def mouse_glide_to(
         _move_pointer_abs(px, py)
         if i < steps:
             time.sleep(step_s)
-    return {"ok": True, "engine": "win32_sendinput", "action": "mouse_glide", "steps": steps, "x": tx, "y": ty}
+
+    # Interruptible pre-click settle pause after reaching target position
+    actual_settle = max(0, int(settle_ms))
+    if actual_settle > 0:
+        deadline = time.monotonic() + (actual_settle / 1000.0)
+        while True:
+            if cancel_check is not None:
+                cancel_check()
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            time.sleep(min(0.015, rem))
+
+    return {
+        "ok": True,
+        "engine": "win32_sendinput",
+        "action": "mouse_glide",
+        "steps": steps,
+        "settle_ms": actual_settle,
+        "x": tx,
+        "y": ty,
+    }
 
 
 def mouse_move(x: int, y: int) -> dict:
@@ -782,16 +813,17 @@ def mouse_click(
     count: int = 1,
     modifiers: Iterable[str] | None = None,
     smooth_ms: int = 0,
+    settle_ms: int = 0,
     cancel_check=None,
 ) -> dict:
-    """Click physical screen coordinate (x, y) with optional smooth glide and modifier keys (ctrl/shift/alt/win)."""
+    """Click physical screen coordinate (x, y) with optional smooth glide, pre-click settle, and modifiers."""
     if count not in (1, 2, 3):
         raise ValueError("Click count must be 1, 2, or 3.")
     down_flag, up_flag, mdata = _button_spec(button)
     mod_vks = resolve_modifier_vks(modifiers)
 
     if smooth_ms > 0:
-        mouse_glide_to(x, y, duration_ms=smooth_ms, cancel_check=cancel_check)
+        mouse_glide_to(x, y, duration_ms=smooth_ms, settle_ms=settle_ms, cancel_check=cancel_check)
     else:
         if cancel_check is not None:
             cancel_check()

@@ -688,7 +688,9 @@ def _point_click(window_id: str | None, x: int, y: int, button: Button, count: i
         _ensure_foreground(window_id)
         desktop.require_point(window_id, x, y, allow_same_process_popup=True)
     if gui_overlay.is_smooth_cursor():
-        win32_input.mouse_glide_to(int(x), int(y), duration_ms=110, cancel_check=gui_overlay.check_cancelled)
+        win32_input.mouse_glide_to(
+            int(x), int(y), duration_ms=200, settle_ms=200, cancel_check=gui_overlay.check_cancelled
+        )
     gui_overlay.show_click_ripple(int(x), int(y), button=button)
     return _driver("--headed", "mouse-click", f"--xy={x},{y}", "--button", button, "--count", str(count))
 
@@ -1706,9 +1708,10 @@ def gui_find_image(
                 if target_wid:
                     _ensure_foreground(target_wid)
                     desktop.require_point(target_wid, cx, cy, allow_same_process_popup=True)
-                smooth_ms = 110 if gui_overlay.is_smooth_cursor() else 0
-                if smooth_ms > 0:
-                    win32_input.mouse_glide_to(int(cx), int(cy), duration_ms=smooth_ms, cancel_check=gui_overlay.check_cancelled)
+                if gui_overlay.is_smooth_cursor():
+                    win32_input.mouse_glide_to(
+                        int(cx), int(cy), duration_ms=200, settle_ms=200, cancel_check=gui_overlay.check_cancelled
+                    )
                 gui_overlay.show_click_ripple(int(cx), int(cy), button=button)
                 result["click_result"] = win32_input.mouse_click(
                     cx, cy, button=button, count=count, modifiers=modifiers, cancel_check=gui_overlay.check_cancelled
@@ -1854,17 +1857,17 @@ def gui_mouse_click(
                 desktop.require_point(window_id, x, y, allow_same_process_popup=True)
         if action == "move":
             if gui_overlay.is_smooth_cursor():
-                win32_input.mouse_glide_to(int(x), int(y), duration_ms=110, cancel_check=gui_overlay.check_cancelled)
+                win32_input.mouse_glide_to(int(x), int(y), duration_ms=200, settle_ms=0, cancel_check=gui_overlay.check_cancelled)
             return win32_input.mouse_move(x, y)
         if action == "down":
             if gui_overlay.is_smooth_cursor():
-                win32_input.mouse_glide_to(int(x), int(y), duration_ms=110, cancel_check=gui_overlay.check_cancelled)
+                win32_input.mouse_glide_to(int(x), int(y), duration_ms=200, settle_ms=200, cancel_check=gui_overlay.check_cancelled)
             gui_overlay.show_click_ripple(int(x), int(y), button=button)
             return win32_input.mouse_down(x, y, button=button, modifiers=modifiers)
         if action == "up":
             return win32_input.mouse_up(x, y, button=button, modifiers=modifiers)
         if gui_overlay.is_smooth_cursor():
-            win32_input.mouse_glide_to(int(x), int(y), duration_ms=110, cancel_check=gui_overlay.check_cancelled)
+            win32_input.mouse_glide_to(int(x), int(y), duration_ms=200, settle_ms=200, cancel_check=gui_overlay.check_cancelled)
         gui_overlay.show_click_ripple(int(x), int(y), button=button)
         return win32_input.mouse_click(
             x, y, button=button, count=count, modifiers=modifiers, cancel_check=gui_overlay.check_cancelled
@@ -1980,7 +1983,7 @@ def gui_drag(
                     raise ValueError("Provide path, or to_ref / (to_x, to_y).")
                 pts = [p0, p1]
             if gui_overlay.is_smooth_cursor():
-                win32_input.mouse_glide_to(pts[0][0], pts[0][1], duration_ms=110, cancel_check=gui_overlay.check_cancelled)
+                win32_input.mouse_glide_to(pts[0][0], pts[0][1], duration_ms=200, settle_ms=200, cancel_check=gui_overlay.check_cancelled)
             gui_overlay.show_click_ripple(pts[0][0], pts[0][1], button=button)
             res = win32_input.mouse_drag_path(
                 pts,
@@ -1998,7 +2001,7 @@ def gui_drag(
             cmd += ["--from", from_ref]
         elif from_x is not None and from_y is not None:
             if gui_overlay.is_smooth_cursor():
-                win32_input.mouse_glide_to(int(from_x), int(from_y), duration_ms=110, cancel_check=gui_overlay.check_cancelled)
+                win32_input.mouse_glide_to(int(from_x), int(from_y), duration_ms=200, settle_ms=200, cancel_check=gui_overlay.check_cancelled)
             cmd += [f"--from-xy={from_x},{from_y}"]
         else:
             raise ValueError("Provide either from_ref or both from_x and from_y.")
@@ -2463,7 +2466,7 @@ def _gui_smart_input_impl(
                 _ensure_foreground(window_id)
                 desktop.require_point(window_id, x, y, allow_same_process_popup=True)
             if gui_overlay.is_smooth_cursor():
-                win32_input.mouse_glide_to(int(x), int(y), duration_ms=110, cancel_check=gui_overlay.check_cancelled)
+                win32_input.mouse_glide_to(int(x), int(y), duration_ms=200, settle_ms=200, cancel_check=gui_overlay.check_cancelled)
             gui_overlay.show_click_ripple(int(x), int(y), button="left")
             args += [f"--xy={x},{y}"]
         elif ref is None and x is None and y is None:
@@ -2671,7 +2674,7 @@ def gui_interact(
                     _ensure_foreground(window_id)
                     desktop.require_point(window_id, x, y, allow_same_process_popup=True)
                 if gui_overlay.is_smooth_cursor():
-                    win32_input.mouse_glide_to(int(x), int(y), duration_ms=110, cancel_check=gui_overlay.check_cancelled)
+                    win32_input.mouse_glide_to(int(x), int(y), duration_ms=200, settle_ms=0, cancel_check=gui_overlay.check_cancelled)
                 return _driver("--headed", "hover", f"--xy={x},{y}")
             raise ValueError("action='hover' requires either ref or both x and y.")
 

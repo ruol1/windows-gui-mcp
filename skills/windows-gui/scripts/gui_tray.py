@@ -62,10 +62,58 @@ NIF_TIP = 0x00000004
 MF_STRING = 0x00000000
 MF_GRAYED = 0x00000001
 MF_CHECKED = 0x00000008
+MF_POPUP = 0x00000010
 MF_SEPARATOR = 0x00000800
+MF_BYCOMMAND = 0x00000000
 TPM_RIGHTBUTTON = 0x0002
 TPM_NONOTIFY = 0x0080
 TPM_RETURNCMD = 0x0100
+
+_TRAY_I18N: dict[str, dict[str, str]] = {
+    "zh": {
+        "elevated_short": "提权",
+        "standard_short": "标准",
+        "elevated_running": "提权运行中",
+        "standard_running": "标准运行中",
+        "tip_disabled": "AI 控屏已关闭",
+        "tip_running": "运行中 ({elev} :{port})",
+        "header_disabled": "Windows GUI MCP v{ver} · 已关闭控屏",
+        "header_active": "● Windows GUI MCP v{ver} · {elev}",
+        "enable_control": "开启 AI 控屏",
+        "disable_control": "关闭 AI 控屏",
+        "mouse_override": "物理甩鼠接管（大幅移鼠自动停止）",
+        "stop_submenu": "停止电脑操控",
+        "esc_single": "单击 ESC",
+        "esc_double": "双击 ESC",
+        "esc_off": "无",
+        "audit_log": "查看操作审计日志",
+        "quit_daemon": "退出后台服务",
+    },
+    "en": {
+        "elevated_short": "Elevated",
+        "standard_short": "Standard",
+        "elevated_running": "Elevated",
+        "standard_running": "Standard",
+        "tip_disabled": "AI Control Off",
+        "tip_running": "Running ({elev} :{port})",
+        "header_disabled": "Windows GUI MCP v{ver} · AI Control Off",
+        "header_active": "● Windows GUI MCP v{ver} · {elev}",
+        "enable_control": "Enable AI Control",
+        "disable_control": "Disable AI Control",
+        "mouse_override": "Mouse Takeover (Stop on Large Move)",
+        "stop_submenu": "Stop Desktop Control",
+        "esc_single": "Single Esc",
+        "esc_double": "Double Esc",
+        "esc_off": "None",
+        "audit_log": "View Action Audit Log",
+        "quit_daemon": "Exit Background Service",
+    },
+}
+
+
+def get_tray_strings(lang: str | None = None) -> dict[str, str]:
+    eff = lang or gui_overlay.detect_ui_lang()
+    return _TRAY_I18N["zh"] if eff == "zh" else _TRAY_I18N["en"]
 
 DIB_RGB_COLORS = 0
 BI_RGB = 0
@@ -188,6 +236,8 @@ user32.CreatePopupMenu.argtypes = []
 user32.CreatePopupMenu.restype = wintypes.HMENU
 user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
 user32.AppendMenuW.restype = wintypes.BOOL
+user32.CheckMenuRadioItem.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.UINT, wintypes.UINT, wintypes.UINT]
+user32.CheckMenuRadioItem.restype = wintypes.BOOL
 user32.TrackPopupMenu.argtypes = [
     wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int,
     ctypes.c_int, wintypes.HWND, ctypes.c_void_p,
@@ -352,8 +402,9 @@ class TrayIconManager:
         return bool(st.get("paused") and st.get("pause_reason") == "manual_pause")
 
     def _tooltip_text(self, disabled: bool) -> str:
-        elev = "提权" if self._is_elevated else "标准"
-        state_str = "AI 控屏已关闭" if disabled else f"运行中 ({elev} :{self._port})"
+        tr = get_tray_strings()
+        elev = tr["elevated_short"] if self._is_elevated else tr["standard_short"]
+        state_str = tr["tip_disabled"] if disabled else tr["tip_running"].format(elev=elev, port=self._port)
         return f"Windows GUI MCP v{self._version} · {state_str}"[:127]
 
     def _sync_icon(self, force_add: bool = False) -> None:
@@ -401,19 +452,21 @@ class TrayIconManager:
 
     def _show_context_menu(self) -> None:
         st = gui_overlay.status()
+        tr = get_tray_strings()
         disabled = bool(st.get("paused") and st.get("pause_reason") == "manual_pause")
         mouse_ovr = bool(st.get("mouse_override"))
         cm = str(st.get("cancel_mode") or "esc")
-        elev = "提权运行中" if self._is_elevated else "标准运行中"
+        elev = tr["elevated_running"] if self._is_elevated else tr["standard_running"]
         header = (
-            f"Windows GUI MCP v{self._version} · 已关闭控屏"
+            tr["header_disabled"].format(ver=self._version)
             if disabled
-            else f"● Windows GUI MCP v{self._version} · {elev}"
+            else tr["header_active"].format(ver=self._version, elev=elev)
         )
 
         hmenu = user32.CreatePopupMenu()
         if not hmenu:
             return
+        hsub = user32.CreatePopupMenu()
         try:
             user32.AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, header)
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
@@ -421,36 +474,27 @@ class TrayIconManager:
                 hmenu,
                 MF_STRING,
                 ID_TOGGLE_ENABLED,
-                "开启 AI 控屏" if disabled else "关闭 AI 控屏",
+                tr["enable_control"] if disabled else tr["disable_control"],
             )
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
             user32.AppendMenuW(
                 hmenu,
                 MF_STRING | (MF_CHECKED if mouse_ovr else 0),
                 ID_TOGGLE_MOUSE_OVR,
-                "物理甩鼠接管（大幅移鼠自动停止）",
+                tr["mouse_override"],
             )
-            user32.AppendMenuW(
-                hmenu,
-                MF_STRING | (MF_CHECKED if cm == "esc" else 0),
-                ID_ESC_SINGLE,
-                "单按 Esc 急停（推荐）",
-            )
-            user32.AppendMenuW(
-                hmenu,
-                MF_STRING | (MF_CHECKED if cm == "double_esc" else 0),
-                ID_ESC_DOUBLE,
-                "双击 Esc 急停（防输入法误触）",
-            )
-            user32.AppendMenuW(
-                hmenu,
-                MF_STRING | (MF_CHECKED if cm == "off" else 0),
-                ID_ESC_OFF,
-                "关闭 Esc 急停",
-            )
+            if hsub:
+                user32.AppendMenuW(hsub, MF_STRING, ID_ESC_SINGLE, tr["esc_single"])
+                user32.AppendMenuW(hsub, MF_STRING, ID_ESC_DOUBLE, tr["esc_double"])
+                user32.AppendMenuW(hsub, MF_STRING, ID_ESC_OFF, tr["esc_off"])
+                checked_id = (
+                    ID_ESC_DOUBLE if cm == "double_esc" else (ID_ESC_OFF if cm == "off" else ID_ESC_SINGLE)
+                )
+                user32.CheckMenuRadioItem(hsub, ID_ESC_SINGLE, ID_ESC_OFF, checked_id, MF_BYCOMMAND)
+                user32.AppendMenuW(hmenu, MF_POPUP, int(hsub), tr["stop_submenu"])
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
-            user32.AppendMenuW(hmenu, MF_STRING, ID_OPEN_AUDIT, "查看操作审计日志")
-            user32.AppendMenuW(hmenu, MF_STRING, ID_QUIT_DAEMON, "退出后台服务")
+            user32.AppendMenuW(hmenu, MF_STRING, ID_OPEN_AUDIT, tr["audit_log"])
+            user32.AppendMenuW(hmenu, MF_STRING, ID_QUIT_DAEMON, tr["quit_daemon"])
 
             pt = wintypes.POINT()
             user32.GetCursorPos(ctypes.byref(pt))
@@ -467,6 +511,7 @@ class TrayIconManager:
             user32.PostMessageW(self._hwnd, WM_NULL, 0, 0)
             self._handle_menu_cmd(int(cmd))
         finally:
+            # Destroying the parent popup menu also destroys any attached child submenus
             user32.DestroyMenu(hmenu)
 
     def _handle_menu_cmd(self, cmd: int) -> None:

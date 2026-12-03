@@ -1015,10 +1015,39 @@ class TestGroup8V22UXUpgrades(unittest.TestCase):
         self.assertTrue(gui_overlay.is_restore_focus())
 
     def test_macro_task_friendly_app_and_prefs_persistence(self):
-        self.assertEqual(gui_overlay.friendly_app_label("chrome.exe"), "操作 Chrome")
-        self.assertEqual(gui_overlay.friendly_app_label("Weixin.exe"), "操作微信")
-        self.assertEqual(gui_overlay.friendly_app_label("Taskmgr.exe"), "操作任务管理器")
+        self.assertEqual(gui_overlay.friendly_app_label("chrome.exe", lang="zh"), "操作 Chrome")
+        self.assertEqual(gui_overlay.friendly_app_label("Weixin.exe", lang="zh"), "操作微信")
+        self.assertEqual(gui_overlay.friendly_app_label("Taskmgr.exe", lang="zh"), "操作任务管理器")
+        self.assertEqual(gui_overlay.friendly_app_label("chrome.exe", lang="en"), "Chrome")
+        self.assertEqual(gui_overlay.friendly_app_label("Weixin.exe", lang="en"), "WeChat")
+        self.assertEqual(gui_overlay.friendly_app_label("Taskmgr.exe", lang="en"), "Task Manager")
         self.assertEqual(gui_overlay.friendly_app_label("python.exe"), "")
+
+        # Verify OS-language auto-detection override (WINDOWS_GUI_LANG) for HUD & tray
+        orig_lang = os.environ.get("WINDOWS_GUI_LANG")
+        try:
+            os.environ["WINDOWS_GUI_LANG"] = "en"
+            self.assertEqual(gui_overlay.detect_ui_lang(), "en")
+            im_en = gui_overlay.render_pill_image("active", "Chrome", cancel_mode="esc")
+            self.assertGreater(im_en.width, 120)
+            tr_en = gui_tray.get_tray_strings()
+            self.assertEqual(tr_en["stop_submenu"], "Stop Desktop Control")
+            self.assertEqual(tr_en["esc_single"], "Single Esc")
+            self.assertEqual(tr_en["esc_double"], "Double Esc")
+            self.assertEqual(tr_en["esc_off"], "None")
+
+            os.environ["WINDOWS_GUI_LANG"] = "zh"
+            self.assertEqual(gui_overlay.detect_ui_lang(), "zh")
+            tr_zh = gui_tray.get_tray_strings()
+            self.assertEqual(tr_zh["stop_submenu"], "停止电脑操控")
+            self.assertEqual(tr_zh["esc_single"], "单击 ESC")
+            self.assertEqual(tr_zh["esc_double"], "双击 ESC")
+            self.assertEqual(tr_zh["esc_off"], "无")
+        finally:
+            if orig_lang is None:
+                os.environ.pop("WINDOWS_GUI_LANG", None)
+            else:
+                os.environ["WINDOWS_GUI_LANG"] = orig_lang
 
         st = mcp_server.gui_control(action="set_task", task="新建 GitHub 仓库")
         self.assertEqual(st["task"], "新建 GitHub 仓库")
@@ -1057,11 +1086,15 @@ class TestGroup8V22UXUpgrades(unittest.TestCase):
             self.assertEqual(r_small["steps"], 1)
             self.assertEqual(moved, [(110, 108)])
 
-            # Long hop glides smoothly along ease-out intermediate points and ends at exact target
+            # Long hop glides smoothly (~200ms) + settles on target before click
             moved.clear()
-            r_long = win32_input.mouse_glide_to(600, 400, duration_ms=90)
-            self.assertGreaterEqual(r_long["steps"], 6)
-            self.assertEqual(moved[-1], (600, 400))
+            t0 = time.perf_counter()
+            r_long = win32_input.mouse_glide_to(900, 500, duration_ms=200, settle_ms=80)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertGreaterEqual(r_long["steps"], 10)
+            self.assertEqual(r_long["settle_ms"], 80)
+            self.assertEqual(moved[-1], (900, 500))
+            self.assertGreaterEqual(elapsed_ms, 220.0)
 
             # Cancel callback mid-glide aborts immediately before reaching target
             calls = {"n": 0}
@@ -1072,7 +1105,23 @@ class TestGroup8V22UXUpgrades(unittest.TestCase):
                     raise gui_overlay.UserCancelledError({"ok": False, "error_code": "USER_CANCELLED_ESC"})
 
             with self.assertRaises(gui_overlay.UserCancelledError):
-                win32_input.mouse_glide_to(900, 700, duration_ms=100, cancel_check=abort_on_second)
+                win32_input.mouse_glide_to(900, 700, duration_ms=200, settle_ms=200, cancel_check=abort_on_second)
+
+            # Cancel callback during settle pause also aborts before click lands
+            settle_trigger = {"done_glide": False}
+
+            def abort_in_settle():
+                if settle_trigger["done_glide"]:
+                    raise gui_overlay.UserCancelledError({"ok": False, "error_code": "USER_CANCELLED_ESC"})
+
+            def track_move(x, y):
+                moved.append((x, y))
+                if (x, y) == (900, 700):
+                    settle_trigger["done_glide"] = True
+
+            with mock.patch.object(win32_input, "_move_pointer_abs", side_effect=track_move):
+                with self.assertRaises(gui_overlay.UserCancelledError):
+                    win32_input.mouse_glide_to(900, 700, duration_ms=100, settle_ms=200, cancel_check=abort_in_settle)
 
     def test_auto_focus_restore_and_guards(self):
         from unittest import mock
