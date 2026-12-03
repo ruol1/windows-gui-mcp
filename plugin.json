@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "windows-gui",
   "displayName": "Windows GUI Automation",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "author": {
     "name": "Ye Qiu",
     "url": "https://github.com/ruol1"
@@ -13,7 +13,7 @@
     "url": "https://github.com/ruol1/windows-gui-mcp"
   },
   "logo": "assets/logo.png",
-  "description": "Full-featured Windows desktop automation (26 MCP tools): UIA accessibility tree, Set-of-Mark annotations, warm persistent WinRT OCR/UIA/OS worker, pure-PIL icon matching, full Win32 SendInput keyboard/mouse, rich clipboard (text/image/files/HTML/RTF), Windows 11 OS controls, and optional Chrome/Edge CDP hybrid bridge.",
+  "description": "Full-featured Windows desktop automation (27 MCP tools): capture-excluded safety HUD & Esc/mouse-override takeover fence, UIA accessibility tree, Set-of-Mark annotations, warm persistent WinRT OCR/UIA/OS worker, pure-PIL icon matching, full Win32 SendInput keyboard/mouse, rich clipboard (text/image/files/HTML/RTF), Windows 11 OS controls, and optional Chrome/Edge CDP hybrid bridge.",
   "suggestedPrompts": [
     "List currently open Windows apps and inspect the UI elements of a target window",
     "Capture a coordinate-ruled screenshot or use OCR and icon matching to operate a desktop app",

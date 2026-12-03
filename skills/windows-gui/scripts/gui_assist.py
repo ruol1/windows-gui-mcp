@@ -1690,7 +1690,15 @@ def cmd_smart_input(args):
             time.sleep(0.04)
 
         char_delay = int(getattr(args, "char_delay_ms", 0) or 0)
-        type_res = win32_input.type_unicode(text, delay_ms=char_delay, press_enter=bool(args.enter))
+        cancel_cb = None
+        try:
+            import gui_overlay as _go
+            cancel_cb = _go.check_cancelled
+        except Exception:
+            cancel_cb = None
+        type_res = win32_input.type_unicode(
+            text, delay_ms=char_delay, press_enter=bool(args.enter), cancel_check=cancel_cb
+        )
         return _finish(
             {
                 "ok": bool(type_res.get("ok")),

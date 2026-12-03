@@ -2,15 +2,15 @@
   <img src="assets/logo.png" alt="Windows GUI Automation Plugin Logo" width="108" />
   <h1>Windows GUI Automation (MCP Plugin)</h1>
   <p>
-    <strong>26-Tool Hybrid Windows Desktop Automation Engine for Antigravity &amp; MCP Clients</strong><br />
-    4-Tier Perception Routing · Warm PowerShell Worker (6–45× Speedup) · Pure-PIL Icon Matching · Full Win32 SendInput · Optional Zero-Dep CDP
+    <strong>27-Tool Hybrid Windows Desktop Automation Engine for Antigravity &amp; MCP Clients</strong><br />
+    Capture-Excluded Safety HUD &amp; Esc Takeover · 4-Tier Perception · Warm PowerShell Worker (6–45×) · Pure-PIL Icon Match · Full Win32 SendInput · Opt. Zero-Dep CDP
   </p>
   <p>
     <strong>English</strong> | <a href="README_zh.md">简体中文</a>
   </p>
   <p>
-    <img src="https://img.shields.io/badge/version-2.0.0-2563EB?style=flat-square" alt="Version 2.0.0" />
-    <img src="https://img.shields.io/badge/MCP%20Tools-26-059669?style=flat-square" alt="26 MCP Tools" />
+    <img src="https://img.shields.io/badge/version-2.1.0-2563EB?style=flat-square" alt="Version 2.1.0" />
+    <img src="https://img.shields.io/badge/MCP%20Tools-27-059669?style=flat-square" alt="27 MCP Tools" />
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?style=flat-square" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/deps-Python%203.10%2B%20%7C%20Pillow%20%7C%20mcp%3C2-4F46E5?style=flat-square" alt="Minimal Dependencies" />
     <img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square" alt="MIT License" />
@@ -21,7 +21,7 @@
 
 **`windows-gui`** is a production-grade [Antigravity](https://antigravity.google) plugin and standalone MCP server that gives AI agents fast, reliable, semantic-first control over **the entire Windows desktop** — from standard WinUI/UWP/Tauri/Electron apps and normal logged-in browsers, to zero-UIA self-drawn apps (e.g. WeChat 4.x Qt5, HTML5 `<canvas>`), Windows 11 OS controls, rich clipboards, and (optionally) elevated Administrator windows.
 
-All **26 MCP tools** run with **zero GPU, zero OpenCV, zero NumPy, and zero Playwright dependencies** — only Python stdlib, `Pillow`, `mcp<2`, native Win32/WinRT APIs, and the upstream Rust CLI [`vercel-labs/agent-desktop`](https://github.com/vercel-labs/agent-desktop) (downloaded and SHA-256 verified automatically by `scripts/setup.ps1`).
+All **27 MCP tools** run with **zero GPU, zero OpenCV, zero NumPy, and zero Playwright dependencies** — only Python stdlib, `Pillow`, `mcp<2`, native Win32/WinRT APIs, and the upstream Rust CLI [`vercel-labs/agent-desktop`](https://github.com/vercel-labs/agent-desktop) (downloaded and SHA-256 verified automatically by `scripts/setup.ps1`).
 
 ![Windows GUI MCP v2.0 4-Tier Perception Architecture & 6–45× Warm Benchmarks](docs/images/architecture_benchmarks.png)
 
@@ -128,11 +128,12 @@ v2.0 executes `gui_assist` commands **in-process** (eliminating ~250–350 ms `p
 | **UIA Document Text Extraction** (Calculator) | `723.5 ms` | **`288.3 ms`** | **2.5×** |
 | **Worker Crash Auto-Respawn** (`taskkill /F` → transparent recovery) | N/A | **`493.1 ms`** | **Zero error** |
 
-### All 26 MCP Tools (`windows-gui_desktop`)
+### All 27 MCP Tools (`windows-gui_desktop`)
 
 | Category | Tools | Highlights |
 | :--- | :--- | :--- |
-| **Diagnostics & Recovery** | `gui_doctor`, `gui_recover` | Verifies `WinSta0\Default`, elevation, DPI, `SnapshotOK`, & `PowerShellWorker`; kills stuck helpers, recycles worker, hardens `AGENT_DESKTOP_HOME` DACL, hot-reloads modules |
+| **Safety HUD & Takeover** | `gui_control` | Capture-excluded (`WDA_EXCLUDEFROMCAPTURE`) frosted status pill, 4-edge glow border & click ripples; hardware `Esc` / `double_esc` / optional physical `mouse_override` stop (6 s auto-reset window) + persistent manual `pause` / `resume` (`Ctrl+Alt+R`) |
+| **Diagnostics & Recovery** | `gui_doctor`, `gui_recover` | Verifies `WinSta0\Default`, elevation, DPI, `SnapshotOK`, `PowerShellWorker`, & `SafetyOverlay`; kills stuck helpers, recycles worker, hardens `AGENT_DESKTOP_HOME` DACL, hot-reloads modules |
 | **Window & App Lifecycle** | `gui_list_windows`, `gui_window_action` | EN/ZH app discovery via Registry `App Paths`, Start Menu `.lnk` (uninstaller/CMD-filtered), Store UWP (`Get-StartApps`), & URI schemes (`ms-settings:*`); DWM-aware `snap_left`/`snap_right`/`center`/`move_to_monitor`/`set_topmost` |
 | **4-Tier Perception** | `gui_browser_cdp`, `gui_extract_text`, `gui_snapshot`, `gui_find`, `gui_get`, `gui_annotate`, `gui_ocr_find`, `gui_screenshot`, `gui_find_image`, `gui_inspect_point` | Optional stdlib RFC 6455 CDP (Shadow DOM); UIA `TextPattern` + `WM_GETOBJECT` wake + Document-cropped dedup OCR; 8-snapshot LRU ref cache; pure-PIL 3-stage NCC icon matcher (alpha-mask aware); RGB/cursor/caret probe; 4-edge coordinate ruler |
 | **Full Win32 Input** | `gui_click`, `gui_check`, `gui_interact`, `gui_press`, `gui_mouse_click`, `gui_scroll`, `gui_drag`, `gui_smart_input` | 40B x64 `SendInput` ABI: `middle`/`x1`/`x2` + modifier clicks, horizontal `HWHEEL`, `Ctrl+wheel`, multi-point `path` drag, UIA `set-value`, lossless clipboard paste, and auto-paced CJK `KEYEVENTF_UNICODE` |
@@ -147,7 +148,7 @@ Every capability in v2.0 has been stress-tested across a **zero-UIA / zero-text 
 
 ![v2.0 Adversarial Eval & 6-Framework Real Desktop App Matrix](docs/images/eval_matrix.png)
 
-Run the zero-dependency `unittest` regression suite anytime (**21/21 tests pass in ~4.1s**, including CJK pacing, worker `taskkill` recovery, and a built-in mock RFC 6455 CDP server):
+Run the zero-dependency `unittest` regression suite anytime (**26/26 tests pass in ~5.2s**, including `WDA_EXCLUDEFROMCAPTURE` HUD, physical vs injected `Esc`/`double_esc`/`mouse_override` hooks, CJK pacing, worker `taskkill` recovery, and a built-in mock RFC 6455 CDP server):
 
 ```powershell
 # Offline unit + integration + worker crash-recovery + mock RFC 6455 CDP tests

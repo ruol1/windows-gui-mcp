@@ -1,29 +1,50 @@
 ---
 name: windows-gui
 description: >-
-  Use the windows-gui MCP server (26 tools) to inspect and operate any Windows
+  Use the windows-gui MCP server (27 tools) to inspect and operate any Windows
   desktop application (including elevated admin apps when running the HTTP
   daemon), context menus, taskbar, system tray, notification center, OS controls
   (volume, brightness, virtual desktops, keep-awake, processes, multi-monitor),
   rich clipboard (text/image read & write/files/HTML/RTF), and optional local
-  Chrome/Edge CDP debugging ports. Features in-process helper execution, a
-  persistent warm PowerShell JSON-RPC worker (6-45x faster OCR/UIA/OS ops), fast
-  Win32 GDI BitBlt screenshots with 4-edge ruler, full Win32 SendInput keyboard
-  and mouse engine (modifier clicks, x1/x2, horizontal/Ctrl+wheel, multi-point
-  drag, KEYEVENTF_UNICODE typing), pure-PIL coarse-to-fine icon matching
-  (gui_find_image), pixel/cursor/caret probing (gui_inspect_point), visual & OCR
-  smart waits, 8-snapshot LRU ref caching, and high-speed gui_batch macros.
+  Chrome/Edge CDP debugging ports. Features a capture-excluded floating HUD &
+  click ripple (WDA_EXCLUDEFROMCAPTURE), hardware-level Esc / double-Esc /
+  mouse-override emergency stop with MCP pause fence (gui_control), in-process
+  helper execution, a persistent warm PowerShell JSON-RPC worker (6-45x faster
+  OCR/UIA/OS ops), fast Win32 GDI BitBlt screenshots with 4-edge ruler, full
+  Win32 SendInput keyboard and mouse engine, pure-PIL coarse-to-fine icon
+  matching (gui_find_image), pixel/cursor/caret probing (gui_inspect_point),
+  visual & OCR smart waits, 8-snapshot LRU ref caching, and high-speed gui_batch
+  macros.
 ---
 
 # Windows desktop tools
 
 Prefer the plugin's MCP tools. The enabled plugin exposes `windows-gui_desktop`
-(**26 tools**). Begin a desktop task with `gui_doctor` when unsure of desktop
+(**27 tools**). Begin a desktop task with `gui_doctor` when unsure of desktop
 state; proceed when it reports `WinSta0`, `Default`, `SnapshotOK: true`, and
 `Passed: true` (and check `IsElevated: true` when operating administrator
 windows like Task Manager or installers).
 
-## Autonomy & human-handoff rules
+## Autonomy, human-handoff & emergency-stop rules
+
+- **STRICT STOP on user interruption (`USER_CANCELLED_ESC` / `USER_CANCELLED_MOUSE`)**:
+  - Whenever ANY tool returns `user_interrupted: true` or `do_not_retry: true`
+    (the user physically pressed `Esc` or moved the mouse to take over control),
+    **STOP ALL GUI ACTIONS IMMEDIATELY**. Do NOT retry, do NOT call `gui_recover`,
+    and do NOT call `gui_control(action="resume")` on your own! Tell the user
+    you have stopped desktop control and ask how they want to proceed.
+  - Physical `Esc` / mouse-override fences automatically reset after `cancel_window_s`
+    (default `6.0 s`) so future user tasks run seamlessly without manual unlocking;
+    if the user explicitly asks to resume sooner (or after a persistent manual
+    `gui_control(action="pause")`), call `gui_control(action="resume")`.
+- **Safety HUD & takeover preferences (`gui_control`)**:
+  - While mutating desktop tools run, a capture-excluded (`WDA_EXCLUDEFROMCAPTURE`)
+    floating status pill, thin screen glow border, and click ripples show live
+    status to the user while remaining **100% invisible to screenshots/OCR**.
+  - Use `gui_control(action="configure", ...)` if the user asks to switch
+    `cancel_mode` (`"esc"` | `"double_esc"` | `"off"`), toggle `mouse_override`
+    (`mouse_override_px`), or enable/disable `hud_enabled`, `border_enabled`, or
+    `click_ripple`.
 
 - **Auto-launch missing apps (do NOT ask the user to open them)**: if a target
   app (e.g. Chrome, Edge, WeChat / 微信, Word, Typora, Store/UWP apps like
@@ -114,12 +135,13 @@ Apply these verified shortcuts to avoid trial-and-error delays:
 - **Tier 2 — In-session recovery via `gui_recover`**: kills stuck helpers, recycles the persistent PowerShell worker, cleans stale `%TEMP%\agy_windows_gui` files, clears ref caches, hardens state dir DACL, hot-reloads all helper modules, verifies `WinSta0\Default`, and restores/focuses or relaunches the target app.
 - **Tier 3 — Host / OS-level diagnosis**: unlock/dismiss UAC on `locked_or_secure_desktop`; restart `AntigravityWindowsGuiMcp` Scheduled Task if HTTP daemon disconnects or `mcp_server.py` was upgraded.
 
-## Tool reference (26 tools)
+## Tool reference (27 tools)
 
 | Tool | Purpose |
 | --- | --- |
-| `gui_doctor` | Desktop session, `IsElevated`, transport, DPI, driver, OCR, `SnapshotOK`, & `PowerShellWorker` health |
-| `gui_recover` | Kill stuck helpers, recycle PS worker, clean temp files, harden DACL, hot-reload modules, restore/relaunch |
+| `gui_doctor` | Desktop session, `IsElevated`, transport, DPI, driver, OCR, `SnapshotOK`, `PowerShellWorker`, & `SafetyOverlay` health |
+| `gui_control` | Status, pause, resume (cooldown-guarded), live HUD/Esc/double-Esc/mouse-override/ripple config, & `test_hud` preview |
+| `gui_recover` | Kill stuck helpers, recycle PS worker, clean temp files, harden DACL, hot-reload modules (preserves user pause), restore/relaunch |
 | `gui_list_windows` | List visible windows (optional case-insensitive EN/ZH `app` filter) |
 | `gui_window_action` | `launch` (Registry/Start Menu/Store UWP/URI), `focus`, `restore`, `minimize`, `maximize`, `move`, `resize`, `close`, `snap_left`, `snap_right`, `center`, `move_to_monitor`, `set_topmost` |
 | `gui_screenshot` | Fast clean JPEG (Win32 GDI `BitBlt` for `screen=True`, blank-GPU-frame `PrintWindow` DWM fallback), `monitor_index`, `max_width`, `region`, `zoom`, 4-edge `grid` |

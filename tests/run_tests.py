@@ -27,6 +27,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import cdp_bridge
 import desktop_scope
+import gui_overlay
 import ps_worker
 
 
@@ -168,6 +169,7 @@ def main() -> int:
             ok = run_live_headless_cdp_test()
         return 0 if ok else 1
     finally:
+        gui_overlay.shutdown()
         ps_worker.reset()
 
 

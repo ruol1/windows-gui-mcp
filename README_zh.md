@@ -2,15 +2,15 @@
   <img src="assets/logo.png" alt="Windows GUI Automation 插件图标" width="108" />
   <h1>Windows GUI Automation（Antigravity / MCP 插件）</h1>
   <p>
-    <strong>26 工具混合架构 Windows 全桌面自动化引擎</strong><br />
-    四层感知路由 · 常驻 PowerShell Worker（6–45× 提速）· 纯 PIL 图标匹配 · 全功能 Win32 SendInput · 可选零依赖 CDP
+    <strong>27 工具混合架构 Windows 全桌面自动化引擎</strong><br />
+    截屏隐形安全 HUD 与 Esc 急停接管 · 四层感知路由 · 常驻 PowerShell Worker（6–45×）· 纯 PIL 图标匹配 · 全功能 Win32 SendInput · 可选零依赖 CDP
   </p>
   <p>
     <a href="README.md">English</a> | <strong>简体中文</strong>
   </p>
   <p>
-    <img src="https://img.shields.io/badge/version-2.0.0-2563EB?style=flat-square" alt="版本 2.0.0" />
-    <img src="https://img.shields.io/badge/MCP%20Tools-26-059669?style=flat-square" alt="26 个 MCP 工具" />
+    <img src="https://img.shields.io/badge/version-2.1.0-2563EB?style=flat-square" alt="版本 2.1.0" />
+    <img src="https://img.shields.io/badge/MCP%20Tools-27-059669?style=flat-square" alt="27 个 MCP 工具" />
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?style=flat-square" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/deps-Python%203.10%2B%20%7C%20Pillow%20%7C%20mcp%3C2-4F46E5?style=flat-square" alt="极简依赖" />
     <img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square" alt="MIT 协议" />
@@ -21,7 +21,7 @@
 
 **`windows-gui`** 是一套面向 [Antigravity](https://antigravity.google) 及任意标准 MCP 客户端的生产级 **Windows 全桌面自动化引擎**。它让 AI Agent 以「语义优先、低 Token、低延迟」的方式可靠操作整个 Windows 桌面——覆盖常规 WinUI/UWP/Tauri/Electron 软件与日常已登录浏览器、无 UIA 控件树的自绘软件（如微信 4.x Qt5、HTML5 `<canvas>`）、Windows 11 原生系统控制、富媒体剪贴板，以及（可选的）管理员权限窗口。
 
-全部 **26 个 MCP 工具** 均在 **零 GPU、零 OpenCV、零 NumPy、零 Playwright** 依赖下运行——仅需 Python 标准库、`Pillow`、`mcp<2`、Windows 原生 Win32/WinRT API 以及上游开源 Rust 引擎 [`vercel-labs/agent-desktop`](https://github.com/vercel-labs/agent-desktop)（由 `scripts/setup.ps1` 自动下载并校验 SHA-256）。
+全部 **27 个 MCP 工具** 均在 **零 GPU、零 OpenCV、零 NumPy、零 Playwright** 依赖下运行——仅需 Python 标准库、`Pillow`、`mcp<2`、Windows 原生 Win32/WinRT API 以及上游开源 Rust 引擎 [`vercel-labs/agent-desktop`](https://github.com/vercel-labs/agent-desktop)（由 `scripts/setup.ps1` 自动下载并校验 SHA-256）。
 
 ![Windows GUI MCP v2.0 四层感知路由与 6–45× 实测提速对比](docs/images/architecture_benchmarks.png)
 
@@ -128,11 +128,12 @@ v2.0 将 `gui_assist` 改为 **In-Process 进程内直调**（砍掉每次 ~250�
 | **UIA 文档文本提取（计算器实测）** | `723.5 ms` | **`288.3 ms`** | **2.5×** |
 | **Worker 强杀崩溃自愈（`taskkill /F` → 透明重拉）** | N/A | **`493.1 ms`** | **零报错** |
 
-### 全部 26 个 MCP 工具一览（`windows-gui_desktop`）
+### 全部 27 个 MCP 工具一览（`windows-gui_desktop`）
 
 | 模块分类 | 工具清单 | 核心能力 |
 | :--- | :--- | :--- |
-| **诊断与自愈** | `gui_doctor`, `gui_recover` | 检测 `WinSta0\Default`、权限、DPI、`SnapshotOK` 与 `PowerShellWorker`；清理僵死子进程、重启 Worker、两步加固状态目录 DACL、热重载全部模块 |
+| **安全 HUD 与接管** | `gui_control` | 截屏隐形（`WDA_EXCLUDEFROMCAPTURE`）毛玻璃状态胶囊、屏幕细微光边框与点击涟漪；硬件级 `Esc` / `double_esc` / 可选物理甩鼠急停（6 秒自动复位，不阻塞后续新任务）+ 显式长期 `pause`/`resume`（`Ctrl+Alt+R`） |
+| **诊断与自愈** | `gui_doctor`, `gui_recover` | 检测 `WinSta0\Default`、权限、DPI、`SnapshotOK`、`PowerShellWorker` 与 `SafetyOverlay`；清理僵死子进程、重启 Worker、两步加固状态目录 DACL、热重载全部模块 |
 | **窗口与冷启动** | `gui_list_windows`, `gui_window_action` | 中英文全自动发现（注册表 `App Paths` / 开始菜单 `.lnk` 过滤卸载项 / 微软商店 UWP `Get-StartApps` / URI `ms-settings:*`）；DWM 边框补偿分屏（`snap_left`/`snap_right`/`center`/`move_to_monitor`/`set_topmost`） |
 | **四层感知路由** | `gui_browser_cdp`, `gui_extract_text`, `gui_snapshot`, `gui_find`, `gui_get`, `gui_annotate`, `gui_ocr_find`, `gui_screenshot`, `gui_find_image`, `gui_inspect_point` | 可选 stdlib RFC 6455 CDP（直穿 Shadow DOM）；UIA `TextPattern` + `WM_GETOBJECT` 唤醒 + 正文裁剪去重 OCR；8 快照 LRU 缓存；纯 PIL 3 阶段 NCC 图标匹配（支持透明 Alpha 内蚀）；像素 RGB/光标/插入符探针；四边透明物理标尺 |
 | **全功能 Win32 输入** | `gui_click`, `gui_check`, `gui_interact`, `gui_press`, `gui_mouse_click`, `gui_scroll`, `gui_drag`, `gui_smart_input` | 严格 40B x64 `SendInput` ABI：中键/`x1`/`x2` + 修饰键点击、水平 `HWHEEL`、`Ctrl+滚轮`、多航点折线拖拽 `path`、UIA 直填、无损剪贴板粘贴、零剪贴板 CJK 自动节流 `KEYEVENTF_UNICODE` |
@@ -147,7 +148,7 @@ v2.0 已通过**零 UIA / 零文字 / 禁用粘贴 HTML5 `<canvas>` 地狱压测
 
 ![v2.0 实战压测与六类异构桌面栈验收矩阵](docs/images/eval_matrix.png)
 
-随时可运行零外部测试依赖的自动化回归套件（**21/21 测试约 4.1 秒全绿**，含 CJK 自动节流、Worker 强杀自愈与内置 Mock RFC 6455 CDP 服务器）：
+随时可运行零外部测试依赖的自动化回归套件（**26/26 测试约 5.2 秒全绿**，含 `WDA_EXCLUDEFROMCAPTURE` HUD、物理/注入 `Esc`/`double_esc`/`mouse_override` 钩子、CJK 自动节流、Worker 强杀自愈与内置 Mock RFC 6455 CDP 服务器）：
 
 ```powershell
 # 离线单元测试 + 集成测试 + Worker 强杀自愈 + Mock RFC 6455 CDP 验证

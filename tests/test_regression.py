@@ -42,6 +42,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import cdp_bridge
 import desktop_scope
 import gui_assist
+import gui_overlay
 import mcp_server
 import ps_worker
 import vision_tools
@@ -59,6 +60,7 @@ class TestGroup1Core(unittest.TestCase):
         py_files = [
             "desktop_scope.py",
             "gui_assist.py",
+            "gui_overlay.py",
             "win32_input.py",
             "vision_tools.py",
             "win_system.py",
@@ -99,9 +101,10 @@ class TestGroup1Core(unittest.TestCase):
                 for d in node.decorator_list
             )
         ]
-        self.assertEqual(len(tools), 26, f"Expected 26 MCP tools, got {len(tools)}: {tools}")
+        self.assertEqual(len(tools), 27, f"Expected 27 MCP tools, got {len(tools)}: {tools}")
         for required in (
             "gui_doctor",
+            "gui_control",
             "gui_recover",
             "gui_screenshot",
             "gui_extract_text",
@@ -690,8 +693,261 @@ class TestGroup6CDPBridge(unittest.TestCase):
             self.assertTrue(cls["ok"])
 
 
+# ---------------------------------------------------------------------------
+# Group 7: Safety HUD Overlay, Click Ripple & Esc / Mouse-Override Fence (v2.1)
+# ---------------------------------------------------------------------------
+class TestGroup7SafetyOverlay(unittest.TestCase):
+    def tearDown(self):
+        gui_overlay.resume(force=True)
+        gui_overlay.configure(
+            hud_enabled=True,
+            border_enabled=True,
+            click_ripple=True,
+            cancel_mode="esc",
+            mouse_override=False,
+            mouse_override_px=180,
+            idle_hide_ms=2200,
+            cancel_window_s=6.0,
+            resume_cooldown_s=2.0,
+        )
+
+    def test_hud_pill_ripple_render_and_premul_bgra(self):
+        for st in ("active", "paused", "resumed"):
+            im = gui_overlay.render_pill_image(st, "批量 2/5: smart_input", cancel_mode="double_esc", scale=1.25)
+            self.assertEqual(im.mode, "RGBA")
+            self.assertGreater(im.width, 120)
+            self.assertGreater(im.height, 30)
+            raw = gui_overlay._rgba_to_premul_bgra(im)
+            self.assertEqual(len(raw), im.width * im.height * 4)
+
+        rip = gui_overlay.render_ripple_image(84, 0.35, (59, 130, 246))
+        self.assertEqual(rip.size, (84, 84))
+        self.assertEqual(len(gui_overlay._rgba_to_premul_bgra(rip)), 84 * 84 * 4)
+
+    def test_gui_control_configure_pause_cooldown_and_resume(self):
+        cfg = mcp_server.gui_control(
+            action="configure",
+            cancel_mode="double_esc",
+            mouse_override=True,
+            mouse_override_px=220,
+            click_ripple=True,
+            resume_cooldown_s=1.2,
+        )
+        self.assertTrue(cfg["ok"])
+        self.assertEqual(cfg["cancel_mode"], "double_esc")
+        self.assertTrue(cfg["mouse_override"])
+        self.assertEqual(cfg["mouse_override_px"], 220)
+
+        with self.assertRaises(ValueError):
+            mcp_server.gui_control(action="configure", cancel_mode="invalid_mode")
+
+        # Trigger physical Esc cancel -> immediate fence + cooldown rejection
+        c = gui_overlay.trigger_cancel("esc", release_inputs=False)
+        self.assertFalse(c["ok"])
+        self.assertEqual(c["error_code"], "USER_CANCELLED_ESC")
+        self.assertTrue(c["user_interrupted"] and c["do_not_retry"] and c["paused"])
+
+        # Immediate programmatic resume must be blocked by anti-auto-resume cooldown
+        blocked = mcp_server.gui_control(action="resume")
+        self.assertFalse(blocked["ok"])
+        self.assertEqual(blocked["error_code"], "RESUME_COOLDOWN_ACTIVE")
+
+        # Mutating tools must 0ms-reject while paused without touching the desktop
+        press_res = mcp_server.gui_press("a")
+        self.assertFalse(press_res["ok"])
+        self.assertEqual(press_res["error_code"], "USER_CANCELLED_ESC")
+        self.assertTrue(press_res["do_not_retry"])
+
+        batch_res = mcp_server.gui_batch(steps=[{"action": "wait", "ms": 100}])
+        batch_obj = json.loads(batch_res[0].text)
+        self.assertFalse(batch_obj["ok"])
+        self.assertEqual(batch_obj["error_code"], "USER_CANCELLED_ESC")
+
+        # User physical hotkey (Ctrl+Alt+R) bypasses cooldown cleanly
+        resumed = gui_overlay.resume(by_user_hotkey=True)
+        self.assertTrue(resumed["ok"] and resumed["resumed"] and not resumed["paused"])
+
+        # Auto-reset verification: transient Esc cancel expires cleanly after cancel_window_s without manual resume
+        gui_overlay.configure(cancel_window_s=0.35)
+        c2 = gui_overlay.trigger_cancel("esc", release_inputs=False)
+        self.assertEqual(c2["auto_reset_s"], 0.35)
+        st_active = mcp_server.gui_control(action="status")
+        self.assertTrue(st_active["paused"])
+        self.assertIsNotNone(st_active["pause_expires_in_s"])
+        time.sleep(0.45)
+        st_expired = mcp_server.gui_control(action="status")
+        self.assertFalse(st_expired["paused"], f"Transient Esc window did not auto-reset: {st_expired}")
+
+        # Persistent manual pause does NOT auto-expire
+        mcp_server.gui_control(action="pause")
+        st_man = mcp_server.gui_control(action="status")
+        self.assertTrue(st_man["paused"])
+        self.assertIsNone(st_man["pause_expires_in_s"])
+        time.sleep(0.45)
+        self.assertTrue(mcp_server.gui_control(action="status")["paused"])
+        mcp_server.gui_control(action="resume")
+        self.assertFalse(mcp_server.gui_control(action="status")["paused"])
+
+    def test_interruptible_sleep_and_gui_wait_cancel_midflight(self):
+        from unittest import mock
+
+        gui_overlay.configure(hud_enabled=False, cancel_mode="off", resume_cooldown_s=0.1)
+
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None):
+            def cancel_soon():
+                time.sleep(0.08)
+                gui_overlay.trigger_cancel("mouse_override", release_inputs=False)
+
+            t0 = time.perf_counter()
+            threading.Thread(target=cancel_soon, daemon=True).start()
+            res = mcp_server.gui_wait(ms=4000)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["error_code"], "USER_CANCELLED_MOUSE")
+            self.assertTrue(res["user_interrupted"] and res["do_not_retry"])
+            self.assertLess(elapsed_ms, 800.0, f"gui_wait did not abort promptly: {elapsed_ms}ms")
+
+            # Also verify gui_batch aborts cleanly mid-batch on Esc
+            gui_overlay.resume(force=True)
+
+            def cancel_batch():
+                time.sleep(0.08)
+                gui_overlay.trigger_cancel("esc", release_inputs=False)
+
+            t1 = time.perf_counter()
+            threading.Thread(target=cancel_batch, daemon=True).start()
+            bres = mcp_server.gui_batch(
+                steps=[
+                    {"action": "wait", "ms": 30},
+                    {"action": "wait", "ms": 4000},
+                    {"action": "wait", "ms": 4000},
+                ]
+            )
+            dt_batch = (time.perf_counter() - t1) * 1000.0
+            bobj = json.loads(bres[0].text)
+            self.assertFalse(bobj["ok"])
+            self.assertEqual(bobj["error_code"], "USER_CANCELLED_ESC")
+            self.assertTrue(bobj["user_interrupted"] and bobj["do_not_retry"])
+            self.assertEqual(bobj["completed"], 1)
+            self.assertLess(dt_batch, 900.0, f"gui_batch did not abort promptly: {dt_batch}ms")
+
+    def test_win32_input_release_all_and_cancel_check(self):
+        rel = win32_input.release_all_inputs()
+        self.assertTrue(rel["ok"])
+        self.assertIsInstance(rel["released_keys"], list)
+        self.assertIsInstance(rel["released_buttons"], list)
+
+        def boom():
+            raise gui_overlay.UserCancelledError({"ok": False, "error_code": "USER_CANCELLED_ESC"})
+
+        with self.assertRaises(gui_overlay.UserCancelledError):
+            win32_input.type_unicode("ABC", cancel_check=boom)
+        with self.assertRaises(gui_overlay.UserCancelledError):
+            win32_input.mouse_drag_path([(10, 10), (50, 50)], duration_ms=100, cancel_check=boom)
+
+    def test_win32_capture_excluded_hud_and_physical_vs_injected_hooks(self):
+        import ctypes
+
+        gui_overlay.configure(idle_hide_ms=500, cancel_mode="esc", mouse_override=True, mouse_override_px=150)
+        gui_overlay.preview_hud(label="Regression HUD", duration_ms=500, ripple_xy=(200, 200))
+        time.sleep(0.20)
+        st = gui_overlay.status()
+        self.assertTrue(st["ui_thread_alive"])
+        self.assertTrue(st["capture_excluded"], f"WDA_EXCLUDEFROMCAPTURE failed: {st}")
+        self.assertTrue(st["hud_visible"])
+        self.assertTrue(st["hooks_armed"])
+
+        # Auto-hide & automatic unhook when idle (prevents stuck Codex #46675 overlay)
+        time.sleep(0.80)
+        st2 = gui_overlay.status()
+        self.assertFalse(st2["hud_visible"])
+        self.assertFalse(st2["hooks_armed"])
+
+        # Regression guard: hot-reloading gui_overlay in the SAME PID must NOT break WM_TIMER auto-hide!
+        import importlib
+        gui_overlay.shutdown()
+        reloaded = importlib.reload(gui_overlay)
+        reloaded.configure(idle_hide_ms=500, cancel_window_s=0.45)
+        reloaded.preview_hud(label="Post-Reload HUD", duration_ms=450)
+        time.sleep(0.18)
+        self.assertTrue(reloaded.status()["hud_visible"])
+        reloaded.trigger_cancel("esc", release_inputs=False)
+        # Codex-style instant dismiss: HUD hides immediately on Esc while short cancel window holds
+        time.sleep(0.15)
+        st_mid = reloaded.status()
+        self.assertFalse(st_mid["hud_visible"], f"HUD should dismiss immediately on Esc: {st_mid}")
+        self.assertTrue(st_mid["paused"])
+        time.sleep(0.45)
+        st_post = reloaded.status()
+        self.assertFalse(st_post["paused"], f"Post-reload Esc cancel did not auto-reset: {st_post}")
+        self.assertFalse(st_post["hud_visible"])
+        self.assertFalse(st_post["hooks_armed"], f"Post-reload hook did not unhook: {st_post}")
+
+        # Verify physical vs injected Esc discrimination & double_esc & mouse_override
+        mgr = gui_overlay._MANAGER
+        try:
+            with mgr._lock:
+                mgr._active_ops = 1
+                mgr._active_mutating_ops = 1
+                mgr._arm_ts = time.monotonic() - 0.1
+
+            # 1. AI-injected Esc must be ignored
+            kb_inj = gui_overlay._KBDLLHOOKSTRUCT(
+                vkCode=gui_overlay.VK_ESCAPE, scanCode=1, flags=gui_overlay.LLKHF_INJECTED, time=0, dwExtraInfo=0
+            )
+            mgr._on_kbd_hook(0, gui_overlay.WM_KEYDOWN, ctypes.addressof(kb_inj))
+            self.assertFalse(gui_overlay.is_paused())
+
+            # 2. Physical Esc triggers immediate cancel
+            kb_phys = gui_overlay._KBDLLHOOKSTRUCT(
+                vkCode=gui_overlay.VK_ESCAPE, scanCode=1, flags=0, time=0, dwExtraInfo=0
+            )
+            mgr._on_kbd_hook(0, gui_overlay.WM_KEYDOWN, ctypes.addressof(kb_phys))
+            self.assertTrue(gui_overlay.is_paused())
+            self.assertEqual(gui_overlay.status()["pause_reason"], "esc")
+
+            # 3. double_esc requires two physical presses within 600ms
+            gui_overlay.resume(force=True)
+            gui_overlay.configure(cancel_mode="double_esc")
+            mgr._on_kbd_hook(0, gui_overlay.WM_KEYDOWN, ctypes.addressof(kb_phys))
+            self.assertFalse(gui_overlay.is_paused())
+            time.sleep(0.05)
+            mgr._on_kbd_hook(0, gui_overlay.WM_KEYDOWN, ctypes.addressof(kb_phys))
+            self.assertTrue(gui_overlay.is_paused())
+
+            # 4. Physical mouse override ignores AI-injected mouse moves, triggers on real user movement >= threshold
+            gui_overlay.resume(force=True)
+            gui_overlay.configure(cancel_mode="esc", mouse_override=True, mouse_override_px=150)
+            ms_inj1 = gui_overlay._MSLLHOOKSTRUCT(
+                pt=gui_overlay.wintypes.POINT(100, 100), mouseData=0, flags=gui_overlay.LLMHF_INJECTED, time=0, dwExtraInfo=0
+            )
+            ms_inj2 = gui_overlay._MSLLHOOKSTRUCT(
+                pt=gui_overlay.wintypes.POINT(500, 500), mouseData=0, flags=gui_overlay.LLMHF_INJECTED, time=0, dwExtraInfo=0
+            )
+            mgr._on_mouse_hook(0, gui_overlay.WM_MOUSEMOVE, ctypes.addressof(ms_inj1))
+            mgr._on_mouse_hook(0, gui_overlay.WM_MOUSEMOVE, ctypes.addressof(ms_inj2))
+            self.assertFalse(gui_overlay.is_paused())
+
+            ms_p1 = gui_overlay._MSLLHOOKSTRUCT(
+                pt=gui_overlay.wintypes.POINT(100, 100), mouseData=0, flags=0, time=0, dwExtraInfo=0
+            )
+            ms_p2 = gui_overlay._MSLLHOOKSTRUCT(
+                pt=gui_overlay.wintypes.POINT(300, 100), mouseData=0, flags=0, time=0, dwExtraInfo=0
+            )
+            mgr._on_mouse_hook(0, gui_overlay.WM_MOUSEMOVE, ctypes.addressof(ms_p1))
+            mgr._on_mouse_hook(0, gui_overlay.WM_MOUSEMOVE, ctypes.addressof(ms_p2))
+            self.assertTrue(gui_overlay.is_paused())
+            self.assertEqual(gui_overlay.status()["pause_reason"], "mouse_override")
+        finally:
+            gui_overlay.resume(force=True)
+            with mgr._lock:
+                mgr._active_ops = 0
+                mgr._active_mutating_ops = 0
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=2)
     finally:
+        gui_overlay.shutdown()
         ps_worker.reset()

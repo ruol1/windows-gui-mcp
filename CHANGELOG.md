@@ -4,6 +4,23 @@ All notable bug fixes, capability expansions, performance upgrades, and verifica
 
 ---
 
+## [2.1.0] — 2026-12-04
+
+Added **Plan B Human-Takeover UX & Safety Overlay Engine** (expanding `windows-gui_desktop` from **26 → 27 MCP tools**, zero new third-party dependencies beyond Pillow & Win32 `ctypes`):
+
+- **New module `skills/windows-gui/scripts/gui_overlay.py` & 27th MCP tool `gui_control`**:
+  - **Capture-Excluded Floating HUD (`WDA_EXCLUDEFROMCAPTURE`)**: 2×-supersampled frosted top-center status pill (`AI 操作中 · <action> · 按 Esc 取消`), 4 lightweight screen-edge glow strips (<150 KB total), and 30 fps expanding click/drag ripples (`click_ripple=True`) — 100% click-through (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`), 100% visible to the user, and **100% invisible to `BitBlt` / `PrintWindow` / OCR / `gui_find_image` / `visual_stable`**; auto-hides after idle grace (`idle_hide_ms`, eliminating stuck overlays).
+  - **Hardware-Level Emergency Stop & Human Override (`WH_KEYBOARD_LL` + `WH_MOUSE_LL`)**:
+    - Strictly filters out AI-injected inputs via `LLKHF_INJECTED == 0` / `LLMHF_INJECTED == 0` and uses session arm timestamps to eliminate stale/ghost `Esc` cancellations; hooks automatically unhook when idle (zero overhead during normal typing/IME/gaming).
+    - Configurable `cancel_mode`: `"esc"` (default), `"double_esc"` (600 ms window for heavy Chinese IME / Vim users), or `"off"`.
+    - Optional physical mouse takeover (`mouse_override=True`, configurable `mouse_override_px` threshold, default `180 px`).
+    - Physical `Esc` / mouse-override fences automatically reset after `cancel_window_s` (default `6.0 s`) so future tasks never get blocked by an earlier abort, while explicit `gui_control(action="pause")` stays persistently locked until resumed via `Ctrl+Alt+R` or `gui_control(action="resume")` (with anti-auto-resume cooldown guard `RESUME_COOLDOWN_ACTIVE`).
+  - **Bulletproof MCP Interruption Fence**:
+    - Aborts active `gui_wait` / `gui_batch` / `gui_drag` / `type_unicode` in <1 ms (`interruptible_sleep` + `cancel_check`), automatically releases held modifiers/mouse buttons via `win32_input.release_all_inputs()`, preserves merged clipboard restore in `gui_batch`, and returns structured `USER_CANCELLED_ESC` / `USER_CANCELLED_MOUSE` (`do_not_retry: true`) across all mutating tools.
+- **Automated Regression Suite expanded to 26 tests** (`TestGroup7SafetyOverlay` covering rendering, premultiplied BGRA, `WDA_EXCLUDEFROMCAPTURE`, idle auto-hide/unhook, injected-vs-physical `Esc`/`double_esc`/`mouse_override`, cooldown fence, and mid-flight `gui_wait`/`gui_batch` abort).
+
+---
+
 ## [2.0.0] — 2026-12-03
 
 Major upgrade expanding `windows-gui_desktop` from **23 → 26 MCP tools**, resolving all P0/P1/P2 bugs found during full desktop stress testing, adding pure-PIL vision & full Win32 `SendInput` engines, native Windows 11 OS controls, a warm persistent PowerShell JSON-RPC worker + in-process helper execution (6–45× speedup), optional zero-dependency Chrome/Edge CDP hybrid bridging, and a 20-test automated regression suite.

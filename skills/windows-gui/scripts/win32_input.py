@@ -538,7 +538,12 @@ def _effective_unicode_delay_ms(text: str, delay_ms: int) -> int:
     return 0
 
 
-def type_unicode(text: str, delay_ms: int = 0, press_enter: bool = False) -> dict:
+def type_unicode(
+    text: str,
+    delay_ms: int = 0,
+    press_enter: bool = False,
+    cancel_check=None,
+) -> dict:
     """
     Type exact Unicode text (ASCII, Chinese/CJK, and surrogate-pair Emoji) directly via
     Win32 SendInput KEYEVENTF_UNICODE without touching the Windows clipboard.
@@ -559,6 +564,8 @@ def type_unicode(text: str, delay_ms: int = 0, press_enter: bool = False) -> dic
 
     batch: list[INPUT] = []
     for ch in normalized:
+        if cancel_check is not None:
+            cancel_check()
         char_count += 1
         if ch == "\n":
             ev = [_kb_input(0x0D, False, False), _kb_input(0x0D, True, False)]
@@ -593,10 +600,16 @@ def type_unicode(text: str, delay_ms: int = 0, press_enter: bool = False) -> dic
                 time.sleep(0.004)
 
     if batch:
+        if cancel_check is not None:
+            cancel_check()
         _emit_batch(batch)
 
     if press_enter:
+        if cancel_check is not None:
+            cancel_check()
         time.sleep(0.05)
+        if cancel_check is not None:
+            cancel_check()
         _send_inputs([_kb_input(0x0D, False, False)])
         time.sleep(0.015)
         _send_inputs([_kb_input(0x0D, True, False)])
@@ -812,6 +825,7 @@ def mouse_drag_path(
     duration_ms: int = 300,
     button: str = "left",
     modifiers: Iterable[str] | None = None,
+    cancel_check=None,
 ) -> dict:
     """
     Smoothly drag through 2 or more physical screen waypoints [(x1, y1), (x2, y2), ...].
@@ -845,6 +859,8 @@ def mouse_drag_path(
             interpolated.append((int(round(x0 + (x1 - x0) * t)), int(round(y0 + (y1 - y0) * t))))
 
     start_x, start_y = points[0]
+    if cancel_check is not None:
+        cancel_check()
     _move_pointer_abs(start_x, start_y)
     time.sleep(0.02)
     if mod_vks:
@@ -856,6 +872,8 @@ def mouse_drag_path(
     try:
         per_step_s = max(0.002, (duration_ms / 1000.0) / max(1, len(interpolated)))
         for px, py in interpolated:
+            if cancel_check is not None:
+                cancel_check()
             _move_pointer_abs(px, py)
             time.sleep(per_step_s)
         time.sleep(0.03)
@@ -874,4 +892,50 @@ def mouse_drag_path(
         "sample_count": len(interpolated),
         "duration_ms": duration_ms,
         "modifiers": list(modifiers or []),
+    }
+
+
+def release_all_inputs() -> dict:
+    """
+    Emergency safety cleanup: release any depressed modifier keys (Ctrl/Shift/Alt/Win)
+    or mouse buttons (left/right/middle) so an emergency Esc stop never leaves stuck keys.
+    """
+    get_key = user32.GetAsyncKeyState
+    get_key.argtypes = [ctypes.c_int]
+    get_key.restype = ctypes.c_short
+
+    mod_vks = [
+        (0xA2, "lctrl"), (0xA3, "rctrl"), (0x11, "ctrl"),
+        (0xA0, "lshift"), (0xA1, "rshift"), (0x10, "shift"),
+        (0xA4, "lalt"), (0xA5, "ralt"), (0x12, "alt"),
+        (0x5B, "lwin"), (0x5C, "rwin"),
+    ]
+    mouse_checks = [
+        (0x01, MOUSEEVENTF_LEFTUP, "left"),
+        (0x02, MOUSEEVENTF_RIGHTUP, "right"),
+        (0x04, MOUSEEVENTF_MIDDLEUP, "middle"),
+    ]
+    released_keys: list[str] = []
+    released_buttons: list[str] = []
+    events: list[INPUT] = []
+
+    for vk, label in mod_vks:
+        if get_key(vk) & 0x8000:
+            events.append(_kb_input(vk, key_up=True))
+            released_keys.append(label)
+    for vk, up_flag, label in mouse_checks:
+        if get_key(vk) & 0x8000:
+            events.append(INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=up_flag, time=0, dwExtraInfo=0)))
+            released_buttons.append(label)
+
+    if events:
+        try:
+            _send_inputs(events)
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "released_keys": released_keys,
+        "released_buttons": released_buttons,
     }

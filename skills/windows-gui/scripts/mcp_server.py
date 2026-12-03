@@ -2,8 +2,10 @@
 
 import argparse
 from collections import deque
+import functools
 import hmac
 import importlib
+import inspect
 import json
 import logging
 import os
@@ -33,6 +35,7 @@ import desktop_scope as desktop
 os.environ["AGENT_DESKTOP_HOME"] = str(desktop.agent_desktop_state_dir(PLUGIN_ROOT))
 import gui_assist
 from gui_assist import AGENT_DESKTOP_EXE, WIN_OCR_PS1, WIN_UIA_TEXT_PS1
+import gui_overlay
 import ps_worker
 import vision_tools
 import win32_input
@@ -50,9 +53,11 @@ mcp = FastMCP(
         "gui_extract_text for read-only document/webpage text & links, gui_find_image / "
         "gui_inspect_point for pure-visual icon matching & pixel/cursor/caret probing, "
         "gui_snapshot/gui_find/gui_annotate for interactive control refs (8-snapshot LRU), "
-        "and gui_browser_cdp when a browser exposes --remote-debugging-port. Prefer "
-        "gui_batch to chain multi-step interactions. If any GUI tool fails, call "
-        "gui_recover to self-heal before reporting failure."
+        "gui_browser_cdp when a browser exposes --remote-debugging-port, and gui_control for "
+        "the capture-excluded HUD overlay & Esc emergency stop fence. Prefer gui_batch to chain "
+        "multi-step interactions. If any tool returns error_code USER_CANCELLED_ESC or "
+        "USER_CANCELLED_MOUSE (do_not_retry=true), STOP immediately and ask the user how to proceed. "
+        "If any other GUI tool fails, call gui_recover to self-heal before reporting failure."
     ),
     log_level="WARNING",
     json_response=True,
@@ -119,6 +124,8 @@ SystemSurface = Literal[
     "action-center",
     "quick-settings",
 ]
+ControlAction = Literal["status", "resume", "pause", "configure", "test_hud"]
+CancelMode = Literal["esc", "double_esc", "off"]
 CdpAction = Literal[
     "discover",
     "list_tabs",
@@ -219,6 +226,51 @@ def _kill_tracked_children() -> int:
             except Exception:
                 pass
     return killed
+
+
+gui_overlay.register_on_cancel(lambda _reason: _kill_tracked_children())
+
+
+def _run_guarded(label: str, fn, *, mutating: bool = True, show_hud: bool = True) -> dict:
+    """Execute a GUI tool inside the capture-excluded HUD & Esc cancellation fence."""
+    try:
+        with gui_overlay.operation(label, mutating=mutating, show_hud=show_hud):
+            return fn()
+    except gui_overlay.UserCancelledError as exc:
+        return dict(exc.payload)
+
+
+def _safety_guard(
+    label: str | Any,
+    *,
+    mutating: bool | Any = True,
+    show_hud: bool | Any = None,
+):
+    """
+    Decorator placed under @mcp.tool(...) that wraps tool execution in the
+    capture-excluded HUD + Esc/mouse emergency stop fence while preserving the
+    exact FastMCP function signature and annotations.
+    """
+    def decorator(fn):
+        sig = inspect.signature(fn)
+
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            bound = sig.bind_partial(*args, **kwargs)
+            bound.apply_defaults()
+            ba = bound.arguments
+            lbl = label(ba) if callable(label) else str(label)
+            is_mut = bool(mutating(ba)) if callable(mutating) else bool(mutating)
+            want_hud = is_mut if show_hud is None else (bool(show_hud(ba)) if callable(show_hud) else bool(show_hud))
+            try:
+                with gui_overlay.operation(lbl, mutating=is_mut, show_hud=want_hud):
+                    return fn(*args, **kwargs)
+            except gui_overlay.UserCancelledError as exc:
+                return dict(exc.payload)
+
+        return wrapper
+
+    return decorator
 
 
 def _is_dacl_error(res: Any) -> bool:
@@ -539,15 +591,17 @@ def _call_ref_driver(ref: str, window: dict | None, build_cmd, retry_transient: 
 def _point_click(window_id: str | None, x: int, y: int, button: Button, count: int):
     if count not in (1, 2, 3):
         raise ValueError("Click count must be 1, 2, or 3.")
+    gui_overlay.check_cancelled()
     if window_id is not None:
         _ensure_foreground(window_id)
         desktop.require_point(window_id, x, y, allow_same_process_popup=True)
+    gui_overlay.show_click_ripple(int(x), int(y), button=button)
     return _driver("--headed", "mouse-click", f"--xy={x},{y}", "--button", button, "--count", str(count))
 
 
 @mcp.tool(annotations=READ)
 def gui_doctor() -> dict:
-    """Report the server's desktop, elevation status, transport, driver version, DPI, OCR, and UIA snapshot health."""
+    """Report the server's desktop, elevation status, transport, driver version, DPI, OCR, UIA snapshot, and safety HUD health."""
     with lock:
         info = desktop.desktop_identity()
         health = _helper("doctor", retry_transient=True)
@@ -566,6 +620,7 @@ def gui_doctor() -> dict:
             Displays=[{**monitor, "dpi": round(96 * monitor.get("scale", 1))} for monitor in displays],
             OCRLanguages=health.get("ocr_languages") or [],
             PowerShellWorker=ps_worker.status(),
+            SafetyOverlay=gui_overlay.status(),
             ListWindowsOK=bool(listing.get("ok")),
             SnapshotOK=snap_ok,
             WindowCount=len(_windows(listing)),
@@ -578,6 +633,57 @@ def gui_doctor() -> dict:
         if not health.get("ok"):
             info["DoctorError"] = health.get("error", "Driver health check failed.")
         return info
+
+
+@mcp.tool(annotations=WRITE)
+def gui_control(
+    action: ControlAction = "status",
+    hud_enabled: bool | None = None,
+    border_enabled: bool | None = None,
+    click_ripple: bool | None = None,
+    cancel_mode: CancelMode | None = None,
+    mouse_override: bool | None = None,
+    mouse_override_px: int | None = None,
+    idle_hide_ms: int | None = None,
+    cancel_window_s: float | None = None,
+    resume_cooldown_s: float | None = None,
+    label: str = "HUD 预览测试",
+    duration_ms: int = 1600,
+    x: int | None = None,
+    y: int | None = None,
+) -> dict:
+    """
+    Inspect, configure, pause, resume, or preview the capture-excluded Safety HUD & Esc takeover fence:
+    - action='status': report pause/cancel state, auto-reset countdown, HUD visibility, capture exclusion, and active preferences.
+    - action='resume': resume desktop control immediately (enforces short anti-auto-resume cooldown right after Esc).
+    - action='pause': manually pause mutating GUI actions persistently until resumed or Ctrl+Alt+R.
+    - action='configure': live-update `hud_enabled`, `border_enabled`, `click_ripple`, `cancel_mode` ('esc'|'double_esc'|'off'),
+      `mouse_override`, `mouse_override_px` (60–1000), `idle_hide_ms`, `cancel_window_s` (auto-reset window after Esc, default 6.0s),
+      and `resume_cooldown_s`.
+    - action='test_hud': preview the capture-excluded status pill, screen border, and optional click ripple at (x, y).
+    """
+    if action == "status":
+        return gui_overlay.status()
+    if action == "resume":
+        return gui_overlay.resume()
+    if action == "pause":
+        return gui_overlay.trigger_cancel("manual_pause", release_inputs=False)
+    if action == "configure":
+        return gui_overlay.configure(
+            hud_enabled=hud_enabled,
+            border_enabled=border_enabled,
+            click_ripple=click_ripple,
+            cancel_mode=cancel_mode,
+            mouse_override=mouse_override,
+            mouse_override_px=mouse_override_px,
+            idle_hide_ms=idle_hide_ms,
+            cancel_window_s=cancel_window_s,
+            resume_cooldown_s=resume_cooldown_s,
+        )
+    if action == "test_hud":
+        ripple_xy = (int(x), int(y)) if (x is not None and y is not None) else None
+        return gui_overlay.preview_hud(label=label, duration_ms=duration_ms, ripple_xy=ripple_xy)
+    raise ValueError(f"Unsupported gui_control action: {action}")
 
 
 @mcp.tool(annotations=WRITE)
@@ -655,6 +761,17 @@ def gui_recover(
                 actions.append("reloaded_cdp_bridge")
             except Exception as exc:
                 actions.append(f"reload_cdp_bridge_failed:{exc}")
+            try:
+                was_paused = gui_overlay.is_paused()
+                prev_reason = gui_overlay.status().get("pause_reason")
+                gui_overlay.shutdown()
+                importlib.reload(gui_overlay)
+                gui_overlay.register_on_cancel(lambda _reason: _kill_tracked_children())
+                if was_paused:
+                    gui_overlay.trigger_cancel(prev_reason or "esc", release_inputs=False)
+                actions.append("reloaded_gui_overlay")
+            except Exception as exc:
+                actions.append(f"reload_gui_overlay_failed:{exc}")
 
         try:
             state_dir = desktop.agent_desktop_state_dir(PLUGIN_ROOT)
@@ -812,6 +929,7 @@ def gui_list_windows(app: str | None = None) -> dict:
 
 
 @mcp.tool(annotations=WRITE)
+@_safety_guard(lambda a: f"窗口 {a.get('action') or ''}".strip())
 def gui_window_action(
     action: WindowAction,
     window_id: str | None = None,
@@ -1333,6 +1451,7 @@ def gui_annotate(
 
 
 @mcp.tool(annotations=WRITE)
+@_safety_guard(lambda a: f"OCR 点击: {str(a.get('query') or '')[:14]}", mutating=lambda a: bool(a.get("click")))
 def gui_ocr_find(
     query: str,
     window_id: str | None = None,
@@ -1407,6 +1526,7 @@ def _resolve_capture_rect(
 
 
 @mcp.tool(annotations=WRITE)
+@_safety_guard("图标匹配点击", mutating=lambda a: bool(a.get("click")))
 def gui_find_image(
     template_path: str,
     window_id: str | None = None,
@@ -1470,6 +1590,7 @@ def gui_find_image(
                 if target_wid:
                     _ensure_foreground(target_wid)
                     desktop.require_point(target_wid, cx, cy, allow_same_process_popup=True)
+                gui_overlay.show_click_ripple(int(cx), int(cy), button=button)
                 result["click_result"] = win32_input.mouse_click(cx, cy, button=button, count=count, modifiers=modifiers)
             else:
                 result["click_result"] = _point_click(target_wid, cx, cy, button, count)
@@ -1500,6 +1621,7 @@ def gui_inspect_point(
 
 
 @mcp.tool(annotations=WRITE)
+@_safety_guard("语义点击")
 def gui_click(ref: str, window_id: str | None = None) -> dict:
     """Invoke any control by ref without moving the mouse (supports both window and menu/tray surface refs)."""
     with lock:
@@ -1509,6 +1631,7 @@ def gui_click(ref: str, window_id: str | None = None) -> dict:
 
 
 @mcp.tool(annotations=WRITE)
+@_safety_guard("切换勾选")
 def gui_check(ref: str, checked: bool = True, window_id: str | None = None) -> dict:
     """Set a checkbox or switch to the requested state using a fresh ref."""
     with lock:
@@ -1519,6 +1642,7 @@ def gui_check(ref: str, checked: bool = True, window_id: str | None = None) -> d
 
 
 @mcp.tool(annotations=WRITE)
+@_safety_guard(lambda a: f"按键 {str(a.get('key') or '')[:16]}")
 def gui_press(
     key: str,
     window_id: str | None = None,
@@ -1580,6 +1704,7 @@ def gui_press(
 
 
 @mcp.tool(annotations=WRITE)
+@_safety_guard(lambda a: f"鼠标 {a.get('action') or 'click'}")
 def gui_mouse_click(
     x: int,
     y: int,
@@ -1609,13 +1734,16 @@ def gui_mouse_click(
         if action == "move":
             return win32_input.mouse_move(x, y)
         if action == "down":
+            gui_overlay.show_click_ripple(int(x), int(y), button=button)
             return win32_input.mouse_down(x, y, button=button, modifiers=modifiers)
         if action == "up":
             return win32_input.mouse_up(x, y, button=button, modifiers=modifiers)
+        gui_overlay.show_click_ripple(int(x), int(y), button=button)
         return win32_input.mouse_click(x, y, button=button, count=count, modifiers=modifiers)
 
 
 @mcp.tool(annotations=WRITE)
+@_safety_guard(lambda a: f"滚动 {a.get('direction') or 'down'}")
 def gui_scroll(
     direction: Direction = "down",
     amount: int = 3,
@@ -1677,6 +1805,7 @@ def _resolve_ref_center(ref: str, window: dict | None) -> tuple[int, int]:
 
 
 @mcp.tool(annotations=WRITE)
+@_safety_guard("拖拽")
 def gui_drag(
     from_x: int | None = None,
     from_y: int | None = None,
@@ -1721,7 +1850,16 @@ def gui_drag(
                 else:
                     raise ValueError("Provide path, or to_ref / (to_x, to_y).")
                 pts = [p0, p1]
-            return win32_input.mouse_drag_path(pts, duration_ms=duration_ms, button=button, modifiers=modifiers)
+            gui_overlay.show_click_ripple(pts[0][0], pts[0][1], button=button)
+            res = win32_input.mouse_drag_path(
+                pts,
+                duration_ms=duration_ms,
+                button=button,
+                modifiers=modifiers,
+                cancel_check=gui_overlay.check_cancelled,
+            )
+            gui_overlay.show_click_ripple(pts[-1][0], pts[-1][1], button=button)
+            return res
 
         cmd = ["--headed", "drag", "--duration", str(min(5000, duration_ms)), "--timeout-ms", str(max(5000, duration_ms + 3000))]
         if from_ref is not None:
@@ -1785,10 +1923,11 @@ def _gui_wait_impl(
 
     with lock:
         _require_desktop()
+        gui_overlay.check_cancelled()
         if ms is not None:
             if not 0 <= ms <= 30000:
                 raise ValueError("ms must be between 0 and 30000.")
-            time.sleep(ms / 1000.0)
+            gui_overlay.interruptible_sleep(ms / 1000.0)
             return {"ok": True, "condition": "ms", "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1)}
 
         if visual_changed:
@@ -1798,7 +1937,7 @@ def _gui_wait_impl(
             base_img = _baseline_frame if _baseline_frame is not None else vision_tools.capture_region_pil(rx, ry, rw, rh)
             last_metrics = {"mad": 0.0, "changed_ratio": 0.0}
             while True:
-                time.sleep(0.12)
+                gui_overlay.interruptible_sleep(0.12)
                 cur_img = vision_tools.capture_region_pil(rx, ry, rw, rh)
                 last_metrics = vision_tools.image_diff_metrics(base_img, cur_img)
                 if last_metrics["changed_ratio"] >= change_threshold:
@@ -1828,7 +1967,7 @@ def _gui_wait_impl(
             stable_since = time.monotonic()
             last_metrics = {"mad": 0.0, "changed_ratio": 0.0}
             while True:
-                time.sleep(0.12)
+                gui_overlay.interruptible_sleep(0.12)
                 cur_img = vision_tools.capture_region_pil(rx, ry, rw, rh)
                 last_metrics = vision_tools.image_diff_metrics(prev_img, cur_img)
                 now = time.monotonic()
@@ -1862,6 +2001,7 @@ def _gui_wait_impl(
             cond = "ocr_appear" if ocr_appear else "ocr_gone"
             last_error = None
             while True:
+                gui_overlay.check_cancelled()
                 ocr_res = gui_ocr_find(
                     query=query_str,
                     window_id=window_id,
@@ -1904,7 +2044,7 @@ def _gui_wait_impl(
                     if last_error:
                         out_err["last_error"] = last_error
                     return out_err
-                time.sleep(0.30)
+                gui_overlay.interruptible_sleep(0.30)
 
         if title_changed:
             if not window_id:
@@ -1913,6 +2053,7 @@ def _gui_wait_impl(
                 _baseline_title if _baseline_title is not None else desktop.window_title(window_id)
             )
             while True:
+                gui_overlay.check_cancelled()
                 cur = desktop.window_title(window_id)
                 if cur and cur != prev:
                     return {
@@ -1933,13 +2074,14 @@ def _gui_wait_impl(
                         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
                         "error": f"Window title did not change within {timeout_ms}ms.",
                     }
-                time.sleep(0.12)
+                gui_overlay.interruptible_sleep(0.12)
 
         if title_contains:
             if not window_id:
                 raise ValueError("title_contains requires window_id.")
             needle = title_contains.casefold()
             while True:
+                gui_overlay.check_cancelled()
                 cur = desktop.window_title(window_id)
                 if needle in cur.casefold():
                     return {
@@ -1959,7 +2101,7 @@ def _gui_wait_impl(
                         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
                         "error": f"Window title did not contain {title_contains!r} within {timeout_ms}ms.",
                     }
-                time.sleep(0.12)
+                gui_overlay.interruptible_sleep(0.12)
 
         if dialog_appear:
             base_ids = set(_baseline_window_ids) if _baseline_window_ids is not None else {
@@ -1967,6 +2109,7 @@ def _gui_wait_impl(
             }
             needle = window_title.casefold() if window_title else None
             while True:
+                gui_overlay.check_cancelled()
                 # Check owned/same-PID popups first; if window_title specified, also check all visible windows
                 candidates = desktop.visible_top_windows(owner_window_id=window_id)
                 if needle:
@@ -1995,7 +2138,7 @@ def _gui_wait_impl(
                         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
                         "error": f"No matching dialog appeared within {timeout_ms}ms.",
                     }
-                time.sleep(0.15)
+                gui_overlay.interruptible_sleep(0.15)
 
         if element_appear or element_gone:
             if not any(v for v in (role, name, text, native_id)):
@@ -2004,6 +2147,7 @@ def _gui_wait_impl(
             last_error = None
             any_ok = False
             while True:
+                gui_overlay.check_cancelled()
                 rem_ms = max(1500, min(12000, int((deadline - time.monotonic()) * 1000)))
                 found = gui_find(
                     window_id=window_id,
@@ -2054,7 +2198,7 @@ def _gui_wait_impl(
                     if last_error is not None and not any_ok:
                         out_err["last_error"] = last_error
                     return out_err
-                time.sleep(0.25)
+                gui_overlay.interruptible_sleep(0.25)
 
         cmd = ["wait"]
         if text:
@@ -2078,6 +2222,7 @@ def _gui_wait_impl(
 
 
 @mcp.tool(annotations=READ)
+@_safety_guard("等待条件", mutating=True, show_hud=True)
 def gui_wait(
     ms: int | None = None,
     text: str | None = None,
@@ -2184,6 +2329,7 @@ def _gui_smart_input_impl(
             if window_id:
                 _ensure_foreground(window_id)
                 desktop.require_point(window_id, x, y, allow_same_process_popup=True)
+            gui_overlay.show_click_ripple(int(x), int(y), button="left")
             args += [f"--xy={x},{y}"]
         elif ref is None and x is None and y is None:
             focused_mode = True
@@ -2237,6 +2383,7 @@ def _gui_smart_input_impl(
 
 
 @mcp.tool(annotations=WRITE)
+@_safety_guard("输入文本")
 def gui_smart_input(
     text: str,
     window_id: str | None = None,
@@ -2356,6 +2503,7 @@ def gui_get(
 
 
 @mcp.tool(annotations=WRITE)
+@_safety_guard(lambda a: f"交互 {a.get('action') or ''}")
 def gui_interact(
     action: InteractAction,
     ref: str | None = None,
@@ -2401,6 +2549,10 @@ def gui_interact(
 
 
 @mcp.tool(annotations=WRITE)
+@_safety_guard(
+    lambda a: f"剪贴板 {a.get('action') or ''}",
+    mutating=lambda a: str(a.get("action") or "") not in ("get", "get_text", "get_image", "get_html", "get_rtf"),
+)
 def gui_clipboard(
     action: ClipboardAction,
     text: str | None = None,
@@ -2574,10 +2726,16 @@ def gui_batch(
     """
     if not steps or len(steps) > 25:
         raise ValueError("Provide between 1 and 25 steps for gui_batch.")
+    if gui_overlay.is_paused():
+        try:
+            gui_overlay.check_cancelled()
+        except gui_overlay.UserCancelledError as exc:
+            return [TextContent(type="text", text=json.dumps(exc.payload, ensure_ascii=False))]
     t0 = time.perf_counter()
     results: list[dict[str, Any]] = []
     captured_images: list[Any] = []
     all_ok = True
+    cancelled_payload: dict[str, Any] | None = None
 
     CLIPBOARD_FLAT = {
         "clipboard_get": "get",
@@ -2670,8 +2828,12 @@ def gui_batch(
                 merge_clipboard = False
                 batch_clip_backup = None
 
+        _batch_op = None
         try:
+            _batch_op = gui_overlay.operation(f"批量 1/{len(steps)}", mutating=True, show_hud=True)
+            _batch_op.__enter__()
             for idx, raw_step in enumerate(steps):
+                gui_overlay.check_cancelled()
                 if not isinstance(raw_step, dict) or not raw_step.get("action"):
                     err = "Each batch step must be an object with an 'action' field."
                     results.append({"index": idx, "action": None, "ok": False, "error": err})
@@ -2683,6 +2845,7 @@ def gui_batch(
                 step = dict(raw_step)
                 act = str(step.pop("action")).strip().lower()
                 delay_ms = step.pop("delay_ms", 0)
+                gui_overlay.update_action(f"批量 {idx + 1}/{len(steps)}: {act}")
 
                 # Resolve explicit "$last" placeholders to last_window_id
                 if step.get("window_id") == "$last" and last_window_id:
@@ -2858,10 +3021,16 @@ def gui_batch(
                     if located:
                         entry["located"] = located
                     results.append(entry)
+                    if isinstance(res, dict) and res.get("user_interrupted"):
+                        all_ok = False
+                        cancelled_payload = dict(res)
+                        break
                     if not step_ok:
                         all_ok = False
                         if stop_on_error:
                             break
+                except gui_overlay.UserCancelledError:
+                    raise
                 except Exception as exc:
                     all_ok = False
                     results.append({"index": idx, "action": act, "ok": False, "error": str(exc)})
@@ -2871,8 +3040,16 @@ def gui_batch(
                 if delay_ms:
                     clamped = max(0, min(5000, int(delay_ms)))
                     if clamped > 0:
-                        time.sleep(clamped / 1000.0)
+                        gui_overlay.interruptible_sleep(clamped / 1000.0)
+        except gui_overlay.UserCancelledError as exc:
+            all_ok = False
+            cancelled_payload = dict(exc.payload)
         finally:
+            if _batch_op is not None:
+                try:
+                    _batch_op.__exit__(None, None, None)
+                except Exception:
+                    pass
             if batch_clip_backup is not None and restore_clipboard and not user_mutated_clipboard:
                 try:
                     with gui_assist._open_clipboard():
@@ -2882,7 +3059,7 @@ def gui_batch(
                     batch_clip_restored = False
 
         screenshot_after_meta = None
-        if screenshot_after:
+        if screenshot_after and cancelled_payload is None:
             try:
                 shot_wid = screenshot_window_id or last_window_id
                 meta, jpeg_bytes = _capture_screenshot_bytes(
@@ -2905,6 +3082,10 @@ def gui_batch(
         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         "results": results,
     }
+    if cancelled_payload is not None:
+        for k in ("error_code", "user_interrupted", "paused", "do_not_retry", "reason", "error", "message"):
+            if k in cancelled_payload:
+                summary[k] = cancelled_payload[k]
     if merge_clipboard:
         summary["clipboard_merged"] = True
         summary["clipboard_restored"] = batch_clip_restored
@@ -2919,6 +3100,12 @@ def gui_batch(
 
 
 @mcp.tool(annotations=WRITE)
+@_safety_guard(
+    lambda a: f"系统 {a.get('action') or ''}",
+    mutating=lambda a: str(a.get("action") or "") not in (
+        "list_notifications", "get_volume", "get_brightness", "list_processes", "list_monitors",
+    ),
+)
 def gui_system(
     action: SystemAction,
     surface: SystemSurface | None = None,
@@ -3033,6 +3220,12 @@ def gui_system(
 
 
 @mcp.tool(annotations=WRITE)
+@_safety_guard(
+    lambda a: f"CDP {a.get('action') or ''}",
+    mutating=lambda a: str(a.get("action") or "") not in (
+        "discover", "list_tabs", "query_selector", "get_text", "network_entries", "console_logs",
+    ),
+)
 def gui_browser_cdp(
     action: CdpAction,
     port: int | None = None,
