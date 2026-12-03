@@ -3,13 +3,13 @@
   <h1>Windows GUI Automation（Antigravity / MCP 插件）</h1>
   <p>
     <strong>27 工具混合架构 Windows 全桌面自动化引擎</strong><br />
-    截屏隐形安全 HUD 与 Esc 急停接管 · 四层感知路由 · 常驻 PowerShell Worker（6–45×）· 纯 PIL 图标匹配 · 全功能 Win32 SendInput · 可选零依赖 CDP
+    Codex 级截屏隐形安全 HUD 与 Esc 急停 · 平滑光标与焦点归还 · 极简系统托盘 · 四层感知路由 · 常驻 Worker（6–45×）· 纯 PIL 图标匹配 · 可选零依赖 CDP
   </p>
   <p>
     <a href="README.md">English</a> | <strong>简体中文</strong>
   </p>
   <p>
-    <img src="https://img.shields.io/badge/version-2.1.0-2563EB?style=flat-square" alt="版本 2.1.0" />
+    <img src="https://img.shields.io/badge/version-2.2.0-2563EB?style=flat-square" alt="版本 2.2.0" />
     <img src="https://img.shields.io/badge/MCP%20Tools-27-059669?style=flat-square" alt="27 个 MCP 工具" />
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?style=flat-square" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/deps-Python%203.10%2B%20%7C%20Pillow%20%7C%20mcp%3C2-4F46E5?style=flat-square" alt="极简依赖" />
@@ -29,7 +29,7 @@
 
 ## 与现有主流方案的核心差异
 
-| 对比维度 | 纯视觉 Computer Use | OmniParser + SoM | Playwright / Browserbase | 原始桌面驱动 / 传统 RPA | **`windows-gui` v2.0（26 工具）** |
+| 对比维度 | 纯视觉 Computer Use | OmniParser + SoM | Playwright / Browserbase | 原始桌面驱动 / 传统 RPA | **`windows-gui` v2.2（27 工具）** |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **控制边界** | 全桌面（纯像素盲点） | 全桌面 | **仅限浏览器内部** | 全桌面（普通权限） | **全桌面 + 可选管理员 UIPI + Win11 壳层/OS + 富剪贴板 + 可选 CDP** |
 | **感知与定位路由** | 100% 原始像素猜坐标 | 额外 GPU YOLO + Caption 模型 | 原生 DOM / CDP | 仅 UIA 树（微信 4.x / Canvas 失效） | **四层路由**：可选 stdlib CDP（穿 Shadow DOM）→ UIA/`TextPattern` → 常驻双通道 OCR → 纯 PIL 3 阶段 NCC 图标匹配与像素探针 |
@@ -60,20 +60,31 @@ agy plugin install https://github.com/ruol1/windows-gui-mcp
 git clone https://github.com/ruol1/windows-gui-mcp.git "$env:USERPROFILE\.gemini\config\plugins\windows-gui"
 ```
 
-### 2. 运行一键初始化脚本（自动装依赖 + 下载校验 `agent-desktop.exe`）
+### 2. 运行一键初始化脚本（默认启用模式 A 常驻后台服务 + 系统托盘）
 
-> 为保持仓库轻量与透明安全，第三方二进制 `agent-desktop.exe` **未直接提交进仓库**。`scripts/setup.ps1` 会自动安装 `mcp<2` 和 `Pillow`，并从 `vercel-labs/agent-desktop` 官方 GitHub Release 下载 `v1.3.1` 与校验 SHA-256 哈希。
+> 为保持仓库轻量与透明安全，第三方二进制 `agent-desktop.exe` **未直接提交进仓库**。`scripts/setup.ps1` 会自动安装 `mcp<2` 和 `Pillow`，从 `vercel-labs/agent-desktop` 官方 GitHub Release 下载 `v1.3.1` 并校验 SHA-256，随后直接配置**模式 A 常驻本地 HTTP 服务**（含开机登录自启、断电/永不超时、崩溃自动重启四重保障、极简系统托盘图标与开始菜单快捷启动）。
 
 ```powershell
 cd "$env:USERPROFILE\.gemini\config\plugins\windows-gui"
+
+# 默认（推荐）：提权常驻模式 A（弹一次 UAC；支持管理员窗口 + 系统托盘 + 四重自愈）
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
+
+# 可选：免 UAC 标准常驻模式 A（不弹 UAC；同样拥有系统托盘与开机自启，不操作管理员窗口）
+powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Standard
+
+# 可选：纯 Stdio 模式 B（不装后台常驻服务与托盘图标）
+powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -StdioOnly
 ```
 
-初始化完成后默认的 **Stdio 模式**（`mcp_config.json`）即刻可用——在 Antigravity 的 **Customizations → Installed** 中启用或重启 **Windows GUI Automation** 即可。
+- 仅监听本地回环 **`127.0.0.1:18765/mcp`**，自动生成 48 位随机 Bearer Token（NTFS 权限仅限当前用户、`Administrators` 与 `SYSTEM`），并拒绝浏览器 `Origin` 防 CSRF；
+- 默认通过 Windows 计划任务注册 **4 重可靠保障**（`AtLogOn` 登录自启、`ExecutionTimeLimit=0` 永不超时、`DontStopIfGoingOnBatteries` 拔电不断、`RestartCount=3` 崩溃自动重启），常驻时自带纯 Win32 **极简系统托盘图标**（一键关闭/开启 AI 控屏、切换 Esc 与物理甩鼠模式、查看脱敏操作审计日志、退出后台服务，也可随时从开始菜单重新开启）；
+- 提权状态下自动拉起 Chrome、微信、Office、微软商店 UWP 等日常软件时，会通过 Win32 **`CreateProcessWithTokenW`** 借用桌面 Shell 令牌**自动降权回 Medium Integrity（普通权限）**，防止拖拽失效或配置错位；
+- 安装完成后在 Antigravity 的 **Customizations → Installed → MCP Servers** 中启用或重启 **Windows GUI Automation** 即可。随时可运行 `.\scripts\uninstall_elevated_service.ps1` 卸载常驻服务并切回 Stdio 模式。
 
 ### 通用 MCP 客户端接入（Claude Desktop / Claude Code / Cursor / Codex / Windsurf）
 
-本项目底层是**完全通用的标准 MCP Server**，并不绑定 Antigravity。任何支持 MCP 的 AI 客户端都可以直接配置 `mcp_server.py`（Stdio）或可选本地 Streamable HTTP 地址（`http://127.0.0.1:18765/mcp`）：
+本项目底层是**完全通用的标准 MCP Server**，并不绑定 Antigravity。任何支持 MCP 的 AI 客户端都可以直接连接 `mcp_config.json` 中生成的本地 Streamable HTTP 地址（`http://127.0.0.1:18765/mcp` + `Authorization: Bearer <token>`），或以 Stdio 方式拉起：
 
 ```json
 {
@@ -92,22 +103,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 }
 ```
 
-> 小贴士：将仓库中的 `skills/windows-gui/SKILL.md` 一并放进你所用客户端的 Skills / Rules 目录，可让 Agent 自动遵循四层感知路由和微信/Electron 等应用最佳实践。
-
-### 3. 可选：启用提权常驻 HTTP 模式（用于操作管理员窗口）
-
-默认 Stdio 模式以标准用户权限运行。如果你希望 Agent 还能操作已打开的**管理员权限窗口**（如任务管理器、高权限安装向导等），可按需运行提权安装脚本（会弹出一次标准 Windows UAC 确认框）：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\install_elevated_service.ps1
-```
-
-- 仅监听本地回环 **`127.0.0.1:18765/mcp`**，自动生成 48 位随机 Bearer Token（NTFS 权限仅限当前用户、`Administrators` 与 `SYSTEM`），并拒绝浏览器 `Origin` 防 CSRF；
-- 提权状态下自动拉起 Chrome、微信、Office、微软商店 UWP 等日常软件时，会通过 Win32 **`CreateProcessWithTokenW`** 借用桌面 Shell 令牌**自动降权回 Medium Integrity（普通权限）**，防止拖拽失效或配置错位；
-- 随时可一键卸载提权服务、切回 Stdio 模式：
-  ```powershell
-  powershell -ExecutionPolicy Bypass -File .\scripts\uninstall_elevated_service.ps1
-  ```
+> 小贴士：将仓库中的 `skills/windows-gui/SKILL.md` 一并放进你所用客户端的 Skills / Rules 目录，可让 Agent 自动遵循四层感知路由、宏观 HUD 任务标题与微信/Electron 等应用最佳实践。
 
 ---
 
@@ -132,7 +128,7 @@ v2.0 将 `gui_assist` 改为 **In-Process 进程内直调**（砍掉每次 ~250�
 
 | 模块分类 | 工具清单 | 核心能力 |
 | :--- | :--- | :--- |
-| **安全 HUD 与接管** | `gui_control` | 截屏隐形（`WDA_EXCLUDEFROMCAPTURE`）毛玻璃状态胶囊、屏幕细微光边框与点击涟漪；硬件级 `Esc` / `double_esc` / 可选物理甩鼠急停（6 秒自动复位，不阻塞后续新任务）+ 显式长期 `pause`/`resume`（`Ctrl+Alt+R`） |
+| **安全 HUD、托盘与审计** | `gui_control` | Codex 风格截屏隐形（`WDA_EXCLUDEFROMCAPTURE`）磨砂宏观任务胶囊（`set_task` / 友好应用名兜底）、柔和边缘光晕、平滑光标滑行与任务结束自动归还焦点（均默认开启）、常驻极简系统托盘、硬件级 `Esc`/`double_esc`/物理甩鼠急停（6 秒自动复位）、持久化偏好设置与隐私脱敏 `audit_log` |
 | **诊断与自愈** | `gui_doctor`, `gui_recover` | 检测 `WinSta0\Default`、权限、DPI、`SnapshotOK`、`PowerShellWorker` 与 `SafetyOverlay`；清理僵死子进程、重启 Worker、两步加固状态目录 DACL、热重载全部模块 |
 | **窗口与冷启动** | `gui_list_windows`, `gui_window_action` | 中英文全自动发现（注册表 `App Paths` / 开始菜单 `.lnk` 过滤卸载项 / 微软商店 UWP `Get-StartApps` / URI `ms-settings:*`）；DWM 边框补偿分屏（`snap_left`/`snap_right`/`center`/`move_to_monitor`/`set_topmost`） |
 | **四层感知路由** | `gui_browser_cdp`, `gui_extract_text`, `gui_snapshot`, `gui_find`, `gui_get`, `gui_annotate`, `gui_ocr_find`, `gui_screenshot`, `gui_find_image`, `gui_inspect_point` | 可选 stdlib RFC 6455 CDP（直穿 Shadow DOM）；UIA `TextPattern` + `WM_GETOBJECT` 唤醒 + 正文裁剪去重 OCR；8 快照 LRU 缓存；纯 PIL 3 阶段 NCC 图标匹配（支持透明 Alpha 内蚀）；像素 RGB/光标/插入符探针；四边透明物理标尺 |
@@ -148,7 +144,7 @@ v2.0 已通过**零 UIA / 零文字 / 禁用粘贴 HTML5 `<canvas>` 地狱压测
 
 ![v2.0 实战压测与六类异构桌面栈验收矩阵](docs/images/eval_matrix.png)
 
-随时可运行零外部测试依赖的自动化回归套件（**26/26 测试约 5.2 秒全绿**，含 `WDA_EXCLUDEFROMCAPTURE` HUD、物理/注入 `Esc`/`double_esc`/`mouse_override` 钩子、CJK 自动节流、Worker 强杀自愈与内置 Mock RFC 6455 CDP 服务器）：
+随时可运行零外部测试依赖的自动化回归套件（**32/32 测试约 9.7 秒全绿**，含 `WDA_EXCLUDEFROMCAPTURE` 宏观任务 HUD、平滑光标滑行、焦点自动归还、纯 Win32 系统托盘图标与 HICON、隐私脱敏审计日志轮转、物理/注入 `Esc`/`double_esc`/`mouse_override` 钩子、CJK 自动节流、Worker 强杀自愈与内置 Mock RFC 6455 CDP 服务器）：
 
 ```powershell
 # 离线单元测试 + 集成测试 + Worker 强杀自愈 + Mock RFC 6455 CDP 验证

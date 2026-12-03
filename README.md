@@ -3,13 +3,13 @@
   <h1>Windows GUI Automation (MCP Plugin)</h1>
   <p>
     <strong>27-Tool Hybrid Windows Desktop Automation Engine for Antigravity &amp; MCP Clients</strong><br />
-    Capture-Excluded Safety HUD &amp; Esc Takeover · 4-Tier Perception · Warm PowerShell Worker (6–45×) · Pure-PIL Icon Match · Full Win32 SendInput · Opt. Zero-Dep CDP
+    Codex-Style Capture-Excluded HUD &amp; Esc Takeover · Smooth Cursor &amp; Focus Restore · Minimal System Tray · 4-Tier Perception · Warm Worker (6–45×) · Pure-PIL Icon Match · Opt. Zero-Dep CDP
   </p>
   <p>
     <strong>English</strong> | <a href="README_zh.md">简体中文</a>
   </p>
   <p>
-    <img src="https://img.shields.io/badge/version-2.1.0-2563EB?style=flat-square" alt="Version 2.1.0" />
+    <img src="https://img.shields.io/badge/version-2.2.0-2563EB?style=flat-square" alt="Version 2.2.0" />
     <img src="https://img.shields.io/badge/MCP%20Tools-27-059669?style=flat-square" alt="27 MCP Tools" />
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?style=flat-square" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/deps-Python%203.10%2B%20%7C%20Pillow%20%7C%20mcp%3C2-4F46E5?style=flat-square" alt="Minimal Dependencies" />
@@ -29,7 +29,7 @@ All **27 MCP tools** run with **zero GPU, zero OpenCV, zero NumPy, and zero Play
 
 ## Why `windows-gui`?
 
-| Dimension | Pure-VLM Computer Use | OmniParser + SoM | Playwright / Browserbase | Raw Desktop Drivers / RPA | **`windows-gui` v2.0 (26 Tools)** |
+| Dimension | Pure-VLM Computer Use | OmniParser + SoM | Playwright / Browserbase | Raw Desktop Drivers / RPA | **`windows-gui` v2.2 (27 Tools)** |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Control Scope** | Full desktop (pixel-only) | Full desktop | Browser tabs only | Full desktop (standard integrity) | **Full OS + Optional Admin UIPI + Win11 Shell + Rich Clipboard + Opt. CDP** |
 | **Perception Routing** | 100% raw pixel guessing | Extra GPU YOLO + Caption models | DOM / CDP | UIA tree only (breaks on Qt/Canvas) | **4-Tier Routing**: Opt. stdlib CDP → UIA/`TextPattern` → Warm Dual-Pass OCR → Pure-PIL NCC Icon Match & Pixel Probe |
@@ -60,20 +60,31 @@ agy plugin install https://github.com/ruol1/windows-gui-mcp
 git clone https://github.com/ruol1/windows-gui-mcp.git "$env:USERPROFILE\.gemini\config\plugins\windows-gui"
 ```
 
-### 2. Run One-Command Setup (Installs `mcp<2` + `Pillow` & Verifies `agent-desktop.exe`)
+### 2. Run One-Command Setup (Persistent Mode A Default: Deps + `agent-desktop.exe` + Tray Daemon)
 
-> For repository cleanliness and security, the upstream third-party binary `agent-desktop.exe` is **not** committed to Git. `scripts/setup.ps1` downloads `v1.3.1` directly from official `vercel-labs/agent-desktop` GitHub Releases and verifies its SHA-256 checksum.
+> For repository cleanliness and security, the upstream third-party binary `agent-desktop.exe` is **not** committed to Git. `scripts/setup.ps1` installs `mcp<2` + `Pillow`, downloads `v1.3.1` directly from official `vercel-labs/agent-desktop` GitHub Releases with SHA-256 verification, and configures the persistent local Streamable HTTP daemon (**Mode A**, recommended) with auto-start at logon, zero battery/timeout throttling, automatic crash recovery, a Start Menu relaunch shortcut, and the minimal system tray icon.
 
 ```powershell
 cd "$env:USERPROFILE\.gemini\config\plugins\windows-gui"
+
+# Default (Recommended): Elevated Mode A persistent daemon (one UAC prompt; supports Admin windows + Tray icon)
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
+
+# Optional: Non-UAC persistent Mode A (no UAC prompt; still gets Tray icon & auto-start, skips Admin windows)
+powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Standard
+
+# Optional: Stdio-only Mode B (no background daemon or tray icon)
+powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -StdioOnly
 ```
 
-Stdio mode (`mcp_config.json`) works immediately after setup — restart or enable **Windows GUI Automation** in Antigravity (**Customizations → Installed**).
+- Listens **strictly on `127.0.0.1:18765/mcp`** with a 48-character random Bearer token (NTFS ACL-locked to your user + `Administrators` + `SYSTEM`) and rejects browser `Origin` headers to prevent CSRF.
+- Runs as a native interactive `AtLogOn` Windows Scheduled Task with 4 reliability safeguards (`AtLogOn`, `ExecutionTimeLimit=0`, `DontStopIfGoingOnBatteries`, `RestartCount=3`) and a minimal pure-Win32 **system tray icon** (one-click disable/enable AI control, Esc/mouse-override toggles, redacted audit log viewer, clean exit + Start Menu relaunch).
+- Even when elevated, auto-launching everyday apps (Chrome, WeChat, Office, UWP) uses Win32 **`CreateProcessWithTokenW`** with the desktop shell token so apps start cleanly at **Medium Integrity** with zero admin quirks.
+- Restart or enable **Windows GUI Automation** in Antigravity (**Customizations → Installed → MCP Servers**). Revert to Stdio mode at any time via `.\scripts\uninstall_elevated_service.ps1`.
 
 ### Using with Any MCP Client (Claude Desktop, Claude Code, Cursor, Codex, Windsurf)
 
-`windows-gui-mcp` is a **100% standard MCP server** — not locked to Antigravity. Point any MCP client at `mcp_server.py` (Stdio) or the optional local Streamable HTTP endpoint (`http://127.0.0.1:18765/mcp`):
+`windows-gui-mcp` is a **100% standard MCP server** — not locked to Antigravity. Connect any MCP client either to the persistent local Streamable HTTP endpoint generated in `mcp_config.json` (`http://127.0.0.1:18765/mcp` + `Authorization: Bearer <token>`), or directly via Stdio:
 
 ```json
 {
@@ -92,22 +103,7 @@ Stdio mode (`mcp_config.json`) works immediately after setup — restart or enab
 }
 ```
 
-> Tip: Copy `skills/windows-gui/SKILL.md` into your client's skills/instructions folder so the agent automatically uses the 4-tier routing strategy and app playbooks.
-
-### 3. Optional: Enable Elevated Streamable HTTP Mode (For Admin Windows)
-
-By default, the plugin runs as a standard-privilege `stdio` MCP server. If you also want the agent to inspect and operate already-open **Administrator windows** (Task Manager, elevated installers, system consoles), you can opt into the local elevated daemon (triggers one standard Windows UAC prompt):
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\install_elevated_service.ps1
-```
-
-- Listens **strictly on `127.0.0.1:18765/mcp`** with a 48-character random Bearer token (NTFS ACL-locked to your user + `Administrators` + `SYSTEM`) and rejects browser `Origin` headers to prevent CSRF.
-- Even when elevated, auto-launching everyday apps (Chrome, WeChat, Office, UWP) uses Win32 **`CreateProcessWithTokenW`** with the desktop shell token so apps start cleanly at **Medium Integrity** with zero admin quirks.
-- Revert back to standard `stdio` mode at any time:
-  ```powershell
-  powershell -ExecutionPolicy Bypass -File .\scripts\uninstall_elevated_service.ps1
-  ```
+> Tip: Copy `skills/windows-gui/SKILL.md` into your client's skills/instructions folder so the agent automatically uses the 4-tier routing strategy, macro HUD `task` labels, and app playbooks.
 
 ---
 
@@ -132,7 +128,7 @@ v2.0 executes `gui_assist` commands **in-process** (eliminating ~250–350 ms `p
 
 | Category | Tools | Highlights |
 | :--- | :--- | :--- |
-| **Safety HUD & Takeover** | `gui_control` | Capture-excluded (`WDA_EXCLUDEFROMCAPTURE`) frosted status pill, 4-edge glow border & click ripples; hardware `Esc` / `double_esc` / optional physical `mouse_override` stop (6 s auto-reset window) + persistent manual `pause` / `resume` (`Ctrl+Alt+R`) |
+| **Safety HUD, Tray & Audit** | `gui_control` | Codex-style capture-excluded (`WDA_EXCLUDEFROMCAPTURE`) matte obsidian macro-task pill (`set_task` / friendly app fallback), diffused screen edge aura, smooth ease-out cursor glide & auto focus restore (both ON by default), minimal system tray daemon, hardware `Esc`/`double_esc`/`mouse_override` stop (6 s auto-reset), persisted preferences & redacted `audit_log` |
 | **Diagnostics & Recovery** | `gui_doctor`, `gui_recover` | Verifies `WinSta0\Default`, elevation, DPI, `SnapshotOK`, `PowerShellWorker`, & `SafetyOverlay`; kills stuck helpers, recycles worker, hardens `AGENT_DESKTOP_HOME` DACL, hot-reloads modules |
 | **Window & App Lifecycle** | `gui_list_windows`, `gui_window_action` | EN/ZH app discovery via Registry `App Paths`, Start Menu `.lnk` (uninstaller/CMD-filtered), Store UWP (`Get-StartApps`), & URI schemes (`ms-settings:*`); DWM-aware `snap_left`/`snap_right`/`center`/`move_to_monitor`/`set_topmost` |
 | **4-Tier Perception** | `gui_browser_cdp`, `gui_extract_text`, `gui_snapshot`, `gui_find`, `gui_get`, `gui_annotate`, `gui_ocr_find`, `gui_screenshot`, `gui_find_image`, `gui_inspect_point` | Optional stdlib RFC 6455 CDP (Shadow DOM); UIA `TextPattern` + `WM_GETOBJECT` wake + Document-cropped dedup OCR; 8-snapshot LRU ref cache; pure-PIL 3-stage NCC icon matcher (alpha-mask aware); RGB/cursor/caret probe; 4-edge coordinate ruler |
@@ -148,7 +144,7 @@ Every capability in v2.0 has been stress-tested across a **zero-UIA / zero-text 
 
 ![v2.0 Adversarial Eval & 6-Framework Real Desktop App Matrix](docs/images/eval_matrix.png)
 
-Run the zero-dependency `unittest` regression suite anytime (**26/26 tests pass in ~5.2s**, including `WDA_EXCLUDEFROMCAPTURE` HUD, physical vs injected `Esc`/`double_esc`/`mouse_override` hooks, CJK pacing, worker `taskkill` recovery, and a built-in mock RFC 6455 CDP server):
+Run the zero-dependency `unittest` regression suite anytime (**32/32 tests pass in ~9.7s**, including `WDA_EXCLUDEFROMCAPTURE` macro-task HUD, smooth cursor glide, auto focus restore, pure-Win32 tray icon & HICON rendering, privacy-redacted audit log rotation, physical vs injected `Esc`/`double_esc`/`mouse_override` hooks, CJK pacing, worker `taskkill` recovery, and a built-in mock RFC 6455 CDP server):
 
 ```powershell
 # Offline unit + integration + worker crash-recovery + mock RFC 6455 CDP tests

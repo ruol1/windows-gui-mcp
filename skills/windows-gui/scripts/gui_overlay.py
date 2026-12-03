@@ -1,11 +1,12 @@
 """
-Human-Takeover UX & Safety Overlay Engine for Windows GUI MCP (v2.1.0).
+Human-Takeover UX & Safety Overlay Engine for Windows GUI MCP (v2.2.0).
 
 Pure Win32 ctypes + Pillow (zero tkinter, zero PyQt, zero pynput/keyboard, zero NumPy):
   1. Capture-Invisible Visual HUD (`WDA_EXCLUDEFROMCAPTURE`):
-     - Top-center frosted rounded status pill ("AI 操作中 · <action> · [按 Esc 取消]")
-     - Ultra-light 4-edge monitor glow border (4 tiny strips, <150 KB total vs 16 MB fullscreen)
-     - Expanding click/drag visual ripple at target coordinates (~280 ms, 30 fps)
+     - Top-center matte obsidian glass status pill showing calm macro task title
+       ("AI 控制中 | <task or friendly app> | [Esc] 停止") without noisy per-step flicker
+     - Ultra-light 4-edge diffused screen glow aura (4 tiny strips, <150 KB total)
+     - Dual-contrast expanding click/drag visual ripple at target coordinates (~280 ms, 30 fps)
      - 100% click-through (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW)
      - 100% INVISIBLE to BitBlt/PrintWindow/OCR/icon-matching via SetWindowDisplayAffinity(0x11)
      - Auto-hides cleanly after idle timeout (no stale stuck overlay like Codex #46675)
@@ -15,11 +16,12 @@ Pure Win32 ctypes + Pillow (zero tkinter, zero PyQt, zero pynput/keyboard, zero 
      - Configurable `cancel_mode`: "esc" (default), "double_esc" (600ms, IME-friendly), or "off"
      - Optional physical mouse override (`LLMHF_INJECTED == 0` displacement >= threshold)
      - Hooks are ONLY installed while automation is active / within idle grace window (zero idle overhead)
-  3. MCP Interruption Fence:
-     - Interrupts active `gui_batch` / `gui_wait` / `gui_drag` / `unicode_type` in <1 ms
+  3. MCP Interruption Fence, Preferences Persistence & Auto Focus Restore:
+     - Interrupts active `gui_batch` / `gui_wait` / `gui_drag` / `unicode_type` / smooth cursor glide in <1 ms
      - Automatically releases held modifiers/mouse buttons via `win32_input.release_all_inputs()`
-     - Locks out subsequent mutating tool calls with structured `USER_CANCELLED_*` + `do_not_retry: true`
-     - Anti-auto-resume cooldown guard prevents an LLM from silently resuming within the same turn
+     - Persists user preferences to `<state_dir>/preferences.json` across daemon restarts
+     - Remembers original foreground HWND when an automation burst starts and restores focus on idle
+       (never yanking focus back if the user pressed Esc or explicitly launched/focused an app)
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from collections import deque
 from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
+import json
 import math
 import os
 from pathlib import Path
@@ -238,6 +241,14 @@ user32.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int, WPARAM, LPARAM]
 user32.CallNextHookEx.restype = LRESULT
 user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 user32.GetAsyncKeyState.restype = ctypes.c_short
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsWindow.restype = wintypes.BOOL
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.IsIconic.restype = wintypes.BOOL
 
 gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
 gdi32.CreateCompatibleDC.restype = wintypes.HDC
@@ -285,6 +296,99 @@ def _env_int(name: str, default: int, lo: int, hi: int) -> int:
 def _env_str(name: str, default: str, allowed: tuple[str, ...]) -> str:
     raw = (os.getenv(name) or "").strip().lower()
     return raw if raw in allowed else default
+
+
+def preferences_path() -> Path:
+    base = os.environ.get("AGENT_DESKTOP_HOME")
+    if base:
+        p = Path(base)
+    else:
+        p = Path.home() / ".gemini" / "config" / "plugins" / "windows-gui" / "state"
+    p.mkdir(parents=True, exist_ok=True)
+    return p / "preferences.json"
+
+
+_APP_FRIENDLY_MAP: dict[str, str] = {
+    "chrome": "操作 Chrome",
+    "google chrome": "操作 Chrome",
+    "msedge": "操作 Edge",
+    "edge": "操作 Edge",
+    "microsoft edge": "操作 Edge",
+    "firefox": "操作 Firefox",
+    "weixin": "操作微信",
+    "wechat": "操作微信",
+    "qq": "操作 QQ",
+    "feishu": "操作飞书",
+    "lark": "操作飞书",
+    "dingtalk": "操作钉钉",
+    "code": "操作 VS Code",
+    "cursor": "操作 Cursor",
+    "antigravity": "操作 Antigravity",
+    "chatgpt": "操作 Codex",
+    "codex": "操作 Codex",
+    "taskmgr": "操作任务管理器",
+    "notepad": "操作记事本",
+    "explorer": "操作资源管理器",
+    "systemsettings": "操作系统设置",
+    "windowsterminal": "操作终端",
+    "wt": "操作终端",
+    "powershell": "操作终端",
+    "pwsh": "操作终端",
+    "cmd": "操作终端",
+    "clash-verge": "操作 Clash Verge",
+    "winword": "操作 Word",
+    "excel": "操作 Excel",
+    "powerpnt": "操作 PowerPoint",
+    "wps": "操作 WPS",
+    "calc": "操作计算器",
+    "calculatorapp": "操作计算器",
+    "mspaint": "操作画图",
+    "obsidian": "操作 Obsidian",
+    "notion": "操作 Notion",
+    "slack": "操作 Slack",
+    "discord": "操作 Discord",
+    "telegram": "操作 Telegram",
+    "spotify": "操作 Spotify",
+    "cloudmusic": "操作网易云音乐",
+    "qqmusic": "操作 QQ 音乐",
+}
+
+_IGNORED_APP_STEMS = {
+    "python", "pythonw", "agent-desktop", "conhost", "dwm", "csrss", "svchost",
+    "applicationframehost", "shellexperiencehost", "searchhost", "textinputhost",
+}
+
+
+def friendly_app_label(app_name: str | None = None, window_title: str | None = None) -> str:
+    """Map an app/process name (or fallback title) to a calm macro HUD label (e.g. '操作 Chrome')."""
+    if app_name:
+        raw = str(app_name).strip()
+        # Strip path and .exe extension
+        stem = Path(raw).stem if ("\\" in raw or "/" in raw or raw.lower().endswith(".exe")) else raw
+        low = stem.strip().lower()
+        if low in _APP_FRIENDLY_MAP:
+            return _APP_FRIENDLY_MAP[low]
+        norm = low.replace(" ", "").replace("-", "").replace("_", "")
+        for k, v in _APP_FRIENDLY_MAP.items():
+            if k.replace(" ", "").replace("-", "").replace("_", "") == norm:
+                return v
+        if low and low not in _IGNORED_APP_STEMS and len(stem) <= 18:
+            nice = stem.capitalize() if stem.isascii() and stem.islower() else stem
+            return f"操作 {nice}"
+    if window_title:
+        tl = str(window_title).strip().lower()
+        for k, v in (
+            ("google chrome", "操作 Chrome"),
+            ("microsoft edge", "操作 Edge"),
+            ("visual studio code", "操作 VS Code"),
+            ("微信", "操作微信"),
+            ("任务管理器", "操作任务管理器"),
+            ("记事本", "操作记事本"),
+            ("设置", "操作系统设置"),
+        ):
+            if k in tl:
+                return v
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -444,13 +548,13 @@ def render_pill_image(
     suffix_txt = ""
 
     if state == "paused":
-        primary_txt = "已暂停控制"
+        primary_txt = "已关闭控屏"
         keycap_txt = "Ctrl+Alt+R"
-        suffix_txt = "恢复"
+        suffix_txt = "开启"
         dot_core = (245, 158, 11, 255)
         dot_halo = (84, 58, 20, 240)
     elif state == "resumed":
-        primary_txt = "已恢复控制"
+        primary_txt = "已开启控屏"
         dot_core = (52, 211, 153, 255)
         dot_halo = (24, 68, 54, 240)
     else:
@@ -678,10 +782,12 @@ class SafetyOverlayManager:
         self._cancel_event = threading.Event()
         self._ready_event = threading.Event()
 
-        # Configurable runtime preferences (overridable via env or gui_control)
+        # Configurable runtime preferences (overridable via env, preferences.json, tray, or gui_control)
         self.hud_enabled: bool = _env_bool("WINDOWS_GUI_HUD", True)
         self.border_enabled: bool = _env_bool("WINDOWS_GUI_HUD_BORDER", True)
         self.click_ripple: bool = _env_bool("WINDOWS_GUI_CLICK_RIPPLE", True)
+        self.smooth_cursor: bool = _env_bool("WINDOWS_GUI_SMOOTH_CURSOR", True)
+        self.restore_focus: bool = _env_bool("WINDOWS_GUI_RESTORE_FOCUS", True)
         self.cancel_mode: str = _env_str("WINDOWS_GUI_CANCEL_MODE", "esc", ("esc", "double_esc", "off"))
         self.mouse_override: bool = _env_bool("WINDOWS_GUI_MOUSE_OVERRIDE", False)
         self.mouse_override_px: int = _env_int("WINDOWS_GUI_MOUSE_OVERRIDE_PX", 180, 60, 1000)
@@ -695,10 +801,19 @@ class SafetyOverlayManager:
             min(30.0, float(os.getenv("WINDOWS_GUI_RESUME_COOLDOWN_S", "2.0") or 2.0)),
         )
 
-        # Execution / pause state
+        # Execution / pause / macro task / focus-restore state
         self._active_ops: int = 0
         self._active_mutating_ops: int = 0
         self._current_action: str = ""
+        self._task_label: str = ""
+        self._task_had_activity: bool = False
+        self._app_caption: str = ""
+        self._preview_label: str = ""
+        self._origin_hwnd: int = 0
+        self._suppress_restore: bool = False
+        self._focus_restored: bool = False
+        self._idle_restore_timer: threading.Timer | None = None
+        self._focus_restore_callback: Callable[[int], bool] | None = None
         self._last_activity_ts: float = 0.0
         self._arm_ts: float = 0.0
         self._paused: bool = False
@@ -735,6 +850,74 @@ class SafetyOverlayManager:
         self._class_name: str = f"AgyWinGuiOverlay_{os.getpid()}_{id(self):x}"
         self._shutdown_requested: bool = False
 
+        self._load_preferences()
+
+    def _load_preferences(self) -> None:
+        """Load persisted user preferences (respecting explicit env var overrides)."""
+        try:
+            p = preferences_path()
+            if not p.is_file():
+                return
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return
+        except Exception:
+            return
+        env_map = {
+            "hud_enabled": "WINDOWS_GUI_HUD",
+            "border_enabled": "WINDOWS_GUI_HUD_BORDER",
+            "click_ripple": "WINDOWS_GUI_CLICK_RIPPLE",
+            "smooth_cursor": "WINDOWS_GUI_SMOOTH_CURSOR",
+            "restore_focus": "WINDOWS_GUI_RESTORE_FOCUS",
+            "cancel_mode": "WINDOWS_GUI_CANCEL_MODE",
+            "mouse_override": "WINDOWS_GUI_MOUSE_OVERRIDE",
+            "mouse_override_px": "WINDOWS_GUI_MOUSE_OVERRIDE_PX",
+            "idle_hide_ms": "WINDOWS_GUI_IDLE_HIDE_MS",
+            "cancel_window_s": "WINDOWS_GUI_CANCEL_WINDOW_S",
+            "resume_cooldown_s": "WINDOWS_GUI_RESUME_COOLDOWN_S",
+        }
+        with self._lock:
+            for key, env_name in env_map.items():
+                if env_name in os.environ or key not in data:
+                    continue
+                val = data[key]
+                try:
+                    if key in ("hud_enabled", "border_enabled", "click_ripple", "smooth_cursor", "restore_focus", "mouse_override"):
+                        setattr(self, key, bool(val))
+                    elif key == "cancel_mode" and str(val).strip().lower() in ("esc", "double_esc", "off"):
+                        self.cancel_mode = str(val).strip().lower()
+                    elif key == "mouse_override_px":
+                        self.mouse_override_px = max(60, min(1000, int(val)))
+                    elif key == "idle_hide_ms":
+                        self.idle_hide_ms = max(500, min(30000, int(val)))
+                    elif key == "cancel_window_s":
+                        self.cancel_window_s = max(0.0, min(60.0, float(val)))
+                    elif key == "resume_cooldown_s":
+                        self.resume_cooldown_s = max(0.0, min(30.0, float(val)))
+                except (TypeError, ValueError):
+                    continue
+
+    def _save_preferences(self) -> None:
+        with self._lock:
+            payload = {
+                "hud_enabled": self.hud_enabled,
+                "border_enabled": self.border_enabled,
+                "click_ripple": self.click_ripple,
+                "smooth_cursor": self.smooth_cursor,
+                "restore_focus": self.restore_focus,
+                "cancel_mode": self.cancel_mode,
+                "mouse_override": self.mouse_override,
+                "mouse_override_px": self.mouse_override_px,
+                "idle_hide_ms": self.idle_hide_ms,
+                "cancel_window_s": self.cancel_window_s,
+                "resume_cooldown_s": self.resume_cooldown_s,
+            }
+        try:
+            p = preferences_path()
+            p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
     # ------------------------------------------------------------------
     # Public Configuration & Status API
     # ------------------------------------------------------------------
@@ -743,18 +926,168 @@ class SafetyOverlayManager:
             if cb not in self._on_cancel_callbacks:
                 self._on_cancel_callbacks.append(cb)
 
+    def register_focus_restorer(self, cb: Callable[[int], bool] | None) -> None:
+        with self._lock:
+            self._focus_restore_callback = cb
+
+    def is_smooth_cursor(self) -> bool:
+        return bool(self.smooth_cursor)
+
+    def is_restore_focus(self) -> bool:
+        return bool(self.restore_focus)
+
+    def set_task(self, task: str | None) -> dict[str, Any]:
+        """Set or clear the calm macro task title displayed on the floating HUD pill."""
+        cleaned = (task or "").strip()
+        if len(cleaned) > 32:
+            cleaned = cleaned[:31] + "…"
+        with self._lock:
+            self._task_label = cleaned
+            self._task_had_activity = False
+            self._last_pill_sig = None
+        self._notify_ui()
+        return self.status()
+
+    def current_task(self) -> str | None:
+        with self._lock:
+            return self._task_label or self._app_caption or None
+
+    def set_app_hint(self, app_name: str | None = None, window_title: str | None = None) -> None:
+        """Set a calm fallback app caption (used only when no explicit macro task title is set)."""
+        lbl = friendly_app_label(app_name=app_name, window_title=window_title)
+        if not lbl:
+            return
+        changed = False
+        with self._lock:
+            if lbl != self._app_caption:
+                self._app_caption = lbl
+                if not self._task_label:
+                    self._last_pill_sig = None
+                    changed = True
+        if changed:
+            self._notify_ui()
+
+    def suppress_origin_focus_restore(self) -> None:
+        with self._lock:
+            self._suppress_restore = True
+
+    def _is_own_overlay_hwnd(self, hwnd: int) -> bool:
+        if not hwnd:
+            return False
+        return hwnd == self._pill_hwnd or hwnd == self._ripple_hwnd or hwnd in self._border_hwnds
+
+    def _dispatch_focus_restore(self, target_hwnd: int, *, sync: bool = False) -> bool:
+        if not target_hwnd:
+            return False
+        try:
+            if not user32.IsWindow(target_hwnd) or not user32.IsWindowVisible(target_hwnd):
+                return False
+            if user32.IsIconic(target_hwnd):
+                return False
+            if int(user32.GetForegroundWindow() or 0) == target_hwnd:
+                return False
+        except Exception:
+            return False
+        cb = self._focus_restore_callback
+        if cb is None:
+            return False
+        if sync:
+            try:
+                return bool(cb(target_hwnd))
+            except Exception:
+                return False
+
+        def _worker():
+            try:
+                cb(target_hwnd)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, name="win-gui-focus-restore", daemon=True).start()
+        return True
+
+    def restore_origin_focus_now(self) -> bool:
+        """Immediately restore focus to the pre-automation foreground window (if eligible and not cancelled)."""
+        with self._lock:
+            if self._paused or self._cancel_event.is_set() or self._suppress_restore:
+                return False
+            target = self._origin_hwnd
+            if not target or self._focus_restored:
+                return False
+            self._focus_restored = True
+            self._origin_hwnd = 0
+            self._suppress_restore = False
+        return self._dispatch_focus_restore(target, sync=True)
+
+    def _maybe_finish_idle_burst_locked(self, now: float, *, paused: bool) -> int:
+        """
+        Called once a burst transitions to fully idle (active_ops == 0, grace elapsed, not in preview).
+        Clears burst task/app caption and returns origin HWND to restore focus to (or 0 if none/suppressed).
+        """
+        if self._task_had_activity:
+            self._task_label = ""
+            self._task_had_activity = False
+        self._app_caption = ""
+        target = 0
+        if (
+            self.restore_focus
+            and not paused
+            and not self._cancel_event.is_set()
+            and not self._suppress_restore
+            and self._origin_hwnd
+            and not self._focus_restored
+        ):
+            target = self._origin_hwnd
+            self._focus_restored = True
+        self._origin_hwnd = 0
+        self._suppress_restore = False
+        return target
+
+    def _schedule_idle_restore_fallback(self) -> None:
+        """Fallback timer for auto focus restore when the Win32 HUD UI thread is disabled."""
+        with self._lock:
+            if self._idle_restore_timer is not None:
+                try:
+                    self._idle_restore_timer.cancel()
+                except Exception:
+                    pass
+                self._idle_restore_timer = None
+            if not self.restore_focus or not self._origin_hwnd or self._suppress_restore:
+                return
+            delay_s = max(0.05, (self.idle_hide_ms + 80) / 1000.0)
+            t = threading.Timer(delay_s, self._on_idle_restore_fallback)
+            t.daemon = True
+            self._idle_restore_timer = t
+            t.start()
+
+    def _on_idle_restore_fallback(self) -> None:
+        target = 0
+        now = time.monotonic()
+        with self._lock:
+            self._idle_restore_timer = None
+            if self._active_ops > 0 or now < self._preview_until:
+                return
+            if self._last_activity_ts > 0.0 and (now - self._last_activity_ts) * 1000.0 < self.idle_hide_ms:
+                return
+            target = self._maybe_finish_idle_burst_locked(now, paused=self._paused)
+        if target:
+            self._dispatch_focus_restore(target, sync=False)
+
     def configure(
         self,
         *,
         hud_enabled: bool | None = None,
         border_enabled: bool | None = None,
         click_ripple: bool | None = None,
+        smooth_cursor: bool | None = None,
+        restore_focus: bool | None = None,
         cancel_mode: str | None = None,
         mouse_override: bool | None = None,
         mouse_override_px: int | None = None,
         idle_hide_ms: int | None = None,
         cancel_window_s: float | None = None,
         resume_cooldown_s: float | None = None,
+        persist: bool = True,
     ) -> dict[str, Any]:
         with self._lock:
             if hud_enabled is not None:
@@ -763,6 +1096,10 @@ class SafetyOverlayManager:
                 self.border_enabled = bool(border_enabled)
             if click_ripple is not None:
                 self.click_ripple = bool(click_ripple)
+            if smooth_cursor is not None:
+                self.smooth_cursor = bool(smooth_cursor)
+            if restore_focus is not None:
+                self.restore_focus = bool(restore_focus)
             if cancel_mode is not None:
                 cm = str(cancel_mode).strip().lower()
                 if cm not in ("esc", "double_esc", "off"):
@@ -779,6 +1116,8 @@ class SafetyOverlayManager:
             if resume_cooldown_s is not None:
                 self.resume_cooldown_s = max(0.0, min(30.0, float(resume_cooldown_s)))
             self._last_pill_sig = None
+        if persist:
+            self._save_preferences()
         self._notify_ui()
         return self.status()
 
@@ -825,10 +1164,14 @@ class SafetyOverlayManager:
                 "pause_expires_in_s": expires_in,
                 "resume_cooldown_remaining_s": cooldown_rem,
                 "active_operations": self._active_ops,
+                "task": self._task_label or self._app_caption or None,
+                "task_explicit": self._task_label or None,
                 "current_action": self._current_action or None,
                 "hud_enabled": self.hud_enabled,
                 "border_enabled": self.border_enabled,
                 "click_ripple": self.click_ripple,
+                "smooth_cursor": self.smooth_cursor,
+                "restore_focus": self.restore_focus,
                 "cancel_mode": self.cancel_mode,
                 "mouse_override": self.mouse_override,
                 "mouse_override_px": self.mouse_override_px,
@@ -839,6 +1182,7 @@ class SafetyOverlayManager:
                 "hooks_armed": self._hooks_armed,
                 "hud_visible": self._hud_visible,
                 "ui_thread_alive": bool(self._ui_thread and self._ui_thread.is_alive()),
+                "preferences_path": str(preferences_path()),
             }
 
     # ------------------------------------------------------------------
@@ -888,6 +1232,9 @@ class SafetyOverlayManager:
             # Codex-style instant dismiss on physical Esc/mouse cancel (no lingering amber banner)
             self._pause_banner_until = (now + 2.4) if is_manual else 0.0
             self._resumed_banner_until = 0.0
+            # Never yank focus back after user cancelled/took over
+            self._origin_hwnd = 0
+            self._suppress_restore = True
             self._cancel_event.set()
             self._last_pill_sig = None
             callbacks = list(self._on_cancel_callbacks)
@@ -1015,12 +1362,22 @@ class SafetyOverlayManager:
                 pass
 
     @contextmanager
-    def operation(self, label: str, *, mutating: bool = True, show_hud: bool = True):
+    def operation(
+        self,
+        label: str = "",
+        *,
+        mutating: bool = True,
+        show_hud: bool = True,
+        task: str | None = None,
+        app_hint: str | None = None,
+        suppress_focus_restore: bool = False,
+    ):
         """
         Context manager wrapping GUI tool calls:
           - Rejects immediately if paused by user (when mutating=True)
           - Starts HUD + arms physical Esc/mouse hooks while active
-          - Updates live action label and auto-hides after idle grace period
+          - Displays calm macro task title or friendly app caption (never per-step micro flicker)
+          - Remembers pre-automation foreground HWND and auto-restores focus on idle
         """
         if mutating:
             self.check_cancelled()
@@ -1034,7 +1391,9 @@ class SafetyOverlayManager:
             self._clear_expired_pause_locked(now)
             if mutating and (self._paused or self._cancel_event.is_set()):
                 raise UserCancelledError(self._build_cancel_payload())
-            was_idle = (self._active_ops == 0) and ((now - self._last_activity_ts) * 1000.0 > self.idle_hide_ms)
+            was_idle = (self._active_ops == 0) and (
+                self._last_activity_ts <= 0.0 or (now - self._last_activity_ts) * 1000.0 > self.idle_hide_ms
+            )
             self._active_ops += 1
             if mutating:
                 self._active_mutating_ops += 1
@@ -1043,6 +1402,40 @@ class SafetyOverlayManager:
                 self._arm_ts = now
                 self._esc_press_times.clear()
                 self._phys_mouse_samples.clear()
+                if self._task_had_activity:
+                    self._task_label = ""
+                    self._task_had_activity = False
+                self._app_caption = ""
+                if self._idle_restore_timer is not None:
+                    try:
+                        self._idle_restore_timer.cancel()
+                    except Exception:
+                        pass
+                    self._idle_restore_timer = None
+            if mutating and (was_idle or (self._active_mutating_ops == 1 and not self._origin_hwnd and not self._suppress_restore)):
+                try:
+                    fg = int(user32.GetForegroundWindow() or 0)
+                except Exception:
+                    fg = 0
+                if fg and not self._is_own_overlay_hwnd(fg):
+                    self._origin_hwnd = fg
+                    self._focus_restored = False
+                self._suppress_restore = bool(suppress_focus_restore)
+            elif suppress_focus_restore:
+                self._suppress_restore = True
+
+            if task is not None:
+                cleaned_task = str(task).strip()
+                if cleaned_task:
+                    if len(cleaned_task) > 32:
+                        cleaned_task = cleaned_task[:31] + "…"
+                    self._task_label = cleaned_task
+            if self._task_label:
+                self._task_had_activity = True
+            if app_hint:
+                cleaned_app = str(app_hint).strip()
+                if cleaned_app:
+                    self._app_caption = cleaned_app[:24]
             if label and self._active_ops == 1:
                 self._current_action = str(label)
             self._resumed_banner_until = 0.0
@@ -1054,21 +1447,24 @@ class SafetyOverlayManager:
         try:
             yield
         finally:
+            need_fallback_timer = False
             with self._lock:
                 self._active_ops = max(0, self._active_ops - 1)
                 if mutating:
                     self._active_mutating_ops = max(0, self._active_mutating_ops - 1)
                 self._last_activity_ts = time.monotonic()
+                if self._active_ops == 0 and not started_ui and self.restore_focus and self._origin_hwnd and not self._suppress_restore:
+                    need_fallback_timer = True
             if started_ui:
                 self._notify_ui()
+            elif need_fallback_timer:
+                self._schedule_idle_restore_fallback()
 
     def update_action(self, label: str) -> None:
-        """Update the live action subtitle on the floating pill (e.g. step 3/6 inside gui_batch)."""
+        """Record diagnostic current action string without flickering the calm macro HUD pill."""
         with self._lock:
             self._current_action = str(label)
             self._last_activity_ts = time.monotonic()
-            self._last_pill_sig = None
-        self._notify_ui()
 
     def show_click_ripple(self, x: int, y: int, button: str = "left") -> None:
         """Trigger a capture-excluded expanding click ripple at physical screen coordinates (x, y)."""
@@ -1108,6 +1504,7 @@ class SafetyOverlayManager:
         with self._lock:
             now = time.monotonic()
             self._current_action = label
+            self._preview_label = label
             self._arm_ts = now
             self._resumed_banner_until = 0.0
             self._preview_until = now + (dur / 1000.0)
@@ -1122,6 +1519,12 @@ class SafetyOverlayManager:
         with self._lock:
             self._shutdown_requested = True
             tid = self._ui_tid
+            if self._idle_restore_timer is not None:
+                try:
+                    self._idle_restore_timer.cancel()
+                except Exception:
+                    pass
+                self._idle_restore_timer = None
         if tid:
             try:
                 user32.PostThreadMessageW(tid, WM_APP_SHUTDOWN, 0, 0)
@@ -1275,6 +1678,7 @@ class SafetyOverlayManager:
         Returns True if the 30fps timer should stay running, False if completely idle.
         """
         now = time.monotonic()
+        restore_hwnd = 0
         with self._lock:
             self._clear_expired_pause_locked(now)
             active_ops = self._active_ops
@@ -1287,17 +1691,27 @@ class SafetyOverlayManager:
             preview_until = self._preview_until
             last_act = self._last_activity_ts
             idle_ms = self.idle_hide_ms
-            action_txt = self._current_action
+            in_preview = now < preview_until
+            within_grace = (last_act > 0.0) and ((now - last_act) * 1000.0 <= idle_ms)
+            if not in_preview and self._preview_label:
+                self._preview_label = ""
+            # Macro-level calm pill subtitle priority: preview > explicit task > friendly app > minimal ""
+            macro_caption = self._preview_label if in_preview else (self._task_label or self._app_caption or "")
             hud_on = self.hud_enabled
             border_on = self.border_enabled
             cancel_mode = self.cancel_mode
             mouse_ovr = self.mouse_override
+            if active_ops == 0 and not within_grace and not in_preview and (
+                self._origin_hwnd or self._task_had_activity or self._app_caption
+            ):
+                restore_hwnd = self._maybe_finish_idle_burst_locked(now, paused=paused)
             if self._active_ripple is None and self._ripple_queue:
                 rx, ry, rcol = self._ripple_queue.popleft()
                 self._active_ripple = {"x": rx, "y": ry, "color": rcol, "start": now, "dur": 0.28}
 
-        within_grace = (last_act > 0.0) and ((now - last_act) * 1000.0 <= idle_ms)
-        in_preview = now < preview_until
+        if restore_hwnd:
+            self._dispatch_focus_restore(restore_hwnd, sync=False)
+
         show_active = active_ops > 0 or within_grace or in_preview
         show_paused_banner = paused and (now < pause_until)
         show_resumed_banner = (not paused) and (now < resumed_until)
@@ -1310,7 +1724,7 @@ class SafetyOverlayManager:
 
         # Determine pill & border state
         pill_state: str | None = None
-        pill_label = action_txt
+        pill_label = macro_caption
         if hud_on:
             if show_paused_banner:
                 pill_state = "paused"
@@ -1500,6 +1914,38 @@ def register_on_cancel(cb: Callable[[str], None]) -> None:
     _MANAGER.register_on_cancel(cb)
 
 
+def register_focus_restorer(cb: Callable[[int], bool] | None) -> None:
+    _MANAGER.register_focus_restorer(cb)
+
+
+def is_smooth_cursor() -> bool:
+    return _MANAGER.is_smooth_cursor()
+
+
+def is_restore_focus() -> bool:
+    return _MANAGER.is_restore_focus()
+
+
+def set_task(task: str | None) -> dict[str, Any]:
+    return _MANAGER.set_task(task)
+
+
+def current_task() -> str | None:
+    return _MANAGER.current_task()
+
+
+def set_app_hint(app_name: str | None = None, window_title: str | None = None) -> None:
+    _MANAGER.set_app_hint(app_name=app_name, window_title=window_title)
+
+
+def restore_origin_focus_now() -> bool:
+    return _MANAGER.restore_origin_focus_now()
+
+
+def suppress_origin_focus_restore() -> None:
+    _MANAGER.suppress_origin_focus_restore()
+
+
 def configure(**kwargs) -> dict[str, Any]:
     return _MANAGER.configure(**kwargs)
 
@@ -1532,8 +1978,23 @@ def interruptible_sleep(seconds: float) -> None:
     _MANAGER.interruptible_sleep(seconds)
 
 
-def operation(label: str, *, mutating: bool = True, show_hud: bool = True):
-    return _MANAGER.operation(label, mutating=mutating, show_hud=show_hud)
+def operation(
+    label: str = "",
+    *,
+    mutating: bool = True,
+    show_hud: bool = True,
+    task: str | None = None,
+    app_hint: str | None = None,
+    suppress_focus_restore: bool = False,
+):
+    return _MANAGER.operation(
+        label,
+        mutating=mutating,
+        show_hud=show_hud,
+        task=task,
+        app_hint=app_hint,
+        suppress_focus_restore=suppress_focus_restore,
+    )
 
 
 def update_action(label: str) -> None:

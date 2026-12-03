@@ -673,6 +673,50 @@ def _button_spec(button: str) -> tuple[int, int, int]:
     return _BUTTON_FLAGS[bl]
 
 
+def get_cursor_pos() -> tuple[int, int]:
+    pt = wintypes.POINT()
+    if user32.GetCursorPos(ctypes.byref(pt)):
+        return int(pt.x), int(pt.y)
+    return 0, 0
+
+
+def mouse_glide_to(
+    x: int,
+    y: int,
+    duration_ms: int = 110,
+    cancel_check=None,
+) -> dict:
+    """
+    Smoothly glide pointer to physical screen coordinate (x, y) along an ease-out cubic curve.
+    Gives users visual continuity and a brief window to react with Esc before clicking.
+    Skips animation automatically for tiny distances (<24px) or duration_ms <= 0.
+    """
+    tx, ty = int(x), int(y)
+    sx, sy = get_cursor_pos()
+    dist = math.hypot(tx - sx, ty - sy)
+    if duration_ms <= 0 or dist < 24.0:
+        if cancel_check is not None:
+            cancel_check()
+        _move_pointer_abs(tx, ty)
+        return {"ok": True, "engine": "win32_sendinput", "action": "mouse_glide", "steps": 1, "x": tx, "y": ty}
+
+    # Scale duration smoothly with distance: short hop ~65ms, across-screen ~130ms
+    eff_ms = min(max(55, int(duration_ms)), max(60, int(round(55 + dist * 0.06))))
+    steps = max(6, min(14, eff_ms // 10))
+    step_s = (eff_ms / 1000.0) / steps
+    for i in range(1, steps + 1):
+        if cancel_check is not None:
+            cancel_check()
+        t = i / float(steps)
+        eased = 1.0 - (1.0 - t) ** 3  # ease-out cubic
+        px = int(round(sx + (tx - sx) * eased))
+        py = int(round(sy + (ty - sy) * eased))
+        _move_pointer_abs(px, py)
+        if i < steps:
+            time.sleep(step_s)
+    return {"ok": True, "engine": "win32_sendinput", "action": "mouse_glide", "steps": steps, "x": tx, "y": ty}
+
+
 def mouse_move(x: int, y: int) -> dict:
     """Move cursor smoothly to exact physical screen coordinate (x, y)."""
     _move_pointer_abs(x, y)
@@ -737,15 +781,24 @@ def mouse_click(
     button: str = "left",
     count: int = 1,
     modifiers: Iterable[str] | None = None,
+    smooth_ms: int = 0,
+    cancel_check=None,
 ) -> dict:
-    """Click physical screen coordinate (x, y) with optional modifier keys (ctrl/shift/alt/win)."""
+    """Click physical screen coordinate (x, y) with optional smooth glide and modifier keys (ctrl/shift/alt/win)."""
     if count not in (1, 2, 3):
         raise ValueError("Click count must be 1, 2, or 3.")
     down_flag, up_flag, mdata = _button_spec(button)
     mod_vks = resolve_modifier_vks(modifiers)
 
-    _move_pointer_abs(x, y)
+    if smooth_ms > 0:
+        mouse_glide_to(x, y, duration_ms=smooth_ms, cancel_check=cancel_check)
+    else:
+        if cancel_check is not None:
+            cancel_check()
+        _move_pointer_abs(x, y)
     time.sleep(0.012)
+    if cancel_check is not None:
+        cancel_check()
     if mod_vks:
         _send_inputs([_kb_input(vk, False) for vk in mod_vks])
         time.sleep(0.015)

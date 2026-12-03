@@ -4,6 +4,8 @@ param(
     [string]$TaskName = "AntigravityWindowsGuiMcp",
     [string]$PythonW = "",
     [string]$TargetUser = "",
+    [string]$StartMenuDir = "",
+    [switch]$Standard,
     [switch]$RotateToken,
     [switch]$ElevatedChild
 )
@@ -19,6 +21,7 @@ $McpConfigFile = Join-Path $PluginRoot "mcp_config.json"
 $McpBackupFile = Join-Path $PluginRoot "mcp_config.stdio.bak.json"
 $LogFile = Join-Path $PluginRoot "install_service.log"
 $ServerLogFile = Join-Path $PluginRoot "http_server.log"
+$LogoIco = Join-Path $PluginRoot "assets\logo.ico"
 
 function Resolve-PythonW([string]$Hint) {
     if ($Hint -and (Test-Path $Hint)) {
@@ -49,6 +52,9 @@ if (-not $PythonW) {
 if (-not $TargetUser) {
     $TargetUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 }
+if (-not $StartMenuDir) {
+    $StartMenuDir = [Environment]::GetFolderPath("Programs")
+}
 
 function Test-IsAdmin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -64,7 +70,34 @@ function Write-Log([string]$Message) {
     }
 }
 
-if (-not (Test-IsAdmin)) {
+function New-DesktopShortcut {
+    param(
+        [string]$ShortcutPath,
+        [string]$TargetPath,
+        [string]$Arguments,
+        [string]$WorkingDirectory,
+        [string]$Description,
+        [string]$IconLocation = "",
+        [int]$WindowStyle = 7
+    )
+    $parent = Split-Path -Parent $ShortcutPath
+    if ($parent -and (-not (Test-Path $parent))) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    $ws = New-Object -ComObject WScript.Shell
+    $sc = $ws.CreateShortcut($ShortcutPath)
+    $sc.TargetPath = $TargetPath
+    $sc.Arguments = $Arguments
+    $sc.WorkingDirectory = $WorkingDirectory
+    $sc.Description = $Description
+    $sc.WindowStyle = $WindowStyle
+    if ($IconLocation -and (Test-Path $IconLocation)) {
+        $sc.IconLocation = "$IconLocation,0"
+    }
+    $sc.Save()
+}
+
+if ((-not $Standard) -and (-not (Test-IsAdmin))) {
     Write-Host "Requesting Administrator elevation via standard Windows UAC prompt..."
     if (Test-Path $LogFile) { Remove-Item $LogFile -Force -ErrorAction SilentlyContinue }
     $argList = @(
@@ -75,6 +108,7 @@ if (-not (Test-IsAdmin)) {
         "-TaskName", ('"{0}"' -f $TaskName),
         "-PythonW", ('"{0}"' -f $PythonW),
         "-TargetUser", ('"{0}"' -f $TargetUser),
+        "-StartMenuDir", ('"{0}"' -f $StartMenuDir),
         "-ElevatedChild"
     )
     if ($RotateToken) { $argList += "-RotateToken" }
@@ -90,7 +124,8 @@ try {
         Remove-Item $LogFile -Force -ErrorAction SilentlyContinue
     }
 
-    Write-Log "Installing elevated Windows GUI Streamable HTTP MCP daemon..."
+    $modeLabel = if ($Standard) { "standard (non-UAC)" } else { "elevated" }
+    Write-Log "Installing $modeLabel Windows GUI Streamable HTTP MCP daemon..."
     Write-Log "PluginRoot : $PluginRoot"
     Write-Log "TargetUser : $TargetUser"
     Write-Log "PythonW    : $PythonW"
@@ -137,10 +172,15 @@ try {
     # 2. Stop previous scheduled task and any stale HTTP daemon processes
     $existingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     if ($existingTask) {
-        Write-Log "Stopping existing scheduled task '$TaskName'..."
-        Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 400
-        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+        try {
+            Write-Log "Stopping existing scheduled task '$TaskName'..."
+            Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 400
+            Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
+        } catch {
+            if (-not $Standard) { throw }
+            Write-Log "Note: could not unregister prior elevated task in -Standard mode: $($_.Exception.Message)"
+        }
     }
 
     $staleProcs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
@@ -160,32 +200,75 @@ try {
         Remove-Item $staleDeps -Recurse -Force -ErrorAction SilentlyContinue
     }
 
-    # 3. Register interactive elevated Scheduled Task (runs on WinSta0\Default with RunLevel Highest)
+    # 3. Register persistent daemon (AtLogOn Scheduled Task with all 4 reliability safeguards; Startup fallback in -Standard)
     $taskArgs = ('-X utf8 "{0}" --transport streamable-http --host 127.0.0.1 --port {1} --token-file "{2}"' -f $ServerScript, $Port, $TokenFile)
-    $action = New-ScheduledTaskAction -Execute $PythonW -Argument $taskArgs -WorkingDirectory $PluginRoot
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $TargetUser
-    $principal = New-ScheduledTaskPrincipal -UserId $TargetUser -LogonType Interactive -RunLevel Highest
-    $settings = New-ScheduledTaskSettingsSet `
-        -AllowStartIfOnBatteries `
-        -DontStopIfGoingOnBatteries `
-        -ExecutionTimeLimit (New-TimeSpan -Seconds 0) `
-        -RestartCount 3 `
-        -RestartInterval (New-TimeSpan -Minutes 1) `
-        -MultipleInstances IgnoreNew
+    $startupShortcut = Join-Path (Join-Path $StartMenuDir "Startup") "Windows GUI MCP.lnk"
+    $startMenuShortcut = Join-Path $StartMenuDir "Windows GUI MCP.lnk"
+    $usedScheduledTask = $false
 
-    $null = Register-ScheduledTask `
-        -TaskName $TaskName `
-        -Action $action `
-        -Trigger $trigger `
-        -Principal $principal `
-        -Settings $settings `
-        -Description "Elevated Antigravity Windows GUI MCP Server (Streamable HTTP on WinSta0\Default)"
+    if (-not $Standard) {
+        if (Test-Path $startupShortcut) { Remove-Item $startupShortcut -Force -ErrorAction SilentlyContinue }
+        $action = New-ScheduledTaskAction -Execute $PythonW -Argument $taskArgs -WorkingDirectory $PluginRoot
+        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $TargetUser
+        $principal = New-ScheduledTaskPrincipal -UserId $TargetUser -LogonType Interactive -RunLevel Highest
+        $settings = New-ScheduledTaskSettingsSet `
+            -AllowStartIfOnBatteries `
+            -DontStopIfGoingOnBatteries `
+            -ExecutionTimeLimit (New-TimeSpan -Seconds 0) `
+            -RestartCount 3 `
+            -RestartInterval (New-TimeSpan -Minutes 1) `
+            -MultipleInstances IgnoreNew
 
-    Write-Log "Registered Scheduled Task '$TaskName' (AtLogOn, Interactive, RunLevel Highest)."
+        $null = Register-ScheduledTask `
+            -TaskName $TaskName `
+            -Action $action `
+            -Trigger $trigger `
+            -Principal $principal `
+            -Settings $settings `
+            -Description "Elevated Antigravity Windows GUI MCP Server (Streamable HTTP on WinSta0\Default)"
 
-    # 4. Start the Scheduled Task now and verify live via MCP JSON-RPC gui_doctor
-    Start-ScheduledTask -TaskName $TaskName
-    Write-Log "Started '$TaskName'. Waiting for http://127.0.0.1:$Port/mcp ..."
+        Write-Log "Registered Scheduled Task '$TaskName' (AtLogOn, Interactive, RunLevel Highest, 4 safeguards)."
+        Start-ScheduledTask -TaskName $TaskName
+        $usedScheduledTask = $true
+    } else {
+        try {
+            $action = New-ScheduledTaskAction -Execute $PythonW -Argument $taskArgs -WorkingDirectory $PluginRoot
+            $trigger = New-ScheduledTaskTrigger -AtLogOn -User $TargetUser
+            $principal = New-ScheduledTaskPrincipal -UserId $TargetUser -LogonType Interactive -RunLevel Limited
+            $settings = New-ScheduledTaskSettingsSet `
+                -AllowStartIfOnBatteries `
+                -DontStopIfGoingOnBatteries `
+                -ExecutionTimeLimit (New-TimeSpan -Seconds 0) `
+                -RestartCount 3 `
+                -RestartInterval (New-TimeSpan -Minutes 1) `
+                -MultipleInstances IgnoreNew
+            $null = Register-ScheduledTask `
+                -TaskName $TaskName `
+                -Action $action `
+                -Trigger $trigger `
+                -Principal $principal `
+                -Settings $settings `
+                -Description "Standard Antigravity Windows GUI MCP Server (Streamable HTTP on WinSta0\Default)" `
+                -ErrorAction Stop
+            if (Test-Path $startupShortcut) { Remove-Item $startupShortcut -Force -ErrorAction SilentlyContinue }
+            Write-Log "Registered Scheduled Task '$TaskName' (AtLogOn, Interactive, RunLevel Limited, 4 safeguards)."
+            Start-ScheduledTask -TaskName $TaskName
+            $usedScheduledTask = $true
+        } catch {
+            Write-Log "Using Startup-folder auto-start for standard non-UAC mode..."
+            New-DesktopShortcut `
+                -ShortcutPath $startupShortcut `
+                -TargetPath $PythonW `
+                -Arguments $taskArgs `
+                -WorkingDirectory $PluginRoot `
+                -Description "Windows GUI MCP Persistent Background Service" `
+                -IconLocation $LogoIco `
+                -WindowStyle 7
+            Start-Process -FilePath $PythonW -ArgumentList $taskArgs -WorkingDirectory $PluginRoot -WindowStyle Hidden
+        }
+    }
+
+    Write-Log "Waiting for http://127.0.0.1:$Port/mcp ..."
 
     $endpoint = "http://127.0.0.1:$Port/mcp"
     $headers = @{
@@ -228,7 +311,7 @@ try {
     }
 
     if (-not $verified) {
-        Write-Log "ERROR: Elevated HTTP MCP daemon did not pass gui_doctor within 15s."
+        Write-Log "ERROR: HTTP MCP daemon did not pass gui_doctor within 15s."
         if ($lastError) { Write-Log "Last HTTP error: $lastError" }
         if (Test-Path $ServerLogFile) {
             Write-Log "Tail of http_server.log:"
@@ -241,8 +324,35 @@ try {
         $doctorData.Desktop, $doctorData.InteractiveDesktop, $doctorData.IsElevated, `
         $doctorData.Transport, $doctorData.WindowCount, $doctorData.PID)
 
-    if (-not $doctorData.IsElevated) {
+    if ((-not $Standard) -and (-not $doctorData.IsElevated)) {
         Write-Log "WARNING: Daemon responded healthy, but IsElevated was false."
+    }
+
+    # 4. Create Start Menu shortcut so user can relaunch easily after quitting from tray icon
+    try {
+        if ($usedScheduledTask) {
+            $psCmd = "try { Start-ScheduledTask -TaskName '$TaskName' -ErrorAction Stop } catch { Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile -WindowStyle Hidden -Command Start-ScheduledTask -TaskName $TaskName' }"
+            New-DesktopShortcut `
+                -ShortcutPath $startMenuShortcut `
+                -TargetPath "powershell.exe" `
+                -Arguments "-NoProfile -WindowStyle Hidden -Command `"$psCmd`"" `
+                -WorkingDirectory $PluginRoot `
+                -Description "Start Windows GUI MCP Background Service" `
+                -IconLocation $LogoIco `
+                -WindowStyle 7
+        } else {
+            New-DesktopShortcut `
+                -ShortcutPath $startMenuShortcut `
+                -TargetPath $PythonW `
+                -Arguments $taskArgs `
+                -WorkingDirectory $PluginRoot `
+                -Description "Start Windows GUI MCP Background Service" `
+                -IconLocation $LogoIco `
+                -WindowStyle 7
+        }
+        Write-Log "Created Start Menu shortcut: $startMenuShortcut"
+    } catch {
+        Write-Log "Note: could not create Start Menu shortcut: $($_.Exception.Message)"
     }
 
     # 5. Back up stdio config once and switch mcp_config.json to Streamable HTTP
@@ -265,12 +375,13 @@ try {
     [System.IO.File]::WriteAllText($McpConfigFile, $mcpJson, [System.Text.UTF8Encoding]::new($false))
     $null = & icacls $McpConfigFile /inheritance:r /grant:r "${TargetUser}:(F)" "SYSTEM:(F)" "Administrators:(F)" 2>&1
 
-    Write-Log "Updated $McpConfigFile to Streamable HTTP mode."
+    Write-Log "Updated $McpConfigFile to Streamable HTTP mode (system tray icon active)."
     Write-Log ""
     Write-Log "DONE! Next step in Antigravity:"
     Write-Log "  Open Customizations -> Installed -> MCP Servers -> click Restart on 'windows-gui_desktop'"
     Write-Log "  (or toggle the 'Windows GUI Automation' plugin off and back on)."
     Write-Log ""
+    Write-Log "For other MCP clients (Claude Desktop / Cursor / Codex), copy mcp_config.json's serverUrl + Authorization header."
     Write-Log "To revert to Stdio mode at any time, run:"
     Write-Log ('  powershell -ExecutionPolicy Bypass -File "{0}"' -f (Join-Path $ScriptsDir "uninstall_elevated_service.ps1"))
     exit 0

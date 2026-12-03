@@ -6,13 +6,15 @@ description: >-
   daemon), context menus, taskbar, system tray, notification center, OS controls
   (volume, brightness, virtual desktops, keep-awake, processes, multi-monitor),
   rich clipboard (text/image read & write/files/HTML/RTF), and optional local
-  Chrome/Edge CDP debugging ports. Features a capture-excluded floating HUD &
-  click ripple (WDA_EXCLUDEFROMCAPTURE), hardware-level Esc / double-Esc /
-  mouse-override emergency stop with MCP pause fence (gui_control), in-process
-  helper execution, a persistent warm PowerShell JSON-RPC worker (6-45x faster
-  OCR/UIA/OS ops), fast Win32 GDI BitBlt screenshots with 4-edge ruler, full
-  Win32 SendInput keyboard and mouse engine, pure-PIL coarse-to-fine icon
-  matching (gui_find_image), pixel/cursor/caret probing (gui_inspect_point),
+  Chrome/Edge CDP debugging ports. Features a Codex-style capture-excluded
+  macro-task HUD & click ripple (WDA_EXCLUDEFROMCAPTURE), smooth ease-out cursor
+  glide, automatic focus restore after idle, minimal system tray control in HTTP
+  daemon mode, privacy-redacted action audit log, hardware-level Esc /
+  double-Esc / mouse-override emergency stop with MCP pause fence (gui_control),
+  in-process helper execution, a persistent warm PowerShell JSON-RPC worker
+  (6-45x faster OCR/UIA/OS ops), fast Win32 GDI BitBlt screenshots with 4-edge
+  ruler, full Win32 SendInput keyboard and mouse engine, pure-PIL coarse-to-fine
+  icon matching (gui_find_image), pixel/cursor/caret probing (gui_inspect_point),
   visual & OCR smart waits, 8-snapshot LRU ref caching, and high-speed gui_batch
   macros.
 ---
@@ -37,14 +39,28 @@ windows like Task Manager or installers).
     (default `6.0 s`) so future user tasks run seamlessly without manual unlocking;
     if the user explicitly asks to resume sooner (or after a persistent manual
     `gui_control(action="pause")`), call `gui_control(action="resume")`.
-- **Safety HUD & takeover preferences (`gui_control`)**:
+- **Safety HUD, macro task labels, smooth pointer & focus restore (`gui_control`)**:
   - While mutating desktop tools run, a capture-excluded (`WDA_EXCLUDEFROMCAPTURE`)
-    floating status pill, thin screen glow border, and click ripples show live
-    status to the user while remaining **100% invisible to screenshots/OCR**.
-  - Use `gui_control(action="configure", ...)` if the user asks to switch
-    `cancel_mode` (`"esc"` | `"double_esc"` | `"off"`), toggle `mouse_override`
-    (`mouse_override_px`), or enable/disable `hud_enabled`, `border_enabled`, or
-    `click_ripple`.
+    matte obsidian status pill (`AI 控制中 | <task> | [Esc] 停止`), diffused screen
+    edge aura, and click ripples show calm high-level status while remaining
+    **100% invisible to screenshots/OCR**.
+  - **Pass a concise macro `task` title** (e.g. `gui_batch(..., task="新建 GitHub 仓库")`
+    or `gui_control(action="set_task", task="整理下载目录")`) for multi-step jobs
+    so the pill stays calm and readable instead of showing raw step names. If
+    omitted, it cleanly falls back to the target app name (e.g. `操作 Chrome`).
+  - **Smooth cursor glide (`smooth_cursor=True`)** and **auto focus restore
+    (`restore_focus=True`)** are enabled by default (returning focus cleanly to
+    the user's original window once the automation burst goes idle; automatically
+    suppressed on `Esc` takeover or standalone `launch`/`focus`, and overridable
+    via `gui_batch(restore_focus=False)`).
+  - Use `gui_control(action="configure", ...)` to live-update and persist
+    `cancel_mode` (`"esc"` | `"double_esc"` | `"off"`), `mouse_override`
+    (`mouse_override_px`), `smooth_cursor`, `restore_focus`, `hud_enabled`,
+    `border_enabled`, or `click_ripple`, and `gui_control(action="audit_log", limit=30)`
+    to inspect the privacy-redacted local action log (`<state_dir>/audit.jsonl`).
+  - In persistent HTTP daemon mode, a minimal pure-Win32 **system tray icon**
+    shows live service status and lets the user toggle AI control, switch Esc /
+    mouse-override modes, open the audit log, or exit the background daemon.
 
 - **Auto-launch missing apps (do NOT ask the user to open them)**: if a target
   app (e.g. Chrome, Edge, WeChat / 微信, Word, Typora, Store/UWP apps like
@@ -140,7 +156,7 @@ Apply these verified shortcuts to avoid trial-and-error delays:
 | Tool | Purpose |
 | --- | --- |
 | `gui_doctor` | Desktop session, `IsElevated`, transport, DPI, driver, OCR, `SnapshotOK`, `PowerShellWorker`, & `SafetyOverlay` health |
-| `gui_control` | Status, pause, resume (cooldown-guarded), live HUD/Esc/double-Esc/mouse-override/ripple config, & `test_hud` preview |
+| `gui_control` | Status, `set_task` macro HUD label, `audit_log` redacted log, pause/resume (cooldown-guarded), persisted HUD/Esc/mouse-override/smooth-cursor/focus-restore config, & `test_hud` |
 | `gui_recover` | Kill stuck helpers, recycle PS worker, clean temp files, harden DACL, hot-reload modules (preserves user pause), restore/relaunch |
 | `gui_list_windows` | List visible windows (optional case-insensitive EN/ZH `app` filter) |
 | `gui_window_action` | `launch` (Registry/Start Menu/Store UWP/URI), `focus`, `restore`, `minimize`, `maximize`, `move`, `resize`, `close`, `snap_left`, `snap_right`, `center`, `move_to_monitor`, `set_topmost` |

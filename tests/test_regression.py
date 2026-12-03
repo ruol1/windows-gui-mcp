@@ -42,7 +42,9 @@ if str(SCRIPTS_DIR) not in sys.path:
 import cdp_bridge
 import desktop_scope
 import gui_assist
+import gui_audit
 import gui_overlay
+import gui_tray
 import mcp_server
 import ps_worker
 import vision_tools
@@ -60,7 +62,9 @@ class TestGroup1Core(unittest.TestCase):
         py_files = [
             "desktop_scope.py",
             "gui_assist.py",
+            "gui_audit.py",
             "gui_overlay.py",
+            "gui_tray.py",
             "win32_input.py",
             "vision_tools.py",
             "win_system.py",
@@ -74,9 +78,13 @@ class TestGroup1Core(unittest.TestCase):
             py_compile.compile(str(p), doraise=True)
 
     def test_all_powershell_scripts_parse(self):
-        ps_files = ["win_worker.ps1", "win_ocr.ps1", "win_uia_text.ps1", "win_notifications.ps1"]
-        for fname in ps_files:
-            p = SCRIPTS_DIR / fname
+        ps_paths = [SCRIPTS_DIR / f for f in ("win_worker.ps1", "win_ocr.ps1", "win_uia_text.ps1", "win_notifications.ps1")]
+        top_scripts = PLUGIN_ROOT / "scripts"
+        for opt in ("install_elevated_service.ps1", "uninstall_elevated_service.ps1", "setup.ps1"):
+            cand = top_scripts / opt
+            if cand.is_file():
+                ps_paths.append(cand)
+        for p in ps_paths:
             self.assertTrue(p.is_file(), f"Missing script {p}")
             cmd = [
                 "powershell",
@@ -87,7 +95,7 @@ class TestGroup1Core(unittest.TestCase):
                 "if($e.Count -gt 0){Write-Error $e[0].Message; exit 1}",
             ]
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-            self.assertEqual(proc.returncode, 0, f"PS parse failed for {fname}: {proc.stderr}")
+            self.assertEqual(proc.returncode, 0, f"PS parse failed for {p.name}: {proc.stderr}")
 
     def test_mcp_tool_count_and_gui_assist_finish(self):
         src = (SCRIPTS_DIR / "mcp_server.py").read_text(encoding="utf-8")
@@ -697,19 +705,33 @@ class TestGroup6CDPBridge(unittest.TestCase):
 # Group 7: Safety HUD Overlay, Click Ripple & Esc / Mouse-Override Fence (v2.1)
 # ---------------------------------------------------------------------------
 class TestGroup7SafetyOverlay(unittest.TestCase):
+    def setUp(self):
+        self._tmp_home = tempfile.TemporaryDirectory(prefix="wgui-g7-state-")
+        self._orig_home = os.environ.get("AGENT_DESKTOP_HOME")
+        os.environ["AGENT_DESKTOP_HOME"] = self._tmp_home.name
+
     def tearDown(self):
         gui_overlay.resume(force=True)
+        gui_overlay.set_task("")
         gui_overlay.configure(
             hud_enabled=True,
             border_enabled=True,
             click_ripple=True,
+            smooth_cursor=True,
+            restore_focus=True,
             cancel_mode="esc",
             mouse_override=False,
             mouse_override_px=180,
             idle_hide_ms=2200,
             cancel_window_s=6.0,
             resume_cooldown_s=2.0,
+            persist=False,
         )
+        if self._orig_home is None:
+            os.environ.pop("AGENT_DESKTOP_HOME", None)
+        else:
+            os.environ["AGENT_DESKTOP_HOME"] = self._orig_home
+        self._tmp_home.cleanup()
 
     def test_hud_pill_ripple_render_and_premul_bgra(self):
         for st in ("active", "paused", "resumed"):
@@ -943,6 +965,245 @@ class TestGroup7SafetyOverlay(unittest.TestCase):
             with mgr._lock:
                 mgr._active_ops = 0
                 mgr._active_mutating_ops = 0
+
+
+# ---------------------------------------------------------------------------
+# Group 8: v2.2 UX Upgrades (Macro Task, Smooth Cursor, Focus Restore, Tray, Audit)
+# ---------------------------------------------------------------------------
+class TestGroup8V22UXUpgrades(unittest.TestCase):
+    def setUp(self):
+        self._tmp_home = tempfile.TemporaryDirectory(prefix="wgui-g8-state-")
+        self._orig_home = os.environ.get("AGENT_DESKTOP_HOME")
+        os.environ["AGENT_DESKTOP_HOME"] = self._tmp_home.name
+
+    def tearDown(self):
+        gui_overlay.resume(force=True)
+        gui_overlay.set_task("")
+        gui_overlay.register_focus_restorer(mcp_server._restore_hwnd_focus)
+        gui_overlay.configure(
+            hud_enabled=True,
+            border_enabled=True,
+            click_ripple=True,
+            smooth_cursor=True,
+            restore_focus=True,
+            cancel_mode="esc",
+            mouse_override=False,
+            mouse_override_px=180,
+            idle_hide_ms=2200,
+            cancel_window_s=6.0,
+            resume_cooldown_s=2.0,
+            persist=False,
+        )
+        if self._orig_home is None:
+            os.environ.pop("AGENT_DESKTOP_HOME", None)
+        else:
+            os.environ["AGENT_DESKTOP_HOME"] = self._orig_home
+        self._tmp_home.cleanup()
+
+    def test_v22_tool_schemas_and_defaults(self):
+        import inspect
+
+        batch_sig = inspect.signature(mcp_server.gui_batch)
+        self.assertIn("task", batch_sig.parameters)
+        self.assertIn("restore_focus", batch_sig.parameters)
+
+        ctrl_sig = inspect.signature(mcp_server.gui_control)
+        for p in ("task", "smooth_cursor", "restore_focus", "limit"):
+            self.assertIn(p, ctrl_sig.parameters)
+
+        self.assertTrue(gui_overlay.is_smooth_cursor())
+        self.assertTrue(gui_overlay.is_restore_focus())
+
+    def test_macro_task_friendly_app_and_prefs_persistence(self):
+        self.assertEqual(gui_overlay.friendly_app_label("chrome.exe"), "操作 Chrome")
+        self.assertEqual(gui_overlay.friendly_app_label("Weixin.exe"), "操作微信")
+        self.assertEqual(gui_overlay.friendly_app_label("Taskmgr.exe"), "操作任务管理器")
+        self.assertEqual(gui_overlay.friendly_app_label("python.exe"), "")
+
+        st = mcp_server.gui_control(action="set_task", task="新建 GitHub 仓库")
+        self.assertEqual(st["task"], "新建 GitHub 仓库")
+        self.assertEqual(gui_overlay.current_task(), "新建 GitHub 仓库")
+        st_clr = mcp_server.gui_control(action="set_task", task="")
+        self.assertIsNone(st_clr["task_explicit"])
+
+        # Persist settings into isolated temp preferences.json and verify a fresh manager loads them
+        cfg = mcp_server.gui_control(
+            action="configure",
+            cancel_mode="double_esc",
+            mouse_override=True,
+            smooth_cursor=False,
+            restore_focus=False,
+        )
+        self.assertFalse(cfg["smooth_cursor"])
+        self.assertFalse(cfg["restore_focus"])
+        pref_file = gui_overlay.preferences_path()
+        self.assertTrue(pref_file.is_file())
+
+        fresh = gui_overlay.SafetyOverlayManager()
+        self.assertEqual(fresh.cancel_mode, "double_esc")
+        self.assertTrue(fresh.mouse_override)
+        self.assertFalse(fresh.smooth_cursor)
+        self.assertFalse(fresh.restore_focus)
+
+    def test_smooth_cursor_glide_and_cancel_abort(self):
+        from unittest import mock
+
+        moved: list[tuple[int, int]] = []
+        with mock.patch.object(win32_input, "get_cursor_pos", return_value=(100, 100)), mock.patch.object(
+            win32_input, "_move_pointer_abs", side_effect=lambda x, y: moved.append((x, y))
+        ):
+            # Tiny hop (<24px) must skip multi-step animation and jump directly (1 step)
+            r_small = win32_input.mouse_glide_to(110, 108, duration_ms=80)
+            self.assertEqual(r_small["steps"], 1)
+            self.assertEqual(moved, [(110, 108)])
+
+            # Long hop glides smoothly along ease-out intermediate points and ends at exact target
+            moved.clear()
+            r_long = win32_input.mouse_glide_to(600, 400, duration_ms=90)
+            self.assertGreaterEqual(r_long["steps"], 6)
+            self.assertEqual(moved[-1], (600, 400))
+
+            # Cancel callback mid-glide aborts immediately before reaching target
+            calls = {"n": 0}
+
+            def abort_on_second():
+                calls["n"] += 1
+                if calls["n"] >= 2:
+                    raise gui_overlay.UserCancelledError({"ok": False, "error_code": "USER_CANCELLED_ESC"})
+
+            with self.assertRaises(gui_overlay.UserCancelledError):
+                win32_input.mouse_glide_to(900, 700, duration_ms=100, cancel_check=abort_on_second)
+
+    def test_auto_focus_restore_and_guards(self):
+        from unittest import mock
+
+        restored: list[int] = []
+        gui_overlay.register_focus_restorer(lambda hwnd: restored.append(hwnd) or True)
+        gui_overlay.configure(hud_enabled=False, cancel_mode="off", restore_focus=True, idle_hide_ms=500, persist=False)
+
+        fg_state = {"hwnd": 12345}
+
+        with mock.patch.object(gui_overlay.user32, "GetForegroundWindow", side_effect=lambda: fg_state["hwnd"]), \
+            mock.patch.object(gui_overlay.user32, "IsWindow", return_value=1), \
+            mock.patch.object(gui_overlay.user32, "IsWindowVisible", return_value=1), \
+            mock.patch.object(gui_overlay.user32, "IsIconic", return_value=0):
+
+            # 1. Normal mutating operation -> target app becomes foreground -> idle grace restores original HWND
+            with gui_overlay.operation("test_op", mutating=True, show_hud=False):
+                fg_state["hwnd"] = 99999
+            time.sleep(0.75)
+            self.assertEqual(restored, [12345], f"Expected focus restore to 12345, got {restored}")
+
+            # 2. Suppressed operation (e.g. standalone launch/focus) must NOT restore focus
+            restored.clear()
+            fg_state["hwnd"] = 22222
+            with gui_overlay.operation("launch_op", mutating=True, show_hud=False, suppress_focus_restore=True):
+                fg_state["hwnd"] = 88888
+            time.sleep(0.75)
+            self.assertEqual(restored, [])
+
+            # 3. User Esc cancel must NEVER yank focus back
+            restored.clear()
+            fg_state["hwnd"] = 33333
+            with gui_overlay.operation("cancel_op", mutating=True, show_hud=False):
+                fg_state["hwnd"] = 77777
+                gui_overlay.trigger_cancel("esc", release_inputs=False)
+            time.sleep(0.75)
+            self.assertEqual(restored, [])
+            gui_overlay.resume(force=True)
+
+            # 4. Immediate explicit restore (gui_batch restore_focus=True)
+            restored.clear()
+            fg_state["hwnd"] = 44444
+            with gui_overlay.operation("batch_op", mutating=True, show_hud=False):
+                fg_state["hwnd"] = 66666
+            ok_now = gui_overlay.restore_origin_focus_now()
+            self.assertTrue(ok_now)
+            self.assertEqual(restored, [44444])
+
+    def test_redacted_audit_log_rotation_and_batch_entry(self):
+        from unittest import mock
+
+        # Privacy redaction check: raw passwords, clipboard text, and URL tokens must never leak
+        summary = gui_audit.redact_summary(
+            "gui_smart_input",
+            {
+                "action": "fill",
+                "text": "MySuperSecretPassword123!",
+                "html": "<p>Confidential</p>",
+                "url": "https://example.com/auth?token=SECRET_TOKEN_XYZ",
+                "x": 320,
+                "y": 480,
+                "press_enter": True,
+            },
+        )
+        self.assertNotIn("MySuperSecretPassword123", summary)
+        self.assertNotIn("Confidential", summary)
+        self.assertNotIn("SECRET_TOKEN_XYZ", summary)
+        self.assertIn("text_len=25", summary)
+        self.assertIn("html_len=19", summary)
+        self.assertIn("url=https://example.com/auth", summary)
+        self.assertIn("xy=(320,480)", summary)
+
+        # End-to-end gui_batch writes ONE redacted audit record with macro task label
+        gui_audit.clear()
+        gui_overlay.configure(hud_enabled=False, cancel_mode="off", persist=False)
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None):
+            res = mcp_server.gui_batch(
+                task="审计回归任务",
+                steps=[{"action": "wait", "ms": 20}, {"action": "wait", "ms": 20}],
+            )
+            obj = json.loads(res[0].text)
+            self.assertTrue(obj["ok"])
+
+        log_res = mcp_server.gui_control(action="audit_log", limit=10)
+        self.assertTrue(log_res["ok"])
+        self.assertEqual(log_res["count"], 1)
+        entry = log_res["entries"][0]
+        self.assertEqual(entry["tool"], "gui_batch")
+        self.assertEqual(entry["task"], "审计回归任务")
+        self.assertTrue(entry["ok"])
+        self.assertIn("steps=2", entry["summary"])
+
+        # Rotation verification
+        orig_max = gui_audit._MAX_BYTES
+        try:
+            gui_audit._MAX_BYTES = 150
+            for i in range(4):
+                gui_audit.record_action(tool=f"t_{i}", summary="x" * 60, ok=True)
+            bak = gui_audit.audit_log_path().with_suffix(".1.jsonl")
+            self.assertTrue(bak.is_file(), "Audit log did not rotate into audit.1.jsonl")
+        finally:
+            gui_audit._MAX_BYTES = orig_max
+
+    def test_tray_icon_rendering_hicon_and_menu_commands(self):
+        logo = PLUGIN_ROOT / "assets" / "logo.png"
+        img_on = gui_tray._build_icon_image(logo if logo.is_file() else None, disabled=False, size=32)
+        img_off = gui_tray._build_icon_image(logo if logo.is_file() else None, disabled=True, size=32)
+        self.assertEqual(img_on.size, (32, 32))
+        self.assertEqual(img_off.size, (32, 32))
+        self.assertNotEqual(img_on.tobytes(), img_off.tobytes())
+
+        hicon = gui_tray.pil_to_hicon(img_on)
+        self.assertTrue(hicon != 0, "pil_to_hicon returned NULL handle")
+        self.assertTrue(bool(gui_tray.user32.DestroyIcon(hicon)))
+
+        mgr = gui_tray.TrayIconManager()
+        mgr._handle_menu_cmd(gui_tray.ID_TOGGLE_ENABLED)
+        self.assertTrue(gui_overlay.is_paused())
+        self.assertEqual(gui_overlay.status()["pause_reason"], "manual_pause")
+
+        mgr._handle_menu_cmd(gui_tray.ID_TOGGLE_ENABLED)
+        self.assertFalse(gui_overlay.is_paused())
+
+        mgr._handle_menu_cmd(gui_tray.ID_TOGGLE_MOUSE_OVR)
+        self.assertTrue(gui_overlay.status()["mouse_override"])
+        mgr._handle_menu_cmd(gui_tray.ID_ESC_DOUBLE)
+        self.assertEqual(gui_overlay.status()["cancel_mode"], "double_esc")
+        mgr._handle_menu_cmd(gui_tray.ID_ESC_OFF)
+        self.assertEqual(gui_overlay.status()["cancel_mode"], "off")
+        mgr._handle_menu_cmd(gui_tray.ID_ESC_SINGLE)
+        self.assertEqual(gui_overlay.status()["cancel_mode"], "esc")
 
 
 if __name__ == "__main__":

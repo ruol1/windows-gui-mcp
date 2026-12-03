@@ -3,6 +3,7 @@ param(
     [string]$TaskName = "AntigravityWindowsGuiMcp",
     [string]$PythonExe = "python",
     [string]$TargetUser = "",
+    [string]$StartMenuDir = "",
     [switch]$ElevatedChild
 )
 
@@ -16,6 +17,9 @@ $LogFile = Join-Path $PluginRoot "uninstall_service.log"
 
 if (-not $TargetUser) {
     $TargetUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+}
+if (-not $StartMenuDir) {
+    $StartMenuDir = [Environment]::GetFolderPath("Programs")
 }
 
 function Test-IsAdmin {
@@ -32,7 +36,8 @@ function Write-Log([string]$Message) {
     }
 }
 
-if (-not (Test-IsAdmin)) {
+$hasTask = $null -ne (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)
+if ($hasTask -and (-not (Test-IsAdmin))) {
     Write-Host "Requesting Administrator elevation via standard Windows UAC prompt..."
     if (Test-Path $LogFile) { Remove-Item $LogFile -Force -ErrorAction SilentlyContinue }
     $argList = @(
@@ -42,6 +47,7 @@ if (-not (Test-IsAdmin)) {
         "-TaskName", ('"{0}"' -f $TaskName),
         "-PythonExe", ('"{0}"' -f $PythonExe),
         "-TargetUser", ('"{0}"' -f $TargetUser),
+        "-StartMenuDir", ('"{0}"' -f $StartMenuDir),
         "-ElevatedChild"
     )
     $proc = Start-Process -FilePath "powershell.exe" -Verb RunAs -Wait -PassThru -ArgumentList $argList
@@ -56,7 +62,7 @@ try {
         Remove-Item $LogFile -Force -ErrorAction SilentlyContinue
     }
 
-    Write-Log "Removing elevated Windows GUI Streamable HTTP MCP daemon..."
+    Write-Log "Removing persistent Windows GUI Streamable HTTP MCP daemon..."
 
     $existingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     if ($existingTask) {
@@ -66,6 +72,16 @@ try {
         Write-Log "Removed Scheduled Task '$TaskName'."
     } else {
         Write-Log "Scheduled Task '$TaskName' was not registered."
+    }
+
+    foreach ($lnk in @(
+        (Join-Path $StartMenuDir "Windows GUI MCP.lnk"),
+        (Join-Path (Join-Path $StartMenuDir "Startup") "Windows GUI MCP.lnk")
+    )) {
+        if (Test-Path $lnk) {
+            Remove-Item $lnk -Force -ErrorAction SilentlyContinue
+            Write-Log "Removed shortcut: $lnk"
+        }
     }
 
     $staleProcs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {

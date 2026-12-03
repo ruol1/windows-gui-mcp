@@ -35,7 +35,9 @@ import desktop_scope as desktop
 os.environ["AGENT_DESKTOP_HOME"] = str(desktop.agent_desktop_state_dir(PLUGIN_ROOT))
 import gui_assist
 from gui_assist import AGENT_DESKTOP_EXE, WIN_OCR_PS1, WIN_UIA_TEXT_PS1
+import gui_audit
 import gui_overlay
+import gui_tray
 import ps_worker
 import vision_tools
 import win32_input
@@ -54,8 +56,10 @@ mcp = FastMCP(
         "gui_inspect_point for pure-visual icon matching & pixel/cursor/caret probing, "
         "gui_snapshot/gui_find/gui_annotate for interactive control refs (8-snapshot LRU), "
         "gui_browser_cdp when a browser exposes --remote-debugging-port, and gui_control for "
-        "the capture-excluded HUD overlay & Esc emergency stop fence. Prefer gui_batch to chain "
-        "multi-step interactions. If any tool returns error_code USER_CANCELLED_ESC or "
+        "the capture-excluded Safety HUD, macro task label (action='set_task'), Esc emergency "
+        "stop fence, smooth cursor / auto focus restore preferences, and redacted audit_log. "
+        "Prefer gui_batch (passing a concise human-readable `task` title for the HUD pill) to "
+        "chain multi-step interactions. If any tool returns error_code USER_CANCELLED_ESC or "
         "USER_CANCELLED_MOUSE (do_not_retry=true), STOP immediately and ask the user how to proceed. "
         "If any other GUI tool fails, call gui_recover to self-heal before reporting failure."
     ),
@@ -124,7 +128,7 @@ SystemSurface = Literal[
     "action-center",
     "quick-settings",
 ]
-ControlAction = Literal["status", "resume", "pause", "configure", "test_hud"]
+ControlAction = Literal["status", "resume", "pause", "configure", "test_hud", "set_task", "audit_log"]
 CancelMode = Literal["esc", "double_esc", "off"]
 CdpAction = Literal[
     "discover",
@@ -228,7 +232,49 @@ def _kill_tracked_children() -> int:
     return killed
 
 
+def _restore_hwnd_focus(hwnd: int) -> bool:
+    if not hwnd:
+        return False
+    try:
+        return bool(desktop.force_focus_window(f"w-{int(hwnd)}"))
+    except Exception:
+        return False
+
+
 gui_overlay.register_on_cancel(lambda _reason: _kill_tracked_children())
+gui_overlay.register_focus_restorer(_restore_hwnd_focus)
+
+_AUDIT_CTX = threading.local()
+
+
+def _resolve_window_meta(window_id: str | None = None, app: str | None = None) -> tuple[str | None, str | None, str]:
+    """Fast Win32-only lookup for (app_name, window_title, friendly_hud_caption) without shelling out."""
+    app_name: str | None = None
+    win_title: str | None = None
+    if isinstance(window_id, str) and window_id.startswith("w-"):
+        try:
+            app_name = desktop.window_application({"id": window_id})
+        except Exception:
+            app_name = None
+        try:
+            win_title = desktop.window_title(window_id) or None
+        except Exception:
+            win_title = None
+    if not app_name and isinstance(app, str) and app.strip():
+        app_name = app.strip()
+    hint = gui_overlay.friendly_app_label(app_name=app_name, window_title=win_title)
+    return app_name, win_title, hint
+
+
+def _extract_error_code(res: Any) -> str | None:
+    if not isinstance(res, dict):
+        return None
+    if res.get("error_code"):
+        return str(res["error_code"])
+    err = res.get("error")
+    if isinstance(err, dict) and err.get("code"):
+        return str(err["code"])
+    return None
 
 
 def _run_guarded(label: str, fn, *, mutating: bool = True, show_hud: bool = True) -> dict:
@@ -245,11 +291,12 @@ def _safety_guard(
     *,
     mutating: bool | Any = True,
     show_hud: bool | Any = None,
+    suppress_focus_restore: bool | Any = False,
 ):
     """
     Decorator placed under @mcp.tool(...) that wraps tool execution in the
-    capture-excluded HUD + Esc/mouse emergency stop fence while preserving the
-    exact FastMCP function signature and annotations.
+    capture-excluded HUD + Esc/mouse emergency stop fence + redacted audit log
+    while preserving the exact FastMCP function signature and annotations.
     """
     def decorator(fn):
         sig = inspect.signature(fn)
@@ -262,11 +309,56 @@ def _safety_guard(
             lbl = label(ba) if callable(label) else str(label)
             is_mut = bool(mutating(ba)) if callable(mutating) else bool(mutating)
             want_hud = is_mut if show_hud is None else (bool(show_hud(ba)) if callable(show_hud) else bool(show_hud))
+            depth = getattr(_AUDIT_CTX, "depth", 0)
+            wid = ba.get("window_id") or ba.get("paste_window_id")
+            app_arg = ba.get("app")
+            app_name, win_title, app_hint = _resolve_window_meta(wid, app_arg) if is_mut else (None, None, "")
+            suppress_rf = (
+                (bool(suppress_focus_restore(ba)) if callable(suppress_focus_restore) else bool(suppress_focus_restore))
+                if depth == 0
+                else False
+            )
+            t0 = time.perf_counter()
+            _AUDIT_CTX.depth = depth + 1
             try:
-                with gui_overlay.operation(lbl, mutating=is_mut, show_hud=want_hud):
-                    return fn(*args, **kwargs)
+                with gui_overlay.operation(
+                    lbl,
+                    mutating=is_mut,
+                    show_hud=want_hud,
+                    app_hint=app_hint or None,
+                    suppress_focus_restore=suppress_rf,
+                ):
+                    res = fn(*args, **kwargs)
+                if is_mut and depth == 0:
+                    ok_val = bool(res.get("ok", True)) if isinstance(res, dict) else True
+                    gui_audit.record_action(
+                        tool=fn.__name__,
+                        task=gui_overlay.current_task(),
+                        window_id=str(wid) if wid else None,
+                        window_title=win_title,
+                        app_name=app_name,
+                        summary=gui_audit.redact_summary(fn.__name__, ba),
+                        ok=ok_val,
+                        error_code=None if ok_val else _extract_error_code(res),
+                        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                return res
             except gui_overlay.UserCancelledError as exc:
+                if is_mut and depth == 0:
+                    gui_audit.record_action(
+                        tool=fn.__name__,
+                        task=gui_overlay.current_task(),
+                        window_id=str(wid) if wid else None,
+                        window_title=win_title,
+                        app_name=app_name,
+                        summary=gui_audit.redact_summary(fn.__name__, ba),
+                        ok=False,
+                        error_code=str(exc.payload.get("error_code") or "USER_CANCELLED"),
+                        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
                 return dict(exc.payload)
+            finally:
+                _AUDIT_CTX.depth = depth
 
         return wrapper
 
@@ -595,6 +687,8 @@ def _point_click(window_id: str | None, x: int, y: int, button: Button, count: i
     if window_id is not None:
         _ensure_foreground(window_id)
         desktop.require_point(window_id, x, y, allow_same_process_popup=True)
+    if gui_overlay.is_smooth_cursor():
+        win32_input.mouse_glide_to(int(x), int(y), duration_ms=110, cancel_check=gui_overlay.check_cancelled)
     gui_overlay.show_click_ripple(int(x), int(y), button=button)
     return _driver("--headed", "mouse-click", f"--xy={x},{y}", "--button", button, "--count", str(count))
 
@@ -621,6 +715,7 @@ def gui_doctor() -> dict:
             OCRLanguages=health.get("ocr_languages") or [],
             PowerShellWorker=ps_worker.status(),
             SafetyOverlay=gui_overlay.status(),
+            AuditLogPath=str(gui_audit.audit_log_path()),
             ListWindowsOK=bool(listing.get("ok")),
             SnapshotOK=snap_ok,
             WindowCount=len(_windows(listing)),
@@ -638,9 +733,12 @@ def gui_doctor() -> dict:
 @mcp.tool(annotations=WRITE)
 def gui_control(
     action: ControlAction = "status",
+    task: str | None = None,
     hud_enabled: bool | None = None,
     border_enabled: bool | None = None,
     click_ripple: bool | None = None,
+    smooth_cursor: bool | None = None,
+    restore_focus: bool | None = None,
     cancel_mode: CancelMode | None = None,
     mouse_override: bool | None = None,
     mouse_override_px: int | None = None,
@@ -651,28 +749,37 @@ def gui_control(
     duration_ms: int = 1600,
     x: int | None = None,
     y: int | None = None,
+    limit: int = 30,
 ) -> dict:
     """
-    Inspect, configure, pause, resume, or preview the capture-excluded Safety HUD & Esc takeover fence:
-    - action='status': report pause/cancel state, auto-reset countdown, HUD visibility, capture exclusion, and active preferences.
+    Inspect, configure, pause, resume, label tasks, inspect redacted audit logs, or preview the Safety HUD & Esc takeover fence:
+    - action='status': report pause/cancel state, active macro task, HUD visibility, capture exclusion, and persisted preferences.
+    - action='set_task': set (or clear when `task=""`) a calm high-level macro task title on the HUD pill across consecutive steps.
     - action='resume': resume desktop control immediately (enforces short anti-auto-resume cooldown right after Esc).
-    - action='pause': manually pause mutating GUI actions persistently until resumed or Ctrl+Alt+R.
-    - action='configure': live-update `hud_enabled`, `border_enabled`, `click_ripple`, `cancel_mode` ('esc'|'double_esc'|'off'),
-      `mouse_override`, `mouse_override_px` (60–1000), `idle_hide_ms`, `cancel_window_s` (auto-reset window after Esc, default 6.0s),
-      and `resume_cooldown_s`.
+    - action='pause': disable AI desktop control persistently until re-enabled via tray menu, gui_control(action='resume'), or Ctrl+Alt+R.
+    - action='configure': live-update & persist `hud_enabled`, `border_enabled`, `click_ripple`, `smooth_cursor` (default True),
+      `restore_focus` (default True), `cancel_mode` ('esc'|'double_esc'|'off'), `mouse_override`, `mouse_override_px` (60–1000),
+      `idle_hide_ms`, `cancel_window_s` (auto-reset window after Esc, default 6.0s), and `resume_cooldown_s`.
+    - action='audit_log': read the most recent `limit` (1–200) privacy-redacted action audit entries from `<state_dir>/audit.jsonl`.
     - action='test_hud': preview the capture-excluded status pill, screen border, and optional click ripple at (x, y).
     """
     if action == "status":
         return gui_overlay.status()
+    if action == "set_task":
+        return gui_overlay.set_task(task)
+    if action == "audit_log":
+        return gui_audit.read_recent(limit=limit)
     if action == "resume":
         return gui_overlay.resume()
     if action == "pause":
-        return gui_overlay.trigger_cancel("manual_pause", release_inputs=False)
+        return gui_overlay.trigger_cancel("manual_pause", release_inputs=True)
     if action == "configure":
         return gui_overlay.configure(
             hud_enabled=hud_enabled,
             border_enabled=border_enabled,
             click_ripple=click_ripple,
+            smooth_cursor=smooth_cursor,
+            restore_focus=restore_focus,
             cancel_mode=cancel_mode,
             mouse_override=mouse_override,
             mouse_override_px=mouse_override_px,
@@ -762,11 +869,17 @@ def gui_recover(
             except Exception as exc:
                 actions.append(f"reload_cdp_bridge_failed:{exc}")
             try:
+                importlib.reload(gui_audit)
+                actions.append("reloaded_gui_audit")
+            except Exception as exc:
+                actions.append(f"reload_gui_audit_failed:{exc}")
+            try:
                 was_paused = gui_overlay.is_paused()
                 prev_reason = gui_overlay.status().get("pause_reason")
                 gui_overlay.shutdown()
                 importlib.reload(gui_overlay)
                 gui_overlay.register_on_cancel(lambda _reason: _kill_tracked_children())
+                gui_overlay.register_focus_restorer(_restore_hwnd_focus)
                 if was_paused:
                     gui_overlay.trigger_cancel(prev_reason or "esc", release_inputs=False)
                 actions.append("reloaded_gui_overlay")
@@ -929,7 +1042,10 @@ def gui_list_windows(app: str | None = None) -> dict:
 
 
 @mcp.tool(annotations=WRITE)
-@_safety_guard(lambda a: f"窗口 {a.get('action') or ''}".strip())
+@_safety_guard(
+    lambda a: f"窗口 {a.get('action') or ''}".strip(),
+    suppress_focus_restore=lambda a: str(a.get("action") or "") in ("launch", "focus"),
+)
 def gui_window_action(
     action: WindowAction,
     window_id: str | None = None,
@@ -1590,8 +1706,13 @@ def gui_find_image(
                 if target_wid:
                     _ensure_foreground(target_wid)
                     desktop.require_point(target_wid, cx, cy, allow_same_process_popup=True)
+                smooth_ms = 110 if gui_overlay.is_smooth_cursor() else 0
+                if smooth_ms > 0:
+                    win32_input.mouse_glide_to(int(cx), int(cy), duration_ms=smooth_ms, cancel_check=gui_overlay.check_cancelled)
                 gui_overlay.show_click_ripple(int(cx), int(cy), button=button)
-                result["click_result"] = win32_input.mouse_click(cx, cy, button=button, count=count, modifiers=modifiers)
+                result["click_result"] = win32_input.mouse_click(
+                    cx, cy, button=button, count=count, modifiers=modifiers, cancel_check=gui_overlay.check_cancelled
+                )
             else:
                 result["click_result"] = _point_click(target_wid, cx, cy, button, count)
         return result
@@ -1732,14 +1853,22 @@ def gui_mouse_click(
             if action in ("click", "down"):
                 desktop.require_point(window_id, x, y, allow_same_process_popup=True)
         if action == "move":
+            if gui_overlay.is_smooth_cursor():
+                win32_input.mouse_glide_to(int(x), int(y), duration_ms=110, cancel_check=gui_overlay.check_cancelled)
             return win32_input.mouse_move(x, y)
         if action == "down":
+            if gui_overlay.is_smooth_cursor():
+                win32_input.mouse_glide_to(int(x), int(y), duration_ms=110, cancel_check=gui_overlay.check_cancelled)
             gui_overlay.show_click_ripple(int(x), int(y), button=button)
             return win32_input.mouse_down(x, y, button=button, modifiers=modifiers)
         if action == "up":
             return win32_input.mouse_up(x, y, button=button, modifiers=modifiers)
+        if gui_overlay.is_smooth_cursor():
+            win32_input.mouse_glide_to(int(x), int(y), duration_ms=110, cancel_check=gui_overlay.check_cancelled)
         gui_overlay.show_click_ripple(int(x), int(y), button=button)
-        return win32_input.mouse_click(x, y, button=button, count=count, modifiers=modifiers)
+        return win32_input.mouse_click(
+            x, y, button=button, count=count, modifiers=modifiers, cancel_check=gui_overlay.check_cancelled
+        )
 
 
 @mcp.tool(annotations=WRITE)
@@ -1850,6 +1979,8 @@ def gui_drag(
                 else:
                     raise ValueError("Provide path, or to_ref / (to_x, to_y).")
                 pts = [p0, p1]
+            if gui_overlay.is_smooth_cursor():
+                win32_input.mouse_glide_to(pts[0][0], pts[0][1], duration_ms=110, cancel_check=gui_overlay.check_cancelled)
             gui_overlay.show_click_ripple(pts[0][0], pts[0][1], button=button)
             res = win32_input.mouse_drag_path(
                 pts,
@@ -1866,6 +1997,8 @@ def gui_drag(
             _require_ref(from_ref, window)
             cmd += ["--from", from_ref]
         elif from_x is not None and from_y is not None:
+            if gui_overlay.is_smooth_cursor():
+                win32_input.mouse_glide_to(int(from_x), int(from_y), duration_ms=110, cancel_check=gui_overlay.check_cancelled)
             cmd += [f"--from-xy={from_x},{from_y}"]
         else:
             raise ValueError("Provide either from_ref or both from_x and from_y.")
@@ -2329,6 +2462,8 @@ def _gui_smart_input_impl(
             if window_id:
                 _ensure_foreground(window_id)
                 desktop.require_point(window_id, x, y, allow_same_process_popup=True)
+            if gui_overlay.is_smooth_cursor():
+                win32_input.mouse_glide_to(int(x), int(y), duration_ms=110, cancel_check=gui_overlay.check_cancelled)
             gui_overlay.show_click_ripple(int(x), int(y), button="left")
             args += [f"--xy={x},{y}"]
         elif ref is None and x is None and y is None:
@@ -2535,6 +2670,8 @@ def gui_interact(
                 if window_id:
                     _ensure_foreground(window_id)
                     desktop.require_point(window_id, x, y, allow_same_process_popup=True)
+                if gui_overlay.is_smooth_cursor():
+                    win32_input.mouse_glide_to(int(x), int(y), duration_ms=110, cancel_check=gui_overlay.check_cancelled)
                 return _driver("--headed", "hover", f"--xy={x},{y}")
             raise ValueError("action='hover' requires either ref or both x and y.")
 
@@ -2704,11 +2841,17 @@ def gui_batch(
     screenshot_window_id: str | None = None,
     screenshot_max_width: int | None = 1440,
     screenshot_grid: bool = False,
+    task: str | None = None,
+    restore_focus: bool | None = None,
 ) -> list:
     """
     Execute 1-25 sequential GUI actions in a single MCP call (3-5x faster), optionally returning inline JPEG screenshots!
 
     Key power features:
+    - Macro HUD task label: pass a concise human-readable `task` (e.g. `"新建 GitHub 仓库"`, `"整理下载文件夹"`) to keep the
+      floating Safety HUD pill calm and legible across the whole workflow instead of showing raw step names.
+    - Smart auto focus restore: remembers the user's pre-automation window and returns focus automatically once idle
+      (pass `restore_focus=True` to restore immediately at batch end, or `restore_focus=False` to stay in the target app).
     - Inline screenshot step OR trailing capture: include `{"action": "screenshot", "window_id": "...", "max_width": 1440, "grid": true}`
       anywhere in `steps`, OR pass `screenshot_after=True` to automatically inspect the result in the same turn!
     - Smart conditional waits (no blind delay_ms): `{"action": "wait", "title_changed": true, "window_id": "..."}` (auto-tracks pre-batch title!),
@@ -2730,12 +2873,22 @@ def gui_batch(
         try:
             gui_overlay.check_cancelled()
         except gui_overlay.UserCancelledError as exc:
+            gui_audit.record_action(
+                tool="gui_batch",
+                task=(task or gui_overlay.current_task()),
+                summary=f"steps={len(steps)} blocked",
+                ok=False,
+                error_code=str(exc.payload.get("error_code") or "USER_CANCELLED"),
+                elapsed_ms=0.0,
+            )
             return [TextContent(type="text", text=json.dumps(exc.payload, ensure_ascii=False))]
     t0 = time.perf_counter()
     results: list[dict[str, Any]] = []
     captured_images: list[Any] = []
     all_ok = True
     cancelled_payload: dict[str, Any] | None = None
+    step_action_names: list[str] = []
+    focus_restored_immediate: bool | None = None
 
     CLIPBOARD_FLAT = {
         "clipboard_get": "get",
@@ -2828,9 +2981,41 @@ def gui_batch(
                 merge_clipboard = False
                 batch_clip_backup = None
 
+        # Infer calm fallback app caption & whether batch only opens/arranges windows
+        first_wid = None
+        first_app = None
+        declared_actions: list[str] = []
+        for s in steps:
+            if isinstance(s, dict):
+                a_name = str(s.get("action") or "").strip().lower()
+                if a_name:
+                    declared_actions.append(a_name)
+                if first_wid is None:
+                    w_cand = s.get("window_id") or s.get("paste_window_id")
+                    if isinstance(w_cand, str) and w_cand.startswith("w-"):
+                        first_wid = w_cand
+                if first_app is None and isinstance(s.get("app"), str) and s.get("app").strip():
+                    first_app = s.get("app").strip()
+        batch_app_name, batch_win_title, batch_app_hint = _resolve_window_meta(first_wid, first_app)
+        _KEEP_OPEN_ACTIONS = {
+            "launch", "focus", "restore", "maximize", "snap_left", "snap_right",
+            "center", "move_to_monitor", "set_topmost", "wait", "screenshot",
+        }
+        only_window_open = bool(declared_actions) and all(a in _KEEP_OPEN_ACTIONS for a in declared_actions)
+        suppress_batch_restore = (restore_focus is False) or (restore_focus is None and only_window_open)
+
         _batch_op = None
+        prev_audit_depth = getattr(_AUDIT_CTX, "depth", 0)
+        _AUDIT_CTX.depth = prev_audit_depth + 1
         try:
-            _batch_op = gui_overlay.operation(f"批量 1/{len(steps)}", mutating=True, show_hud=True)
+            _batch_op = gui_overlay.operation(
+                f"gui_batch({len(steps)})",
+                mutating=True,
+                show_hud=True,
+                task=task,
+                app_hint=batch_app_hint or None,
+                suppress_focus_restore=suppress_batch_restore,
+            )
             _batch_op.__enter__()
             for idx, raw_step in enumerate(steps):
                 gui_overlay.check_cancelled()
@@ -2844,8 +3029,8 @@ def gui_batch(
 
                 step = dict(raw_step)
                 act = str(step.pop("action")).strip().lower()
+                step_action_names.append(act)
                 delay_ms = step.pop("delay_ms", 0)
-                gui_overlay.update_action(f"批量 {idx + 1}/{len(steps)}: {act}")
 
                 # Resolve explicit "$last" placeholders to last_window_id
                 if step.get("window_id") == "$last" and last_window_id:
@@ -2955,6 +3140,7 @@ def gui_batch(
                         if sub == "launch" and isinstance(res, dict) and res.get("window_id"):
                             last_window_id = res["window_id"]
                             baseline_titles[last_window_id] = desktop.window_title(last_window_id)
+                            gui_overlay.set_app_hint(app_name=res.get("app") or step.get("app"), window_title=baseline_titles[last_window_id])
                     elif act in (
                         "focus", "restore", "minimize", "maximize", "move", "resize", "launch", "close",
                         "snap_left", "snap_right", "center", "move_to_monitor", "set_topmost",
@@ -2963,6 +3149,7 @@ def gui_batch(
                         if act == "launch" and isinstance(res, dict) and res.get("window_id"):
                             last_window_id = res["window_id"]
                             baseline_titles[last_window_id] = desktop.window_title(last_window_id)
+                            gui_overlay.set_app_hint(app_name=res.get("app") or step.get("app"), window_title=baseline_titles[last_window_id])
                     elif act in CLIPBOARD_FLAT:
                         sub = CLIPBOARD_FLAT[act]
                         if sub in ("set_text", "set_image", "set_files", "set_html", "set_rtf", "clear"):
@@ -3045,6 +3232,7 @@ def gui_batch(
             all_ok = False
             cancelled_payload = dict(exc.payload)
         finally:
+            _AUDIT_CTX.depth = prev_audit_depth
             if _batch_op is not None:
                 try:
                     _batch_op.__exit__(None, None, None)
@@ -3075,13 +3263,42 @@ def gui_batch(
             except Exception as exc:
                 screenshot_after_meta = {"ok": False, "error": str(exc)}
 
+        if restore_focus is True and cancelled_payload is None:
+            focus_restored_immediate = gui_overlay.restore_origin_focus_now()
+        elif restore_focus is False:
+            gui_overlay.suppress_origin_focus_restore()
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+    if prev_audit_depth == 0:
+        end_wid = last_window_id or first_wid
+        a_name, w_title, _ = _resolve_window_meta(end_wid, batch_app_name)
+        acts_brief = ",".join(step_action_names[:8]) + ("…" if len(step_action_names) > 8 else "")
+        err_code = (
+            str(cancelled_payload.get("error_code"))
+            if isinstance(cancelled_payload, dict) and cancelled_payload.get("error_code")
+            else (None if all_ok else "BATCH_STEP_FAILED")
+        )
+        gui_audit.record_action(
+            tool="gui_batch",
+            task=(task or gui_overlay.current_task()),
+            window_id=end_wid,
+            window_title=w_title or batch_win_title,
+            app_name=a_name or batch_app_name,
+            summary=f"steps={len(steps)} completed={len(results)} actions=[{acts_brief}]",
+            ok=all_ok,
+            error_code=err_code,
+            elapsed_ms=elapsed_ms,
+        )
+
     summary: dict[str, Any] = {
         "ok": all_ok,
         "completed": len(results),
         "total": len(steps),
-        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+        "elapsed_ms": elapsed_ms,
         "results": results,
     }
+    if focus_restored_immediate is not None:
+        summary["focus_restored"] = focus_restored_immediate
     if cancelled_payload is not None:
         for k in ("error_code", "user_interrupted", "paused", "do_not_retry", "reason", "error", "message"):
             if k in cancelled_payload:
@@ -3372,6 +3589,19 @@ def _ensure_stdio_for_pythonw(log_path: Path):
 def _run_http(host: str, port: int, token: str):
     _ensure_stdio_for_pythonw(PLUGIN_ROOT / "http_server.log")
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+    tray_disabled = os.getenv("WINDOWS_GUI_NO_TRAY", "").strip().lower() in ("1", "true", "yes")
+    if not tray_disabled:
+        try:
+            gui_tray.start(
+                logo_path=PLUGIN_ROOT / "assets" / "logo.png",
+                version="2.2.0",
+                is_elevated=desktop.is_elevated(),
+                port=port,
+                on_quit=lambda: os._exit(0),
+            )
+        except Exception:
+            pass
 
     import uvicorn
     from starlette.datastructures import Headers

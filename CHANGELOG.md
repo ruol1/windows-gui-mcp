@@ -4,6 +4,27 @@ All notable bug fixes, capability expansions, performance upgrades, and verifica
 
 ---
 
+## [2.2.0] — 2026-12-04
+
+Codex-inspired desktop UX & usability upgrade (zero new external dependencies; still pure Win32 `ctypes` + Pillow):
+
+- **Macro Task Pill (zero per-step flicker)** (`gui_overlay.py`, `mcp_server.py`):
+  - Replaced noisy per-step captions (`批量 3/10: wait`) with calm high-level macro task titles via `gui_batch(..., task="...")` and `gui_control(action="set_task", task="...")`.
+  - Automatically falls back to friendly target app names (`操作 Chrome`, `操作微信`, `操作任务管理器`, etc.) or minimal `AI 控制中 | [Esc] 停止` when no explicit task is provided, and resets cleanly once a burst finishes.
+- **Smooth Ease-Out Cursor Glide (`smooth_cursor=True` by default)** (`win32_input.py`, `mcp_server.py`):
+  - Added `win32_input.mouse_glide_to()` (~60–110 ms ease-out cubic trajectory, skipping tiny <24 px hops) before physical clicks, drags, hovers, and coordinate inputs so users can visually anticipate every click and press `Esc` mid-flight.
+- **Automatic Focus Restore (`restore_focus=True` by default)** (`gui_overlay.py`, `mcp_server.py`):
+  - Captures the user's original foreground HWND when an automation burst begins from idle and restores focus cleanly once the burst finishes and goes idle (never flickering between consecutive steps, never yanking focus after user `Esc`/mouse takeover, automatically suppressed for standalone `launch`/`focus` or `gui_batch(restore_focus=False)`, and supporting immediate `gui_batch(restore_focus=True)`).
+- **Minimal Pure-Win32 System Tray Daemon Icon** (`gui_tray.py`, `mcp_server.py`):
+  - Launches automatically in persistent `streamable-http` daemon mode only (zero tray clutter in Stdio mode), reuses `assets/logo.png` (color = active, desaturated + amber dot = AI control disabled), auto-recovers on Explorer restart (`TaskbarCreated`), and provides an ultra-minimal right-click menu: status header, `关闭 AI 控屏`/`开启 AI 控屏`, `物理甩鼠接管`, 3 Esc radio options, `查看操作审计日志`, and `退出后台服务`.
+- **Privacy-Redacted Rolling Audit Log & Persisted Preferences** (`gui_audit.py`, `gui_overlay.py`, `mcp_server.py`):
+  - Records every mutating GUI action (and one clean summary entry per `gui_batch`) into `<state_dir>/audit.jsonl` (auto-rotates at 1 MB) while strictly redacting raw typed text, clipboard contents, passwords, and URL query strings (`text_len` only); queryable via `gui_control(action="audit_log", limit=30)` or the tray menu.
+  - Persists user settings (`cancel_mode`, `mouse_override`, `smooth_cursor`, `restore_focus`, etc.) to `<state_dir>/preferences.json` across restarts.
+- **Mode A Persistent Daemon Default & Start Menu Relaunch Shortcut** (`scripts/install_elevated_service.ps1`, `scripts/uninstall_elevated_service.ps1`, `scripts/setup.ps1`):
+  - Added `-Standard` switch (non-UAC persistent daemon) alongside default elevated AtLogOn service with all 4 reliability safeguards (`AtLogOn`, `ExecutionTimeLimit=0`, `DontStopIfGoingOnBatteries`, `RestartCount=3`), plus a Start Menu shortcut (`Windows GUI MCP.lnk`) for one-click restart after exiting the tray icon.
+
+---
+
 ## [2.1.0] — 2026-12-04
 
 Added **Plan B Human-Takeover UX & Safety Overlay Engine** (expanding `windows-gui_desktop` from **26 → 27 MCP tools**, zero new third-party dependencies beyond Pillow & Win32 `ctypes`):
