@@ -1,0 +1,78 @@
+# Changelog — `windows-gui` Plugin
+
+All notable bug fixes, capability expansions, performance upgrades, and verification milestones for the Antigravity `windows-gui` MCP plugin.
+
+---
+
+## [2.0.0] — 2026-12-03
+
+Major upgrade expanding `windows-gui_desktop` from **23 → 26 MCP tools**, resolving all P0/P1/P2 bugs found during full desktop stress testing, adding pure-PIL vision & full Win32 `SendInput` engines, native Windows 11 OS controls, a warm persistent PowerShell JSON-RPC worker + in-process helper execution (6–45× speedup), optional zero-dependency Chrome/Edge CDP hybrid bridging, and a 20-test automated regression suite.
+
+### Group 1 — Core Stability & P0/P1 Bug Fixes
+- **P0 DACL Hardening (`AGENT_DESKTOP_HOME`)** (`desktop_scope.py`, `gui_assist.py`, `mcp_server.py`):
+  - Root cause: `state\elevated` inherited untrusted principal ACE (`CodexSandboxUsers`) from `%USERPROFILE%`, causing `agent-desktop.exe` to reject all UIA Ref tools (`INTERNAL: private file DACL grants an untrusted principal`).
+  - Fix: Added `current_user_sid()` and 2-step `harden_private_dir_dacl()` (applies `(OI)(CI)F` on the directory without `/T`, resets subdirs with `/reset /T`, and grants file-only `:F` to existing files so files are never locked out). Auto-runs on startup, on transient DACL error retry, and inside `gui_recover`.
+- **P0 UIA Text Extraction Array Bug** (`win_uia_text.ps1`):
+  - Root cause: `return ,$docs.ToArray()` wrapped empty `@()` into `@(@())` (`Count == 1`), making Pass 2 `uia_tree` traversal unreachable for all non-Document apps (Calculator, Explorer, Settings).
+  - Fix: Removed unary comma and filtered `Where-Object { $_ -is [System.Windows.Automation.AutomationElement] }`.
+- **P1 Dark-Mode OCR Duplicate Text** (`gui_assist.py`, `mcp_server.py`):
+  - Added `--dedup-overlap` to `ocr-find` (IoU / center-inside / vertical-overlap suppression of `white_text` duplicates) and enabled it on `gui_extract_text` OCR fallback so dark-mode apps no longer duplicate garbled lines.
+- **P1/P2 Diagnostics & Error Surfacing** (`mcp_server.py`, `gui_assist.py`):
+  - `gui_doctor` & `gui_recover` now run a live `snapshot --surface focused --max-depth 1` probe (`SnapshotOK`) and report `StateDir`.
+  - Fixed `gui_extract_text` `truncated` flag calculation (merges upstream `truncated` & `total_chars`).
+  - Surfaced `uia_error` in `gui_annotate`, `driver_error`/`last_error` in `gui_wait`, structured `ok: false` on zero-match `gui_ocr_find(click=True)`, and mapped raw CLI suggestions to MCP tool calls.
+
+### Group 2 — Full Win32 `SendInput` Keyboard & Mouse Engine
+- **New module**: `skills/windows-gui/scripts/win32_input.py` (ctypes Win32 `SendInput`, 40-byte x64 `INPUT` ABI).
+- **`gui_press`**: Extended with `action="press"|"down"|"up"`, `repeat`, `hold_ms`, full OEM punctuation (`=`, `+`, `-`, `/`, `.`, `` ` ``, etc.), `F1–F24`, numpad, `Win+*`, `PrintScreen`, `Insert`, `Apps`, and media/volume keys.
+- **`gui_mouse_click`**: Added `button="middle"|"x1"|"x2"`, `modifiers=["ctrl"|"shift"|"alt"|"win"]`, and `action="click"|"down"|"up"|"move"`.
+- **`gui_scroll`**: Added horizontal `MOUSEEVENTF_HWHEEL` (`left`/`right`) and modifier wheel combos (`Ctrl+wheel` zoom, `Shift+wheel` pan).
+- **`gui_drag`**: Added smooth multi-point `path=[[x,y], ...]`, `button`, `modifiers`, and `duration_ms` interpolation.
+- **`gui_smart_input`**: Added `mode="unicode_type"` (`KEYEVENTF_UNICODE`, zero clipboard touch, works in password boxes / RDP / custom `<canvas>` inputs that ignore `Ctrl+V`) and `char_delay_ms`.
+- **`gui_batch`**: Unified `last_window_id` inheritance across steps and expanded flat action aliases.
+
+### Group 3 — Pure-PIL Vision Engine, Probes, Smart Waits & Multi-Monitor
+- **New module**: `skills/windows-gui/scripts/vision_tools.py` (zero mandatory deps beyond Pillow; auto-accelerates if OpenCV/NumPy exist).
+- **New MCP tool `gui_find_image`**: 3-stage coarse-to-fine Normalized Cross-Correlation (NCC) icon/template matcher with 4×4 spatial-grid anchors, transparent PNG alpha-mask erosion (prevents edge color bleed), multi-scale matching (`scales=[...]`), and optional modifier click.
+- **New MCP tool `gui_inspect_point`**: Exact pixel RGB/HEX + neighborhood swatch, Win32 `GetCursorInfo` cursor shape (`arrow`, `hand`, `ibeam`, `cross`, `wait`, `resize_*`), `GetGUIThreadInfo` text caret rect, and window/class under cursor.
+- **`gui_wait` Visual & OCR Conditions**: Added `ocr_appear`, `ocr_gone`, `visual_changed` (`change_threshold`), and `visual_stable` (`stable_ms`, C-speed `ImageChops` histogram diffing).
+- **Multi-Monitor Support**: Added `monitor_index` to `gui_screenshot`, `gui_annotate`, `gui_ocr_find`, `gui_find_image`, `gui_wait`, and `gui_window_action(move_to_monitor)`.
+
+### Group 4 — Windows 11 Shell, OS Controls, Store Apps & Rich Clipboard
+- **New modules**: `skills/windows-gui/scripts/win_system.py`, `skills/windows-gui/scripts/win_notifications.ps1`.
+- **Chinese Win11 Shell Surfaces**: Fixed `system-tray-overflow` via localized taskbar UIA chevron (`显示隐藏的图标` / `SystemTrayIcon`), `action-center` (`Win+N`), `quick-settings` (`Win+A`); removed non-Windows macOS enum entries.
+- **Headless WinRT Notifications**: `list_notifications`, `dismiss_notification`, `dismiss_all_notifications` via `UserNotificationListener` with zero UI flicker.
+- **Native OS Controls (`gui_system`)**: Core Audio COM master volume/mute (`get_volume`/`set_volume`), WMI display brightness (`get_brightness`/`set_brightness`), virtual desktop switching (`switch_desktop`), sleep prevention (`keep_awake`), process snapshots (`list_processes`), and display geometry (`list_monitors`).
+- **Window Launching & Layout (`desktop_scope.py`, `gui_window_action`)**:
+  - Strict unknown-app rejection (`FileNotFoundError` instead of falling back to `explorer.exe`).
+  - Microsoft Store / UWP discovery via `Get-StartApps` (`shell:AppsFolder\...`) and full top-level window diffing for URI launches (`ms-settings:display`).
+  - DWM-border-compensated `snap_left`, `snap_right`, `center`, `move_to_monitor`, and `set_topmost`.
+- **Rich Clipboard (`gui_clipboard`)**: Added `get_image` (PNG / `CF_DIBV5` / `CF_DIB`, optional `save_path` + inline image return), `set_html`/`get_html` (exact UTF-8 `CF_HTML` v0.9 byte offsets), and `set_rtf`/`get_rtf`.
+
+### Group 5 — Performance Architecture Refactor (6–45× Speedup)
+- **New modules**: `skills/windows-gui/scripts/win_worker.ps1`, `skills/windows-gui/scripts/ps_worker.py`.
+- **Persistent Warm PowerShell JSON-RPC Worker**: Pre-loads WinRT OCR (with per-language `OcrEngine` cache & `SoftwareBitmap` disposal), `UIAutomationClient`, `UserNotificationListener`, and Core Audio COM once; auto-respawns transparently on crash/timeout; exposed in `gui_doctor` (`PowerShellWorker`) and recycled/reloaded by `gui_recover`.
+- **In-Process `gui_assist` Execution**: Added thread-local `_INPROCESS_CTX`, `_finish()`, `_InProcessArgumentParser`, and `invoke_inprocess(argv)` so `mcp_server._helper()` executes directly in-process (eliminating ~250–350ms `python.exe` cold starts and sharing the single warm PowerShell worker).
+- **Fast Win32 GDI Screen Capture**: `screen=True` captures in `gui_screenshot` / `gui_annotate` / `gui_ocr_find` use `vision_tools.capture_region_pil` directly (~86ms for 2560×1600 → 1280px JPEG; ~7–16ms for cropped regions).
+- **Temp File Hygiene**: Added `gui_assist.cleanup_temp_files()` (periodic sweep + `gui_recover` cleanup).
+
+### Group 6 — Optional CDP Bridge, Docs & Regression Suite
+- **New module**: `skills/windows-gui/scripts/cdp_bridge.py` + **New MCP tool `gui_browser_cdp`** (26th tool):
+  - Zero-dependency stdlib RFC 6455 WebSocket client (masking, Ping/Pong, fragmentation, 64-bit extended frames), strictly loopback-only (`127.0.0.1` / `localhost` / `::1`).
+  - Supports `discover`, `list_tabs`, `new_tab`, `activate_tab`, `close_tab`, `navigate`, Shadow-DOM-piercing `query_selector`/`click`/`fill`, `get_text`, `eval_js`, `network_entries`, and `console_logs`, with clean `cdp_available: false` fallback.
+- **Automated Regression Suite**: Added `tests/test_regression.py` & `tests/run_tests.py` (20 unit/integration/mock-CDP tests + optional `--live-cdp` headless Chrome E2E).
+- **Documentation Sync**: Updated `SKILL.md`, `README.md`, and `plugin.json` (`2.0.0`).
+
+### Post-Test Live Stress Polish Fixes
+- **Large Vector Icon (`pyr=4`) Stage-2 Fix** (`vision_tools.py`): Replaced brightness-sorted Stage-2 subset (which clustered on flat corners for 72×72 icons) with spatially-uniform stride + 4×4 stratified min/max sampling; fixed alpha-mask edge bleed via opaque-mean fill + `MinFilter(3)` interior mask erosion.
+- **Normalized & AppID App Discovery** (`desktop_scope.py`): Added `_norm_app_token()` (hyphen/space/underscore agnostic so `clash-verge` resolves `Clash Verge.lnk`) and Store AppID token matching (so `codex` resolves `OpenAI.Codex_2p2nqsd0c76g0!App`); added `codex`, `clash-verge`, `反重力` aliases.
+- **Heavy Electron `gui_find` Timeout Support** (`mcp_server.py`): Added `timeout_ms` (default `12000`, range `1000–60000`), `limit`, and `first` to `gui_find`, raised `_call_ref_driver` fallback to `10000ms`, and passed dynamic remaining budget inside `gui_wait`.
+- **Blank Background GPU Frame Detection & DWM Fallback** (`vision_tools.py`, `gui_assist.py`): Added `is_blank_window_frame()` + `capture_window_pil()` (`PrintWindow` with `PW_RENDERFULLCONTENT`) + foreground GDI fallback + explicit `blank_client_warning` when an unpainted background GPU window cannot be captured without focus.
+- **CJK `type_unicode` Auto-Pacing & Skill Playbooks** (`win32_input.py`, `SKILL.md`):
+  - `win32_input.type_unicode()` now auto-paces non-ASCII/CJK text at `5 ms/char` when `delay_ms=0` (and caps ASCII bursts at 16 events / 8 chars) plus adds a `50 ms` pre-Enter flush and `15 ms` Return hold so Qt 5.15 (WeChat 4.x) / Electron IME queues never drop or transpose characters.
+  - Added an **App-specific playbooks & speed pitfalls** section to `SKILL.md` documenting zero-trial-and-error workflows for WeChat 4.x (separate popup HWND `screen=True`, header verification, `mode="paste"` + `发送`), Clash Verge, Codex, heavy Electron apps, and popup overlays.
+
+---
+
+## [1.0.0] — 2026-12-02
+- Initial 23-tool elevated Streamable HTTP / Stdio `windows-gui` plugin snapshot (`2eb7dd6` in `windows-gui-backup`).

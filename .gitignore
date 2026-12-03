@@ -1,0 +1,21 @@
+# Local runtime secrets & generated HTTP daemon state (NEVER commit!)
+http_token.txt
+http_server.log
+install_service.log
+uninstall_service.log
+mcp_config.stdio.bak.json
+state/
+
+# Downloaded third-party binary (fetched & SHA-256 verified by scripts/setup.ps1)
+skills/windows-gui/bin/agent-desktop.exe
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+skills/windows-gui/scripts/mcp_deps/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db

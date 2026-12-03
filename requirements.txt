@@ -1,0 +1,4 @@
+# FastMCP v1 API (mcp 2.x removed mcp.server.fastmcp)
+mcp>=1.0.0,<2.0.0
+# Pure-PIL screenshot encoding, 4-edge ruler, NCC icon matching & frame diffing
+Pillow>=10.0.0
