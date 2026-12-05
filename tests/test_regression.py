@@ -1126,6 +1126,7 @@ class TestGroup8V22UXUpgrades(unittest.TestCase):
         try:
             os.environ["WINDOWS_GUI_LANG"] = "en"
             self.assertEqual(gui_overlay.detect_ui_lang(), "en")
+            self.assertEqual(gui_overlay.default_preview_label(), "HUD Preview")
             im_en = gui_overlay.render_pill_image("active", "Chrome", cancel_mode="esc")
             self.assertGreater(im_en.width, 120)
             tr_en = gui_tray.get_tray_strings()
@@ -1136,6 +1137,7 @@ class TestGroup8V22UXUpgrades(unittest.TestCase):
 
             os.environ["WINDOWS_GUI_LANG"] = "zh"
             self.assertEqual(gui_overlay.detect_ui_lang(), "zh")
+            self.assertEqual(gui_overlay.default_preview_label(), "HUD 预览测试")
             tr_zh = gui_tray.get_tray_strings()
             self.assertEqual(tr_zh["stop_submenu"], "停止电脑操控")
             self.assertEqual(tr_zh["esc_single"], "单击 ESC")

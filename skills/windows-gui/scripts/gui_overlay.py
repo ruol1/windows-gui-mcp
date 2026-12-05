@@ -1752,7 +1752,7 @@ class SafetyOverlayManager:
 
     def preview_hud(
         self,
-        label: str = "HUD 预览测试",
+        label: str | None = None,
         duration_ms: int = 1600,
         ripple_xy: tuple[int, int] | None = None,
     ) -> dict[str, Any]:
@@ -1761,10 +1761,11 @@ class SafetyOverlayManager:
         if not ok:
             return {"ok": False, "error": "Overlay UI thread could not start (non-interactive desktop or disabled)."}
         dur = max(300, min(8000, int(duration_ms)))
+        eff_label = (str(label).strip() if label is not None else "") or default_preview_label()
         with self._lock:
             now = time.monotonic()
-            self._current_action = label
-            self._preview_label = label
+            self._current_action = eff_label
+            self._preview_label = eff_label
             self._arm_ts = now
             self._resumed_banner_until = 0.0
             self._preview_until = now + (dur / 1000.0)
@@ -2045,7 +2046,8 @@ class SafetyOverlayManager:
                 if rem_s < 0.40:
                     alpha = int(max(0, min(255, (rem_s / 0.40) * 255)))
 
-            sig = (pill_state, pill_label, cancel_mode, pulse_bucket, alpha, mx, my, mw, mh)
+            ui_lang = detect_ui_lang()
+            sig = (pill_state, pill_label, cancel_mode, pulse_bucket, alpha, mx, my, mw, mh, ui_lang)
             if sig != self._last_pill_sig and self._pill_hwnd:
                 pill_img = render_pill_image(
                     state=pill_state,
@@ -2053,6 +2055,7 @@ class SafetyOverlayManager:
                     cancel_mode=cancel_mode,
                     pulse_phase=self._pulse_phase,
                     scale=sc,
+                    lang=ui_lang,
                 )
                 pw, ph = pill_img.size
                 px = mx + (mw - pw) // 2
@@ -2315,8 +2318,13 @@ def show_click_ripple(x: int, y: int, button: str = "left") -> None:
     _MANAGER.show_click_ripple(x, y, button=button)
 
 
+def default_preview_label(lang: str | None = None) -> str:
+    eff_lang = lang or detect_ui_lang()
+    return "HUD 预览测试" if eff_lang == "zh" else "HUD Preview"
+
+
 def preview_hud(
-    label: str = "HUD 预览测试",
+    label: str | None = None,
     duration_ms: int = 1600,
     ripple_xy: tuple[int, int] | None = None,
 ) -> dict[str, Any]:

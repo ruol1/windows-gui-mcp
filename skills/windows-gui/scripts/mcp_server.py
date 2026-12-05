@@ -753,7 +753,7 @@ def gui_control(
     session_watchdog_s: float | None = None,
     cancel_window_s: float | None = None,
     resume_cooldown_s: float | None = None,
-    label: str = "HUD 预览测试",
+    label: str | None = None,
     duration_ms: int = 1600,
     x: int | None = None,
     y: int | None = None,
