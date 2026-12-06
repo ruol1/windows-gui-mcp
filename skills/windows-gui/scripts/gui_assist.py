@@ -1166,6 +1166,77 @@ def _fast_capture_screen(
     return im, float(mx), float(my), float(mw), float(mh), None
 
 
+def _fast_capture_foreground_window(
+    win: dict, region_str: str | None = None
+) -> tuple[Image.Image, float, float, float, float, list[int] | None] | None:
+    """
+    Fast in-process Win32 GDI BitBlt cropped to a currently foreground window's visible physical bounds (~20-35ms).
+    Captures Qt/Fluent/Chromium popups & dropdowns painted over the window at crisp 1:1 resolution while preserving
+    exact full-screen physical coordinates for 4-edge rulers and OCR click centers.
+    Returns None when the window is not foreground/visible (caller falls back cleanly to agent-desktop).
+    """
+    if str(SCRIPT_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPT_DIR))
+    import desktop_scope
+    import vision_tools
+
+    raw_id = str((win or {}).get("id") or "")
+    if not raw_id.startswith("w-"):
+        return None
+    try:
+        hwnd = int(raw_id[2:])
+    except ValueError:
+        return None
+    if hwnd <= 0 or not bool(user32.IsWindowVisible(hwnd)) or bool(user32.IsIconic(hwnd)):
+        return None
+
+    fg = int(user32.GetForegroundWindow() or 0)
+    if fg != hwnd:
+        norm_fg = desktop_scope.normalize_top_level_hwnd(fg) if fg else 0
+        if norm_fg != hwnd:
+            # Also allow unowned popup/dropdown menus belonging to the same process
+            if not (fg and desktop_scope.is_popup_or_menu_hwnd(fg) and desktop_scope.window_pid(fg) == desktop_scope.window_pid(hwnd) > 0):
+                return None
+
+    rect = desktop_scope._hwnd_rect(hwnd)
+    if rect is not None:
+        wx, wy, ww, wh = rect
+    else:
+        wb = (win or {}).get("bounds") or {}
+        wx = int(round(float(wb.get("x", 0))))
+        wy = int(round(float(wb.get("y", 0))))
+        ww = int(round(float(wb.get("width", 0))))
+        wh = int(round(float(wb.get("height", 0))))
+    if ww < 32 or wh < 32:
+        return None
+
+    vx, vy, vw, vh = vision_tools.virtual_desktop_bounds()
+    cx1 = max(vx, min(vx + vw - 1, wx))
+    cy1 = max(vy, min(vy + vh - 1, wy))
+    cx2 = max(cx1 + 1, min(vx + vw, wx + ww))
+    cy2 = max(cy1 + 1, min(vy + vh, wy + wh))
+    applied_region: list[int] | None = None
+
+    if region_str:
+        rx, ry, rw, rh = [float(v) for v in region_str.split(",")]
+        if rw <= 0 or rh <= 0:
+            raise ValueError("Region width and height must be positive.")
+        ix1 = max(cx1, min(cx2 - 1, int(round(rx))))
+        iy1 = max(cy1, min(cy2 - 1, int(round(ry))))
+        ix2 = max(ix1 + 1, min(cx2, int(round(rx + rw))))
+        iy2 = max(iy1 + 1, min(cy2, int(round(ry + rh))))
+        cx1, cy1, cx2, cy2 = ix1, iy1, ix2, iy2
+        applied_region = [cx1, cy1, cx2 - cx1, cy2 - cy1]
+
+    cw, ch = cx2 - cx1, cy2 - cy1
+    if cw < 16 or ch < 16:
+        return None
+    im = vision_tools.capture_region_pil(cx1, cy1, cw, ch)
+    if vision_tools.is_blank_window_frame(im):
+        return None
+    return im, float(cx1), float(cy1), float(cw), float(ch), applied_region
+
+
 def _recover_blank_window_capture(im: Image.Image, win: dict) -> tuple[Image.Image, str, bool]:
     """
     If agent-desktop returned an unpainted solid-color GPU client area (common on background Chromium/Edge
@@ -1240,6 +1311,19 @@ def cmd_annotate(args):
             scale_x = (img_w / ww) if ww > 0 else 1.0
             scale_y = (img_h / wh) if wh > 0 else 1.0
             capture_engine = "win32_gdi"
+        except ValueError as exc:
+            return _finish({"ok": False, "error": str(exc)}, 1)
+        except Exception:
+            im = None
+    elif win is not None:
+        try:
+            fg_fast = _fast_capture_foreground_window(win, getattr(args, "region", None))
+            if fg_fast is not None:
+                im, wx, wy, ww, wh, applied_region = fg_fast
+                img_w, img_h = im.size
+                scale_x = (img_w / ww) if ww > 0 else 1.0
+                scale_y = (img_h / wh) if wh > 0 else 1.0
+                capture_engine = "win32_gdi_window"
         except ValueError as exc:
             return _finish({"ok": False, "error": str(exc)}, 1)
         except Exception:
@@ -1533,14 +1617,28 @@ def cmd_ocr_find(args):
         win = resolve_window(args.window_id, args.app)
         if not win:
             return _finish({"ok": False, "error": "Target window not found."}, 1)
-        shot_res = run_agent_desktop(["screenshot", "--window-id", win["id"], str(tmp_shot)])
-        if not shot_res.get("ok") or not tmp_shot.exists():
-            return _finish({"ok": False, "stage": "screenshot", "detail": shot_res}, 1)
-        img_path = tmp_shot
-        im = Image.open(img_path)
-        img_w, img_h = im.size
-        wb = win["bounds"]
-        wx, wy, ww, wh = float(wb["x"]), float(wb["y"]), float(wb["width"]), float(wb["height"])
+        fg_fast = None
+        try:
+            fg_fast = _fast_capture_foreground_window(win, getattr(args, "region", None))
+        except ValueError as exc:
+            return _finish({"ok": False, "error": str(exc)}, 1)
+        except Exception:
+            fg_fast = None
+        if fg_fast is not None:
+            im, wx, wy, ww, wh, _ = fg_fast
+            im.save(tmp_shot)
+            img_path = tmp_shot
+            img_w, img_h = im.size
+            gdi_captured = True
+        else:
+            shot_res = run_agent_desktop(["screenshot", "--window-id", win["id"], str(tmp_shot)])
+            if not shot_res.get("ok") or not tmp_shot.exists():
+                return _finish({"ok": False, "stage": "screenshot", "detail": shot_res}, 1)
+            img_path = tmp_shot
+            im = Image.open(img_path)
+            img_w, img_h = im.size
+            wb = win["bounds"]
+            wx, wy, ww, wh = float(wb["x"]), float(wb["y"]), float(wb["width"]), float(wb["height"])
 
     scale_x = (img_w / ww) if ww > 0 else 1.0
     scale_y = (img_h / wh) if wh > 0 else 1.0
@@ -1974,6 +2072,19 @@ def cmd_screenshot(args):
             scale_x = (img_w / ww) if ww > 0 else 1.0
             scale_y = (img_h / wh) if wh > 0 else 1.0
             capture_engine = "win32_gdi"
+        except ValueError as exc:
+            return _finish({"ok": False, "error": str(exc)}, 1)
+        except Exception:
+            im = None
+    elif win is not None:
+        try:
+            fg_fast = _fast_capture_foreground_window(win, getattr(args, "region", None))
+            if fg_fast is not None:
+                im, wx, wy, ww, wh, applied_region = fg_fast
+                img_w, img_h = im.size
+                scale_x = (img_w / ww) if ww > 0 else 1.0
+                scale_y = (img_h / wh) if wh > 0 else 1.0
+                capture_engine = "win32_gdi_window"
         except ValueError as exc:
             return _finish({"ok": False, "error": str(exc)}, 1)
         except Exception:

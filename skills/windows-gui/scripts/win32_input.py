@@ -21,6 +21,7 @@ import time
 from typing import Iterable
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 # Prefer Per-Monitor V2 DPI awareness so GetSystemMetrics & SendInput match physical pixels.
 try:
@@ -143,6 +144,104 @@ _get_cursor_pos.restype = wintypes.BOOL
 _set_cursor_pos = user32.SetCursorPos
 _set_cursor_pos.argtypes = [ctypes.c_int, ctypes.c_int]
 _set_cursor_pos.restype = wintypes.BOOL
+
+
+class _LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.UINT),
+        ("dwTime", wintypes.DWORD),
+    ]
+
+
+_get_last_input_info = user32.GetLastInputInfo
+_get_last_input_info.argtypes = [ctypes.POINTER(_LASTINPUTINFO)]
+_get_last_input_info.restype = wintypes.BOOL
+
+_get_tick_count = kernel32.GetTickCount
+_get_tick_count.argtypes = []
+_get_tick_count.restype = wintypes.DWORD
+
+_LAST_AI_INPUT_TICK: int = 0
+_LAST_AI_INPUT_MONO: float = 0.0
+
+
+def get_tick_count() -> int:
+    """Return current 32-bit Win32 tick count in milliseconds (same clock as GetLastInputInfo)."""
+    try:
+        return int(_get_tick_count()) & 0xFFFFFFFF
+    except Exception:
+        return 0
+
+
+def get_system_last_input_tick() -> int:
+    """Return Win32 GetLastInputInfo().dwTime (ms tick of last mouse/keyboard input), or 0 on error."""
+    try:
+        info = _LASTINPUTINFO()
+        info.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+        if _get_last_input_info(ctypes.byref(info)):
+            return int(info.dwTime) & 0xFFFFFFFF
+    except Exception:
+        pass
+    return 0
+
+
+def _tick_diff_ms(later_tick: int, earlier_tick: int) -> int:
+    """Unsigned 32-bit wrap-safe difference (later - earlier) in ms; negative if earlier is ahead."""
+    diff = (int(later_tick) - int(earlier_tick)) & 0xFFFFFFFF
+    if diff >= 0x80000000:
+        return diff - 0x100000000
+    return diff
+
+
+def mark_ai_input() -> int:
+    """Record timestamp of an AI-injected keyboard/mouse action to distinguish it from real user input."""
+    global _LAST_AI_INPUT_TICK, _LAST_AI_INPUT_MONO
+    tick = get_system_last_input_tick() or get_tick_count()
+    _LAST_AI_INPUT_TICK = int(tick) & 0xFFFFFFFF
+    _LAST_AI_INPUT_MONO = time.monotonic()
+    return _LAST_AI_INPUT_TICK
+
+
+def last_ai_input_info() -> tuple[int, float]:
+    """Return (last_ai_tick_ms, last_ai_monotonic_s)."""
+    return _LAST_AI_INPUT_TICK, _LAST_AI_INPUT_MONO
+
+
+def has_real_user_input_since(
+    since_tick: int,
+    *,
+    ai_grace_ms: int = 120,
+    max_age_ms: int | None = None,
+) -> tuple[bool, int, int]:
+    """
+    Determine whether real (non-AI-injected) physical mouse/keyboard input occurred after `since_tick`.
+    Returns (is_real_user_input, last_input_tick, age_ms).
+    """
+    last_tick = get_system_last_input_tick()
+    now_tick = get_tick_count()
+    if not last_tick:
+        return False, 0, 0
+    age_ms = max(0, _tick_diff_ms(now_tick, last_tick))
+    if since_tick and _tick_diff_ms(last_tick, since_tick) <= 0:
+        return False, last_tick, age_ms
+    if _LAST_AI_INPUT_TICK and _tick_diff_ms(last_tick, _LAST_AI_INPUT_TICK) <= int(ai_grace_ms):
+        return False, last_tick, age_ms
+    if max_age_ms is not None and age_ms > int(max_age_ms):
+        return False, last_tick, age_ms
+    return True, last_tick, age_ms
+
+
+def ms_since_last_real_user_input(
+    *,
+    since_tick: int = 0,
+    ai_grace_ms: int = 120,
+) -> int | None:
+    """
+    Return milliseconds elapsed since the most recent real user input strictly newer than both
+    `since_tick` and the last AI-injected input (+ ai_grace_ms). Returns None if no such input exists.
+    """
+    ok, _tick, age_ms = has_real_user_input_since(since_tick, ai_grace_ms=ai_grace_ms, max_age_ms=None)
+    return age_ms if ok else None
 
 
 # ---------------------------------------------------------------------------
@@ -362,6 +461,7 @@ def _send_inputs(items: list[INPUT]) -> int:
     if sent != len(items):
         err = ctypes.get_last_error()
         raise ctypes.WinError(err) if err else RuntimeError(f"SendInput sent {sent}/{len(items)} events.")
+    mark_ai_input()
     return int(sent)
 
 

@@ -3,14 +3,14 @@
   <h1>Windows GUI Automation (MCP Plugin)</h1>
   <p>
     <strong>27-Tool Hybrid Windows Desktop Automation Engine for Antigravity &amp; MCP Clients</strong><br />
-    Codex-Style Capture-Excluded HUD &amp; Esc Takeover · Smooth Cursor &amp; Focus Restore · Minimal System Tray · 4-Tier Perception · Warm Worker (6–45×) · Pure-PIL Icon Match · Opt. Zero-Dep CDP
+    Codex-Style Capture-Excluded HUD &amp; Esc Takeover · Dual-Slot Smart Focus Return &amp; Gap Tracking · Minimal System Tray · 4-Tier Perception · Warm Worker (6–45×) · Pure-PIL Icon Match · Opt. Zero-Dep CDP
   </p>
   <p>
     <strong>English</strong> | <a href="README_zh.md">简体中文</a>
   </p>
   <p>
     <a href="https://github.com/ruol1/windows-gui-mcp/actions/workflows/ci.yml"><img src="https://github.com/ruol1/windows-gui-mcp/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-    <a href="https://github.com/ruol1/windows-gui-mcp/releases"><img src="https://img.shields.io/badge/version-2.2.0-2563EB?style=flat-square" alt="Version 2.2.0" /></a>
+    <a href="https://github.com/ruol1/windows-gui-mcp/releases"><img src="https://img.shields.io/badge/version-2.3.0-2563EB?style=flat-square" alt="Version 2.3.0" /></a>
     <img src="https://img.shields.io/badge/MCP%20Tools-27-059669?style=flat-square" alt="27 MCP Tools" />
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?style=flat-square" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/deps-Python%203.10%2B%20%7C%20Pillow%20%7C%20mcp%3C2-4F46E5?style=flat-square" alt="Minimal Dependencies" />
@@ -30,7 +30,7 @@ All **27 MCP tools** run with **zero GPU, zero OpenCV, zero NumPy, and zero Play
 
 ## Why `windows-gui`?
 
-| Dimension | Pure-VLM Computer Use | OmniParser + SoM | Playwright / Browserbase | Raw Desktop Drivers / RPA | **`windows-gui` v2.2 (27 Tools)** |
+| Dimension | Pure-VLM Computer Use | OmniParser + SoM | Playwright / Browserbase | Raw Desktop Drivers / RPA | **`windows-gui` v2.3 (27 Tools)** |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Control Scope** | Full desktop (pixel-only) | Full desktop | Browser tabs only | Full desktop (standard integrity) | **Full OS + Optional Admin UIPI + Win11 Shell + Rich Clipboard + Opt. CDP** |
 | **Perception Routing** | 100% raw pixel guessing | Extra GPU YOLO + Caption models | DOM / CDP | UIA tree only (breaks on Qt/Canvas) | **4-Tier Routing**: Opt. stdlib CDP → UIA/`TextPattern` → Warm Dual-Pass OCR → Pure-PIL NCC Icon Match & Pixel Probe |
@@ -121,6 +121,7 @@ v2.0 executes `gui_assist` commands **in-process** (eliminating ~250–350 ms `p
 | **Process Snapshot** (`list_processes`) | ~550 ms | **`24.8 ms`** | **~22×** |
 | **WMI Display Brightness** (`get_brightness`) | ~650 ms | **`93.9 ms`** | **~7×** |
 | **Full-Screen 2560×1600 → 1280px JPEG** (`screen=True`) | ~450–600 ms | **`86.3 ms`** (GDI `BitBlt`) | **~6×** |
+| **Foreground Window + 4-Edge Ruler JPEG** (`win32_gdi_window`) | ~1,200 ms | **`191.3 ms`** (GDI cropped) | **~6×** |
 | **Cropped Region Capture** (popups / input boxes) | ~400 ms | **`6.8 – 16.1 ms`** | **~30×** |
 | **UIA Document Text Extraction** (Calculator) | `723.5 ms` | **`288.3 ms`** | **2.5×** |
 | **Worker Crash Auto-Respawn** (`taskkill /F` → transparent recovery) | N/A | **`493.1 ms`** | **Zero error** |
@@ -129,12 +130,12 @@ v2.0 executes `gui_assist` commands **in-process** (eliminating ~250–350 ms `p
 
 | Category | Tools | Highlights |
 | :--- | :--- | :--- |
-| **Safety HUD, Tray & Audit** | `gui_control` | Codex-style capture-excluded (`WDA_EXCLUDEFROMCAPTURE`) matte obsidian macro-task pill (`set_task` / friendly app fallback), diffused screen edge aura, smooth ease-out cursor glide & auto focus restore (both ON by default), minimal system tray daemon, hardware `Esc`/`double_esc`/`mouse_override` stop (6 s auto-reset), persisted preferences & redacted `audit_log` |
-| **Diagnostics & Recovery** | `gui_doctor`, `gui_recover` | Verifies `WinSta0\Default`, elevation, DPI, `SnapshotOK`, `PowerShellWorker`, & `SafetyOverlay`; kills stuck helpers, recycles worker, hardens `AGENT_DESKTOP_HOME` DACL, hot-reloads modules |
-| **Window & App Lifecycle** | `gui_list_windows`, `gui_window_action` | EN/ZH app discovery via Registry `App Paths`, Start Menu `.lnk` (uninstaller/CMD-filtered), Store UWP (`Get-StartApps`), & URI schemes (`ms-settings:*`); DWM-aware `snap_left`/`snap_right`/`center`/`move_to_monitor`/`set_topmost` |
-| **4-Tier Perception** | `gui_browser_cdp`, `gui_extract_text`, `gui_snapshot`, `gui_find`, `gui_get`, `gui_annotate`, `gui_ocr_find`, `gui_screenshot`, `gui_find_image`, `gui_inspect_point` | Optional stdlib RFC 6455 CDP (Shadow DOM); UIA `TextPattern` + `WM_GETOBJECT` wake + Document-cropped dedup OCR; 8-snapshot LRU ref cache; pure-PIL 3-stage NCC icon matcher (alpha-mask aware); RGB/cursor/caret probe; 4-edge coordinate ruler |
-| **Full Win32 Input** | `gui_click`, `gui_check`, `gui_interact`, `gui_press`, `gui_mouse_click`, `gui_scroll`, `gui_drag`, `gui_smart_input` | 40B x64 `SendInput` ABI: `middle`/`x1`/`x2` + modifier clicks, horizontal `HWHEEL`, `Ctrl+wheel`, multi-point `path` drag, UIA `set-value`, lossless clipboard paste, and auto-paced CJK `KEYEVENTF_UNICODE` |
-| **Waits & 1-Turn Macros** | `gui_wait`, `gui_batch` | Smart waits (`title_changed` in `0.3 ms`, `dialog_appear`, `element_appear`/`gone`, `ocr_appear`/`gone`, `visual_changed`/`stable`); chain 1–25 steps with merged clipboard backup & inline screenshots |
+| **Safety HUD, Tray & Audit** | `gui_control` | Codex-style capture-excluded (`WDA_EXCLUDEFROMCAPTURE`) matte obsidian macro-task pill (`start_task`/`suspend_task`/`end_task`/`set_task`), diffused edge aura, smooth cursor glide, **dual-slot smart focus return** (tracks real user window switches via zero-polling `EVENT_SYSTEM_FOREGROUND` during suspended waits; respects minimized windows & active typing), minimal system tray daemon, hardware `Esc`/`double_esc`/`mouse_override` stop, persisted preferences & redacted `audit_log` |
+| **Diagnostics & Recovery** | `gui_doctor`, `gui_recover` | Verifies `WinSta0\Default`, elevation, DPI, `SnapshotOK`, `PowerShellWorker`, & `SafetyOverlay`; kills stuck helpers, recycles worker, hardens `AGENT_DESKTOP_HOME` DACL, hot-reloads modules while preserving active/suspended dual-slot focus sessions |
+| **Window & App Lifecycle** | `gui_list_windows`, `gui_window_action` | EN/ZH app discovery via Registry `App Paths`, Start Menu `.lnk`, Store UWP (`Get-StartApps`), URI schemes, & **Toolhelp32 child-process-tree discovery** (`wait_ms` up to 30 s + cold-start extension); fast direct Win32 `focus` (~3 ms even over elevated/fullscreen games); DWM-aware layout & `set_topmost` |
+| **4-Tier Perception** | `gui_browser_cdp`, `gui_extract_text`, `gui_snapshot`, `gui_find`, `gui_get`, `gui_annotate`, `gui_ocr_find`, `gui_screenshot`, `gui_find_image`, `gui_inspect_point` | Optional stdlib RFC 6455 CDP (Shadow DOM); UIA `TextPattern` + `WM_GETOBJECT` wake + Document-cropped dedup OCR; 8-snapshot LRU ref cache; pure-PIL 3-stage NCC icon matcher (alpha-mask aware); RGB/cursor/caret probe; fast GDI foreground-window capture (`win32_gdi_window`) + 4-edge coordinate ruler |
+| **Full Win32 Input** | `gui_click`, `gui_check`, `gui_interact`, `gui_press`, `gui_mouse_click`, `gui_scroll`, `gui_drag`, `gui_smart_input` | 40B x64 `SendInput` ABI: `middle`/`x1`/`x2` + modifier clicks, **click-target window activation guard** (`ensure_active=True`, skips popups/menus/shell), horizontal `HWHEEL`, `Ctrl+wheel`, multi-point `path` drag, UIA `set-value`, lossless clipboard paste, and auto-paced CJK `KEYEVENTF_UNICODE` |
+| **Waits & 1-Turn Macros** | `gui_wait`, `gui_batch` | Smart waits (`title_changed` in `0.3 ms`, `dialog_appear`, `element_appear`/`gone`, `ocr_appear`/`gone`, `visual_changed`/`stable`); chain 1–25 steps with **native `ocr_click`/`wait_ocr_click`**, `keep_session`/`suspend_task`/`end_task`, merged clipboard backup & `screenshot_scope="auto"` cropped window rulers |
 | **OS Controls & Clipboard** | `gui_system`, `gui_clipboard` | Localized Win11 shell surfaces, headless WinRT notifications, Core Audio volume, WMI brightness, virtual desktops, keep-awake, processes, multi-monitor; rich clipboard (`text`, `PNG`/`CF_DIB`, `CF_HDROP` files, `CF_HTML`, `CF_RTF`) |
 
 ---
@@ -145,7 +146,7 @@ Every capability in v2.0 has been stress-tested across a **zero-UIA / zero-text 
 
 ![v2.0 Adversarial Eval & 6-Framework Real Desktop App Matrix](docs/images/eval_matrix.png)
 
-Run the zero-dependency `unittest` regression suite anytime (**34/34 tests pass in ~13s**, including strict Google Antigravity plugin schema & `PLUGIN_DATA` compliance, `WDA_EXCLUDEFROMCAPTURE` continuous multi-turn Task Session HUD & watchdog, smooth cursor glide + pre-click pause, auto focus restore, OS-language localized Win32 tray icon, privacy-redacted audit log rotation, physical vs injected `Esc`/`double_esc`/`mouse_override` hooks, CJK pacing, worker `taskkill` recovery, and a built-in mock RFC 6455 CDP server):
+Run the zero-dependency `unittest` regression suite anytime (**40/40 tests pass in ~16s**, including strict Google Antigravity plugin schema & `PLUGIN_DATA` compliance, `WDA_EXCLUDEFROMCAPTURE` continuous multi-turn Task Session HUD & watchdog, dual-slot smart focus return + `suspend_task` gap user-tracking & anti-collision, `ocr_click`/`wait_ocr_click`, click activation guard, child-tree `launch`, fast `focus`, smooth cursor glide + pre-click pause, OS-language localized Win32 tray icon, privacy-redacted audit log rotation, physical vs injected `Esc`/`double_esc`/`mouse_override` hooks, CJK pacing, worker `taskkill` recovery, and a built-in mock RFC 6455 CDP server):
 
 ```powershell
 # Offline unit + integration + worker crash-recovery + mock RFC 6455 CDP tests

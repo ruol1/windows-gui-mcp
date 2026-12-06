@@ -995,6 +995,11 @@ def force_focus_window(window_id: str) -> bool:
             # Brief Alt virtual key tap releases Windows ForegroundLockTimeout cleanly
             keybd_event(0x12, 0, 0, 0)       # VK_MENU down
             keybd_event(0x12, 0, 0x0002, 0)  # VK_MENU up
+            try:
+                import win32_input as _wi
+                _wi.mark_ai_input()
+            except Exception:
+                pass
             bring_window_to_top(hwnd)
             set_foreground_window(hwnd)
     finally:
@@ -1151,3 +1156,470 @@ def layout_window(window_id: str, mode: str, monitor_index: int | None = None) -
         "work_area": [wx, wy, ww, wh],
         "bounds": new_rect,
     }
+
+
+# ---------------------------------------------------------------------------
+# Window Profile, Process Tree, Shell Filtering & Click Activation Guard (v2.3)
+# ---------------------------------------------------------------------------
+_get_window_long = _bind(user32, "GetWindowLongW", ctypes.c_long, wintypes.HWND, ctypes.c_int)
+_get_tick_count64 = _bind(kernel32, "GetTickCount64", ctypes.c_uint64)
+_get_process_times = _bind(
+    kernel32,
+    "GetProcessTimes",
+    wintypes.BOOL,
+    wintypes.HANDLE,
+    ctypes.POINTER(wintypes.FILETIME),
+    ctypes.POINTER(wintypes.FILETIME),
+    ctypes.POINTER(wintypes.FILETIME),
+    ctypes.POINTER(wintypes.FILETIME),
+)
+_create_toolhelp32 = _bind(
+    kernel32, "CreateToolhelp32Snapshot", wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD
+)
+
+_GWL_STYLE = -16
+_GWL_EXSTYLE = -20
+_WS_CAPTION = 0x00C00000
+_WS_POPUP = 0x80000000
+_WS_EX_TOOLWINDOW = 0x00000080
+_WS_EX_NOACTIVATE = 0x08000000
+_GA_ROOT = 2
+_GA_ROOTOWNER = 3
+_GW_OWNER = 4
+_TH32CS_SNAPPROCESS = 0x00000002
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+_process32_first = _bind(
+    kernel32, "Process32FirstW", wintypes.BOOL, wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)
+)
+_process32_next = _bind(
+    kernel32, "Process32NextW", wintypes.BOOL, wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)
+)
+
+_SHELL_CLASSES = {
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "NotifyIconOverflowWindow",
+    "TopLevelWindowForOverflowXamlIsland",
+    "TaskListThumbnailWnd",
+    "MultitaskingViewFrame",
+    "XamlExplorerHostIslandWindow",
+    "ForegroundStaging",
+    "ApplicationManager_DesktopShellWindow",
+    "Windows.UI.Core.CoreWindow",
+    "IME",
+    "MSCTFIME UI",
+    "Default IME",
+    "#32768",
+    "tooltips_class32",
+    "SysShadow",
+    "SysDragImage",
+}
+
+_SHELL_HOST_EXES = {
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+    "searchhost.exe",
+    "searchapp.exe",
+    "textinputhost.exe",
+    "lockapp.exe",
+    "screenclippinghost.exe",
+    "shellhost.exe",
+}
+
+
+def get_system_boot_epoch() -> int:
+    """Approximate wall-clock Unix epoch of current OS boot (stable across sleep/wake, changes on reboot)."""
+    try:
+        uptime_s = float(_get_tick_count64()) / 1000.0
+        return int(round(time.time() - uptime_s))
+    except Exception:
+        return 0
+
+
+def window_pid(hwnd: int) -> int:
+    if not hwnd:
+        return 0
+    pid = wintypes.DWORD(0)
+    try:
+        window_thread(int(hwnd), ctypes.byref(pid))
+    except Exception:
+        return 0
+    return int(pid.value)
+
+
+def get_process_create_time(pid: int) -> int:
+    """Return 64-bit Win32 FILETIME process creation timestamp for `pid` (0 if unavailable)."""
+    if not pid or pid <= 0:
+        return 0
+    h = open_process(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return 0
+    try:
+        ft_create = wintypes.FILETIME()
+        ft_exit = wintypes.FILETIME()
+        ft_kernel = wintypes.FILETIME()
+        ft_user = wintypes.FILETIME()
+        if _get_process_times(
+            h, ctypes.byref(ft_create), ctypes.byref(ft_exit), ctypes.byref(ft_kernel), ctypes.byref(ft_user)
+        ):
+            return (int(ft_create.dwHighDateTime) << 32) | int(ft_create.dwLowDateTime)
+    except Exception:
+        pass
+    finally:
+        close_handle(h)
+    return 0
+
+
+def is_process_elevated(pid: int) -> bool | None:
+    """Return True if process `pid` runs elevated, False if standard, or None if unreadable."""
+    if not pid or pid <= 0:
+        return None
+    h_proc = open_process(0x1000, False, int(pid))
+    if not h_proc:
+        return None
+    h_tok = wintypes.HANDLE()
+    try:
+        if not _open_proc_token_query(h_proc, 0x0008, ctypes.byref(h_tok)):
+            return None
+        elev = wintypes.DWORD(0)
+        ret_len = wintypes.DWORD(0)
+        if _get_token_information(h_tok, 20, ctypes.byref(elev), ctypes.sizeof(elev), ctypes.byref(ret_len)):
+            return bool(elev.value)
+    except Exception:
+        return None
+    finally:
+        if h_tok.value:
+            close_handle(h_tok)
+        close_handle(h_proc)
+    return None
+
+
+def descendant_pids(root_pid: int | None) -> set[int]:
+    """
+    Fast (~1-2ms) pure-Win32 Toolhelp snapshot returning {root_pid} plus all currently live
+    descendant PIDs (catches PyInstaller onefile, Electron, NSIS, Squirrel child windows).
+    """
+    if not root_pid or int(root_pid) <= 0:
+        return set()
+    root = int(root_pid)
+    snap = _create_toolhelp32(_TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == _INVALID_HANDLE_VALUE:
+        return {root}
+    children_map: dict[int, list[int]] = {}
+    live_pids: set[int] = set()
+    try:
+        pe = _PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        if _process32_first(snap, ctypes.byref(pe)):
+            while True:
+                p = int(pe.th32ProcessID)
+                pp = int(pe.th32ParentProcessID)
+                live_pids.add(p)
+                if pp and pp != p:
+                    children_map.setdefault(pp, []).append(p)
+                if not _process32_next(snap, ctypes.byref(pe)):
+                    break
+    except Exception:
+        return {root}
+    finally:
+        close_handle(snap)
+
+    out: set[int] = set()
+    if root in live_pids:
+        out.add(root)
+    stack = [root]
+    seen = {root}
+    while stack:
+        cur = stack.pop()
+        for ch in children_map.get(cur, ()):
+            if ch not in seen:
+                seen.add(ch)
+                out.add(ch)
+                stack.append(ch)
+    return out
+
+
+def is_shell_or_transient_hwnd(hwnd: int, *, exclude_hwnds: set[int] | None = None) -> bool:
+    """Return True if `hwnd` is an overlay, shell surface, taskbar, desktop, IME, or transient popup."""
+    if not hwnd:
+        return True
+    h = int(hwnd)
+    if exclude_hwnds and h in exclude_hwnds:
+        return True
+    try:
+        if h == int(shell_window() or 0):
+            return True
+    except Exception:
+        pass
+    cls = _hwnd_class(h)
+    if cls in _SHELL_CLASSES:
+        return True
+    if cls.startswith("AgyWinGuiOverlay_"):
+        return True
+    ex_style = int(_get_window_long(h, _GWL_EXSTYLE) or 0)
+    if ex_style & _WS_EX_NOACTIVATE:
+        return True
+    if ex_style & _WS_EX_TOOLWINDOW:
+        return True
+    pid = window_pid(h)
+    if pid:
+        p = _process_image_path(pid)
+        if p is not None:
+            exe_low = p.name.casefold()
+            if exe_low in _SHELL_HOST_EXES:
+                return True
+            # Allow real File Explorer windows (CabinetWClass), skip desktop/shell chrome
+            if exe_low == "explorer.exe" and cls not in ("CabinetWClass", "ExploreWClass", "#32770"):
+                return True
+    return False
+
+
+def normalize_top_level_hwnd(hwnd: int, *, exclude_hwnds: set[int] | None = None) -> int:
+    """
+    Walk child/owned popups up to the real visible top-level application window.
+    Returns 0 if the resolved window is invalid, shell chrome, overlay, or invisible.
+    """
+    if not hwnd:
+        return 0
+    h = int(hwnd)
+    if not is_window(h):
+        return 0
+    try:
+        anc = int(window_ancestor(h, _GA_ROOTOWNER) or 0)
+        if anc and is_window(anc):
+            h = anc
+        else:
+            anc2 = int(window_ancestor(h, _GA_ROOT) or 0)
+            if anc2 and is_window(anc2):
+                h = anc2
+    except Exception:
+        pass
+    # Walk up owner chain while owner is a visible non-shell main window
+    for _ in range(4):
+        owner = int(get_window(h, _GW_OWNER) or 0)
+        if not owner or owner == h or not is_window(owner) or not is_window_visible(owner):
+            break
+        if is_shell_or_transient_hwnd(owner, exclude_hwnds=exclude_hwnds):
+            break
+        h = owner
+
+    if not is_window(h) or not is_window_visible(h):
+        return 0
+    if is_shell_or_transient_hwnd(h, exclude_hwnds=exclude_hwnds):
+        return 0
+    rc = _hwnd_rect(h)
+    if not rc or rc[2] < 40 or rc[3] < 40:
+        return 0
+    return h
+
+
+def capture_window_profile(
+    hwnd: int,
+    *,
+    source: str = "initial",
+    exclude_hwnds: set[int] | None = None,
+) -> dict | None:
+    """
+    Build a verified window profile (HWND + PID + process creation time + exe/class/title)
+    for dual-slot focus return. Gracefully handles synthetic/mocked HWNDs in offline tests.
+    """
+    if not hwnd:
+        return None
+    raw = int(hwnd)
+    if exclude_hwnds and raw in exclude_hwnds:
+        return None
+    pid = window_pid(raw)
+    if pid > 0:
+        top = normalize_top_level_hwnd(raw, exclude_hwnds=exclude_hwnds)
+        if not top:
+            return None
+        top_pid = window_pid(top)
+        create_time = get_process_create_time(top_pid)
+        img_path = _process_image_path(top_pid)
+        app_name = img_path.name if img_path else ""
+        exe_path = str(img_path) if img_path else ""
+        cls = _hwnd_class(top)
+        title = _hwnd_title(top)[:160]
+        return {
+            "hwnd": int(top),
+            "window_id": f"w-{int(top)}",
+            "pid": int(top_pid),
+            "proc_create_time": int(create_time),
+            "app_name": app_name,
+            "exe_path": exe_path,
+            "class_name": cls,
+            "title": title,
+            "source": str(source),
+            "captured_at": round(time.time(), 3),
+        }
+    # Synthetic HWND fallback (for unit tests that mock GetForegroundWindow/IsWindow with dummy IDs)
+    if is_window(raw) and is_window_visible(raw):
+        return {
+            "hwnd": raw,
+            "window_id": f"w-{raw}",
+            "pid": 0,
+            "proc_create_time": 0,
+            "app_name": "",
+            "exe_path": "",
+            "class_name": "",
+            "title": "",
+            "source": str(source),
+            "captured_at": round(time.time(), 3),
+        }
+    return None
+
+
+def validate_window_profile(profile: dict | None, *, current_fg_hwnd: int | None = None) -> tuple[str, int]:
+    """
+    Verify a saved window profile against live OS state before restoring focus.
+    Returns (status, hwnd) where status is one of:
+      'valid' | 'already_foreground' | 'minimized' | 'missing' | 'reused'
+    """
+    if not isinstance(profile, dict):
+        return "missing", 0
+    hwnd = int(profile.get("hwnd") or 0)
+    if not hwnd:
+        return "missing", 0
+    if not is_window(hwnd) or not is_window_visible(hwnd):
+        return "missing", 0
+
+    saved_pid = int(profile.get("pid") or 0)
+    saved_ctime = int(profile.get("proc_create_time") or 0)
+    if saved_pid > 0:
+        cur_pid = window_pid(hwnd)
+        if cur_pid != saved_pid:
+            return "reused", 0
+        if saved_ctime > 0:
+            cur_ctime = get_process_create_time(cur_pid)
+            if cur_ctime and cur_ctime != saved_ctime:
+                return "reused", 0
+
+    if is_iconic(hwnd):
+        return "minimized", hwnd
+
+    fg = int(current_fg_hwnd if current_fg_hwnd is not None else (foreground_window() or 0))
+    if fg == hwnd:
+        return "already_foreground", hwnd
+    if saved_pid > 0 and fg:
+        fg_top = normalize_top_level_hwnd(fg)
+        if fg_top == hwnd:
+            return "already_foreground", hwnd
+    return "valid", hwnd
+
+
+def is_popup_or_menu_hwnd(hwnd: int) -> bool:
+    """Return True if `hwnd` looks like a transient popup, context menu, or dropdown overlay."""
+    if not hwnd or not is_window(hwnd):
+        return True
+    cls = _hwnd_class(hwnd)
+    cls_low = cls.lower()
+    if cls in ("#32768", "tooltips_class32", "SysShadow") or any(
+        tok in cls_low for tok in ("popup", "dropdown", "dropshadow", "menu", "tooltip", "combo")
+    ):
+        return True
+    style = int(_get_window_long(hwnd, _GWL_STYLE) or 0)
+    ex_style = int(_get_window_long(hwnd, _GWL_EXSTYLE) or 0)
+    if ex_style & (_WS_EX_NOACTIVATE | _WS_EX_TOOLWINDOW):
+        return True
+    # Owned popup without caption (e.g. Qt/Electron/Chromium dropdown or popover)
+    if (style & _WS_POPUP) and not (style & _WS_CAPTION):
+        owner = int(get_window(hwnd, _GW_OWNER) or 0)
+        if owner:
+            return True
+    return False
+
+
+def top_window_id_at_point(x: int, y: int, *, exclude_hwnds: set[int] | None = None) -> str | None:
+    """Return 'w-<hwnd>' for the normalized top-level app window under screen point (x, y), or None."""
+    try:
+        hit = int(window_from_point(wintypes.POINT(int(x), int(y))) or 0)
+    except Exception:
+        return None
+    if not hit:
+        return None
+    top = normalize_top_level_hwnd(hit, exclude_hwnds=exclude_hwnds)
+    return f"w-{top}" if top else None
+
+
+def activate_window_under_point(
+    x: int,
+    y: int,
+    *,
+    exclude_hwnds: set[int] | None = None,
+) -> dict:
+    """
+    Click activation guard: before sending a physical coordinate click at (x, y), ensure
+    an inactive normal top-level window directly under (x, y) is activated so Qt/Electron/Fluent
+    apps never swallow the first click purely to gain focus.
+    Never force-activates popup menus, dropdowns, tooltips, taskbar, or desktop shell windows.
+    """
+    try:
+        hit = int(window_from_point(wintypes.POINT(int(x), int(y))) or 0)
+    except Exception:
+        return {"activated": False, "reason": "point_lookup_failed"}
+    if not hit:
+        return {"activated": False, "reason": "no_window"}
+    root = int(window_ancestor(hit, _GA_ROOT) or hit)
+    if is_shell_or_transient_hwnd(root, exclude_hwnds=exclude_hwnds):
+        return {"activated": False, "reason": "shell_or_transient"}
+    if is_popup_or_menu_hwnd(root):
+        return {"activated": False, "reason": "popup_or_menu", "window_id": f"w-{root}"}
+    top = normalize_top_level_hwnd(root, exclude_hwnds=exclude_hwnds) or root
+    if is_shell_or_transient_hwnd(top, exclude_hwnds=exclude_hwnds):
+        return {"activated": False, "reason": "shell_or_transient"}
+
+    fg = int(foreground_window() or 0)
+    if fg == top or fg == root:
+        return {"activated": False, "reason": "already_foreground", "window_id": f"w-{top}"}
+    if fg:
+        fg_owner = int(window_ancestor(fg, _GA_ROOTOWNER) or fg)
+        if fg_owner == top or fg_owner == root:
+            return {"activated": False, "reason": "owned_dialog_foreground", "window_id": f"w-{top}"}
+    wid = f"w-{top}"
+    ok = force_focus_window(wid)
+    return {
+        "activated": bool(ok),
+        "window_id": wid,
+        "hwnd": top,
+        "reason": "activated" if ok else "focus_failed",
+    }
+
+
+def is_fullscreen_or_elevated_foreground() -> bool:
+    """Return True if the current foreground window is elevated or covers a full monitor (e.g. game)."""
+    fg = int(foreground_window() or 0)
+    if not fg:
+        return False
+    pid = window_pid(fg)
+    if pid and is_process_elevated(pid) is True:
+        return True
+    rc = _hwnd_rect(fg)
+    if rc:
+        try:
+            import vision_tools
+            for m in vision_tools.list_monitors():
+                mx, my, mw, mh = m["bounds"]
+                if rc[0] <= mx + 4 and rc[1] <= my + 4 and rc[2] >= mw - 8 and rc[3] >= mh - 8:
+                    return True
+        except Exception:
+            pass
+    return False

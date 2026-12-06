@@ -41,7 +41,7 @@ jobs:
             exit 1
           }
 
-      - name: Run 33-test automated regression suite
+      - name: Run 40-test automated regression suite
         shell: pwsh
         env:
           CI: "true"

@@ -4,6 +4,31 @@ All notable bug fixes, capability expansions, performance upgrades, and verifica
 
 ---
 
+## [2.3.0] — 2026-12-07
+
+Production-hardened **Dual-Slot Smart Focus Return + Suspended Gap Tracking** and **5 real-world desktop workflow optimizations** distilled from multi-stage installer & game-automation stress runs (still zero new third-party dependencies beyond Pillow & Win32 `ctypes`; 27 MCP tools):
+
+- **Dual-Slot Smart Focus Return & Suspended Wait Gaps (`suspend_task`)** (`gui_overlay.py`, `desktop_scope.py`, `win32_input.py`, `mcp_server.py`):
+  - **Dual-Slot Verified Origin Archive**: Records both `initial_origin` (written once at big-task start; read-only fallback) and `current_origin` (tracks the user's latest operated window during gaps). Each slot stores normalized top-level HWND (`GA_ROOTOWNER`/`GW_OWNER`), PID, Win32 process creation time (`GetProcessTimes`, preventing HWND/PID reuse bugs), exe path, class, and title, while filtering out own HUD/border/ripple overlays and shell chrome (`Progman`, `WorkerW`, `Shell_TrayWnd`, Start/Search/IME/tray/tooltips/lockscreen).
+  - **Zero-Polling Gap Tracking & Real-vs-AI Input Separation**: Added `gui_control(action="suspend_task", handoff_mode="external"|"user_assist")` and `gui_batch(..., suspend_task=True, handoff_mode=...)` to smoothly fade out the HUD, immediately unhook `Esc`, yield the desktop to external apps/games/installers without stealing focus, and attach a zero-polling `SetWinEventHook(EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)` listener. Distinguishes real physical user input from AI-injected input (`SendInput`, `agent-desktop --headed`, and Win32 focus-tap keys) via `GetLastInputInfo` vs recorded AI input tick so program-driven popups never overwrite `current_origin`, while real human window switches update it automatically (with `handoff_mode="user_assist"` protecting `current_origin` from clicks on registered AI task windows during login/CAPTCHA/UAC handoff).
+  - **Respectful Return Priority & Anti-Collision Guard**: On `end_task`, returns to `current_origin` first → no-op if `already_foreground`; aborts cleanly if user-minimized (`user_minimized`, never popping up or falling back); falls back to `initial_origin` only when `current_origin` was closed/reused; yields (`user_actively_typing`) if real physical input occurred within the last 800 ms.
+  - **Low-Frequency Persistence & Natural Expiry**: Persists `<state_dir>/focus_session.json` only on major lifecycle transitions (plus at most once per 10 min during multi-hour heartbeat waits), auto-invalidates across Windows reboots (`boot_epoch`), preserves live dual-slot sessions across `gui_recover(reload_scope=True)` hot-reloads (`preserved_focus_session`), keeps multi-hour tasks alive indefinitely via read-only `heartbeat()`, and detaches abandoned orphan listeners cleanly after `orphan_listener_timeout_s` (default `1800 s`) without yanking focus.
+- **Optimization 1 — Native `ocr_click` & `wait_ocr_click` in `gui_batch`** (`mcp_server.py`):
+  - Chain OCR search/wait + coordinate click directly inside `gui_batch` steps (`query`, `timeout_ms`, `window_id`/`screen`/`region`/`monitor_index`, `lang`, `index`, `offset_x`/`offset_y`, `button`, `count`, `modifiers`, `ensure_active`), eliminating extra read→think→click LLM turns.
+- **Optimization 2 — Click-Target Window Activation Guard** (`desktop_scope.py`, `mcp_server.py`):
+  - Before physical coordinate clicks without an explicit `window_id` (`gui_mouse_click(ensure_active=True)` / `ocr_click` / `gui_find_image(click=True)`), inspects `WindowFromPoint` and pre-activates inactive normal top-level windows (+ 60 ms settle) while explicitly skipping popups, dropdown menus, tooltips, taskbar, and desktop shell so Qt/Fluent/Electron apps never swallow the first click.
+- **Optimization 3 — Child-Process-Tree `launch` Discovery & Cold-Start Patience** (`desktop_scope.py`, `mcp_server.py`):
+  - Added pure-Win32 Toolhelp32 `descendant_pids()` tracking in `gui_window_action(action="launch")` and `gui_recover(relaunch=True)` to discover child GUI windows spawned by PyInstaller/onefile/launcher bootstrappers; raised `wait_ms` cap to `30000` with a one-time +4 s auto-extension when live child processes have spawned.
+- **Optimization 4 — Fast Direct Win32 `focus`** (`mcp_server.py`, `desktop_scope.py`):
+  - `_ensure_foreground`, `gui_window_action(action="focus")`, and `gui_recover` now take direct Win32 `force_focus_window` (~3 ms) as the primary fast path (working cleanly even over elevated/fullscreen games) and return clean `{ok: true, window_id, method: "win32_force_focus"}` without noisy failed nested `driver_result` payloads.
+- **Optimization 5 — Fast Cropped Foreground-Window GDI Ruler Screenshots (`win32_gdi_window`)** (`gui_assist.py`, `mcp_server.py`):
+  - Foreground `window_id` captures in `gui_screenshot`, `gui_ocr_find`, and `gui_annotate` now use in-process Win32 GDI `BitBlt` over the window's DWM bounds (~190–237 ms vs ~1,200 ms, **~5× faster**), capturing Qt/Fluent/Chromium popups over the window at 1:1 sharpness with exact 4-edge full-screen physical coordinate rulers (`grid=True`).
+  - `gui_batch` auto-tracks `last_interacted_window_id` from coordinate/OCR/icon clicks and adds `screenshot_scope="auto"|"window"|"screen"` so trailing and inline screenshots automatically crop cleanly to the operated window.
+- **Automated Regression Suite expanded to 40/40 tests** (`tests/test_regression.py`):
+  - Added `TestGroup9V23FocusReturnAndOptimizations` (6 tests covering dual-slot suspend/gap tracking with real input-tick differentiation, closed fallback / minimized respect / anti-collision, `user_assist` protection, snapshot persistence / reboot invalidation / hot-reload preservation / orphan timeout, batch `ocr_click` + `screenshot_scope`, click activation guard, child-tree `launch`, and fast `focus`).
+
+---
+
 ## [2.2.0] — 2026-12-04
 
 Codex-inspired desktop UX & usability upgrade (zero new external dependencies; still pure Win32 `ctypes` + Pillow):

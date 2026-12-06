@@ -51,20 +51,21 @@ mcp = FastMCP(
         "system tray, notification center, OS controls (volume/brightness/virtual desktop/"
         "keep-awake/processes/monitors), rich clipboard (text/image/files/HTML/RTF), or "
         "optional local Chrome/Edge CDP debugging port on WinSta0\\Default. Use "
-        "gui_screenshot for fast clean visuals (GDI BitBlt for screen captures), "
-        "gui_extract_text for read-only document/webpage text & links, gui_find_image / "
-        "gui_inspect_point for pure-visual icon matching & pixel/cursor/caret probing, "
-        "gui_snapshot/gui_find/gui_annotate for interactive control refs (8-snapshot LRU), "
-        "gui_browser_cdp when a browser exposes --remote-debugging-port, and gui_control for "
-        "the capture-excluded Safety HUD, continuous multi-turn task sessions "
-        "(action='start_task'/'end_task'/'set_task'), Esc emergency stop fence, smooth cursor / "
-        "auto focus restore preferences, and redacted audit_log. Prefer gui_batch (passing a "
-        "concise human-readable `task` title, `keep_session=True` on intermediate turns of a "
-        "multi-turn workflow, and `end_task=True` on the final turn so the HUD stays rock-steady "
-        "across LLM thinking pauses) to chain multi-step interactions. If any tool returns "
-        "error_code USER_CANCELLED_ESC or USER_CANCELLED_MOUSE (do_not_retry=true), STOP "
-        "immediately and ask the user how to proceed. If any other GUI tool fails, call "
-        "gui_recover to self-heal before reporting failure."
+        "gui_screenshot for fast clean visuals (GDI BitBlt for screens and foreground windows "
+        "with optional 4-edge physical rulers), gui_extract_text for read-only document/webpage "
+        "text & links, gui_find_image / gui_inspect_point for pure-visual icon matching & "
+        "pixel/cursor/caret probing, gui_snapshot/gui_find/gui_annotate for interactive control "
+        "refs (8-snapshot LRU), gui_browser_cdp when a browser exposes --remote-debugging-port, "
+        "and gui_control for the capture-excluded Safety HUD, continuous multi-turn task sessions "
+        "(action='start_task'/'suspend_task'/'end_task'/'set_task'), dual-slot smart focus return "
+        "that tracks real user window switches during suspended gaps, Esc emergency stop fence, "
+        "and redacted audit_log. Prefer gui_batch (passing a concise macro `task` title, "
+        "`keep_session=True` on intermediate turns, `suspend_task=True` when yielding the desktop "
+        "to external apps/games/installers or user login/CAPTCHA, `ocr_click`/`wait_ocr_click` "
+        "for direct OCR wait+click chaining, `screenshot_scope='auto'` for cropped window rulers, "
+        "and `end_task=True` on the final turn). If any tool returns error_code "
+        "USER_CANCELLED_ESC or USER_CANCELLED_MOUSE (do_not_retry=true), STOP immediately and ask "
+        "the user how to proceed. If any other GUI tool fails, call gui_recover to self-heal."
     ),
     log_level="WARNING",
     json_response=True,
@@ -131,7 +132,12 @@ SystemSurface = Literal[
     "action-center",
     "quick-settings",
 ]
-ControlAction = Literal["status", "resume", "pause", "configure", "test_hud", "set_task", "start_task", "end_task", "audit_log"]
+ControlAction = Literal[
+    "status", "resume", "pause", "configure", "test_hud",
+    "set_task", "start_task", "suspend_task", "end_task", "audit_log",
+]
+HandoffMode = Literal["external", "user_assist"]
+ScreenshotScope = Literal["auto", "window", "screen"]
 CancelMode = Literal["esc", "double_esc", "off"]
 CdpAction = Literal[
     "discover",
@@ -324,6 +330,8 @@ def _safety_guard(
             t0 = time.perf_counter()
             if not is_mut:
                 gui_overlay.heartbeat()
+            elif isinstance(wid, str) and wid.startswith("w-"):
+                gui_overlay.register_task_window(wid)
             _AUDIT_CTX.depth = depth + 1
             try:
                 with gui_overlay.operation(
@@ -404,6 +412,7 @@ def _driver(*arguments, timeout: float = 30.0, retry_transient: bool = False) ->
             },
         }
     cmd = [str(AGENT_DESKTOP_EXE), *arguments]
+    is_headed = "--headed" in arguments
     res = _run_subprocess_json(cmd, timeout=timeout, label=f"agent-desktop {arguments[0] if arguments else ''}")
     if _is_dacl_error(res):
         ad_home = os.environ.get("AGENT_DESKTOP_HOME")
@@ -412,6 +421,8 @@ def _driver(*arguments, timeout: float = 30.0, retry_transient: bool = False) ->
     if retry_transient and not res.get("ok"):
         time.sleep(0.25)
         res = _run_subprocess_json(cmd, timeout=timeout, label=f"agent-desktop {arguments[0] if arguments else ''}")
+    if is_headed and isinstance(res, dict) and res.get("ok"):
+        win32_input.mark_ai_input()
     return _rewrite_driver_suggestions(res)
 
 
@@ -491,23 +502,30 @@ def _window(window_id: str, auto_restore: bool = False):
 
 
 def _ensure_foreground(window_id: str) -> bool:
-    """Automatically restore and focus the target window before physical input. Returns True if auto-focused."""
+    """Automatically restore and focus the target window before physical input (fast Win32 path first). Returns True if auto-focused."""
     auto_focused = False
     hwnd = desktop.hwnd_from_id(window_id)
+    gui_overlay.register_task_window(window_id)
     if desktop.is_minimized(window_id):
-        _driver("restore", "--window-id", window_id)
-        time.sleep(0.22)
-        auto_focused = True
-    if desktop.foreground_window() != hwnd:
-        for _ in range(2):
-            _driver("focus-window", "--window-id", window_id)
-            time.sleep(0.18)
-            if desktop.foreground_window() == hwnd:
-                auto_focused = True
-                break
-    if desktop.foreground_window() != hwnd:
         if desktop.force_focus_window(window_id):
             time.sleep(0.12)
+            auto_focused = True
+        else:
+            _driver("restore", "--window-id", window_id)
+            time.sleep(0.22)
+            auto_focused = True
+    if desktop.foreground_window() != hwnd:
+        # Fast direct Win32 activation (~3ms; works cleanly even over elevated/fullscreen games)
+        if desktop.force_focus_window(window_id):
+            time.sleep(0.06)
+            auto_focused = True
+    if desktop.foreground_window() != hwnd:
+        _driver("focus-window", "--window-id", window_id)
+        time.sleep(0.16)
+        if desktop.foreground_window() == hwnd:
+            auto_focused = True
+        elif desktop.force_focus_window(window_id):
+            time.sleep(0.10)
             auto_focused = True
     desktop.require_foreground(window_id)
     return auto_focused
@@ -685,19 +703,44 @@ def _call_ref_driver(ref: str, window: dict | None, build_cmd, retry_transient: 
     return res
 
 
-def _point_click(window_id: str | None, x: int, y: int, button: Button, count: int):
+def _point_click(
+    window_id: str | None,
+    x: int,
+    y: int,
+    button: Button,
+    count: int,
+    *,
+    ensure_active: bool = True,
+):
     if count not in (1, 2, 3):
         raise ValueError("Click count must be 1, 2, or 3.")
     gui_overlay.check_cancelled()
+    activated_wid: str | None = None
     if window_id is not None:
         _ensure_foreground(window_id)
         desktop.require_point(window_id, x, y, allow_same_process_popup=True)
+    else:
+        excl = gui_overlay.own_overlay_hwnds()
+        if ensure_active:
+            act_info = desktop.activate_window_under_point(int(x), int(y), exclude_hwnds=excl)
+            if act_info.get("window_id"):
+                gui_overlay.register_task_window(act_info["window_id"])
+            if act_info.get("activated"):
+                activated_wid = act_info.get("window_id")
+                gui_overlay.interruptible_sleep(0.06)
+        else:
+            wid_pt = desktop.top_window_id_at_point(int(x), int(y), exclude_hwnds=excl)
+            if wid_pt:
+                gui_overlay.register_task_window(wid_pt)
     if gui_overlay.is_smooth_cursor():
         win32_input.mouse_glide_to(
             int(x), int(y), duration_ms=200, settle_ms=200, cancel_check=gui_overlay.check_cancelled
         )
     gui_overlay.show_click_ripple(int(x), int(y), button=button)
-    return _driver("--headed", "mouse-click", f"--xy={x},{y}", "--button", button, "--count", str(count))
+    res = _driver("--headed", "mouse-click", f"--xy={x},{y}", "--button", button, "--count", str(count))
+    if activated_wid and isinstance(res, dict):
+        res["activated_window_id"] = activated_wid
+    return res
 
 
 @mcp.tool(annotations=READ)
@@ -741,6 +784,7 @@ def gui_doctor() -> dict:
 def gui_control(
     action: ControlAction = "status",
     task: str | None = None,
+    handoff_mode: HandoffMode = "external",
     hud_enabled: bool | None = None,
     border_enabled: bool | None = None,
     click_ripple: bool | None = None,
@@ -751,8 +795,10 @@ def gui_control(
     mouse_override_px: int | None = None,
     idle_hide_ms: int | None = None,
     session_watchdog_s: float | None = None,
+    orphan_listener_timeout_s: float | None = None,
     cancel_window_s: float | None = None,
     resume_cooldown_s: float | None = None,
+    settle_ms: int = 0,
     label: str | None = None,
     duration_ms: int = 1600,
     x: int | None = None,
@@ -761,16 +807,18 @@ def gui_control(
 ) -> dict:
     """
     Inspect, configure, pause, resume, manage continuous multi-turn task sessions, inspect redacted audit logs, or preview the Safety HUD:
-    - action='status': report pause/cancel state, active session/macro task, HUD visibility, capture exclusion, and persisted preferences.
-    - action='start_task': start a continuous multi-turn desktop session (`task="..."`) so the HUD pill, edge aura, Esc hook, and
-      original window focus stay seamlessly connected across LLM thinking pauses until `end_task` (or `session_watchdog_s` safety timeout).
-    - action='end_task': finish the active session immediately, smoothly fading out the HUD (~350ms) and restoring focus (pass `restore_focus=False` to stay).
+    - action='status': report pause/cancel state, active/suspended big task, dual-slot origin archive, HUD visibility, capture exclusion, and persisted preferences.
+    - action='start_task': start (or resume from suspended gap) a continuous multi-turn desktop session (`task="..."`) with dual-slot origin window tracking.
+    - action='suspend_task': yield the desktop cleanly during long external waits (installers, games, builds) or user handoff (`handoff_mode='external'|'user_assist'`);
+      hides HUD, unhooks Esc, does NOT steal focus, preserves dual-slot archive, and listens via zero-polling Win32 foreground events for real user window switches.
+    - action='end_task': finish the active big task immediately, smoothly fading out the HUD (~350ms) and restoring focus once to `current_origin`
+      (falling back to `initial_origin` only if closed; respects user minimization & active typing; pass `restore_focus=False` to stay, optional `settle_ms`).
     - action='set_task': update (or clear when `task=""`) the calm macro task title on the HUD pill.
     - action='resume': resume desktop control immediately (enforces short anti-auto-resume cooldown right after Esc).
     - action='pause': disable AI desktop control persistently until re-enabled via tray menu, gui_control(action='resume'), or Ctrl+Alt+R.
     - action='configure': live-update & persist `hud_enabled`, `border_enabled`, `click_ripple`, `smooth_cursor` (default True),
       `restore_focus` (default True), `cancel_mode` ('esc'|'double_esc'|'off'), `mouse_override`, `mouse_override_px` (60–1000),
-      `idle_hide_ms`, `session_watchdog_s` (default 30.0s), `cancel_window_s` (default 6.0s), and `resume_cooldown_s`.
+      `idle_hide_ms`, `session_watchdog_s` (default 30.0s), `orphan_listener_timeout_s` (default 1800.0s), `cancel_window_s`, and `resume_cooldown_s`.
     - action='audit_log': read the most recent `limit` (1–200) privacy-redacted action audit entries from `<state_dir>/audit.jsonl`.
     - action='test_hud': preview the capture-excluded status pill, screen border, and optional click ripple at (x, y).
     """
@@ -780,11 +828,13 @@ def gui_control(
         return gui_overlay.set_task(task)
     if action == "start_task":
         try:
-            return gui_overlay.start_task(task=task)
+            return gui_overlay.start_task(task=task, handoff_mode=handoff_mode)
         except gui_overlay.UserCancelledError as exc:
             return dict(exc.payload)
+    if action == "suspend_task":
+        return gui_overlay.suspend_task(task=task, handoff_mode=handoff_mode)
     if action == "end_task":
-        return gui_overlay.end_task(restore_focus=restore_focus)
+        return gui_overlay.end_task(restore_focus=restore_focus, settle_ms=settle_ms)
     if action == "audit_log":
         return gui_audit.read_recent(limit=limit)
     if action == "resume":
@@ -803,6 +853,7 @@ def gui_control(
             mouse_override_px=mouse_override_px,
             idle_hide_ms=idle_hide_ms,
             session_watchdog_s=session_watchdog_s,
+            orphan_listener_timeout_s=orphan_listener_timeout_s,
             cancel_window_s=cancel_window_s,
             resume_cooldown_s=resume_cooldown_s,
         )
@@ -895,12 +946,20 @@ def gui_recover(
             try:
                 was_paused = gui_overlay.is_paused()
                 prev_reason = gui_overlay.status().get("pause_reason")
+                saved_session = (
+                    gui_overlay.export_session_state()
+                    if hasattr(gui_overlay, "export_session_state")
+                    else None
+                )
                 gui_overlay.shutdown()
                 importlib.reload(gui_overlay)
                 gui_overlay.register_on_cancel(lambda _reason: _kill_tracked_children())
                 gui_overlay.register_focus_restorer(_restore_hwnd_focus)
                 if was_paused:
                     gui_overlay.trigger_cancel(prev_reason or "esc", release_inputs=False)
+                elif saved_session and hasattr(gui_overlay, "import_session_state"):
+                    if gui_overlay.import_session_state(saved_session):
+                        actions.append("preserved_focus_session")
                 actions.append("reloaded_gui_overlay")
             except Exception as exc:
                 actions.append(f"reload_gui_overlay_failed:{exc}")
@@ -989,16 +1048,20 @@ def gui_recover(
             match = next((w for w in all_live if w.get("id") == window_id), None) if all_ok else None
             if match:
                 if match.get("minimized") or desktop.is_minimized(window_id):
-                    _driver("restore", "--window-id", window_id)
-                    time.sleep(0.25)
+                    if not desktop.force_focus_window(window_id):
+                        _driver("restore", "--window-id", window_id)
+                        time.sleep(0.25)
                     actions.append(f"restored_{window_id}")
-                _driver("focus-window", "--window-id", window_id)
-                time.sleep(0.18)
                 if desktop.foreground_window() != desktop.hwnd_from_id(window_id):
                     if desktop.force_focus_window(window_id):
                         actions.append(f"force_focused_{window_id}")
                     else:
-                        actions.append(f"focused_{window_id}")
+                        _driver("focus-window", "--window-id", window_id)
+                        time.sleep(0.18)
+                        if desktop.foreground_window() != desktop.hwnd_from_id(window_id) and desktop.force_focus_window(window_id):
+                            actions.append(f"force_focused_{window_id}")
+                        else:
+                            actions.append(f"focused_{window_id}")
                 else:
                     actions.append(f"focused_{window_id}")
                 _, refreshed, _ = _list_live_windows(app=None)
@@ -1017,8 +1080,11 @@ def gui_recover(
                     _, refreshed, _ = _list_live_windows(app=app)
                     target_window = next((w for w in refreshed if w.get("id") == wid), target_window)
             elif relaunch:
-                _, resolved_target, launch_mode = _launch_app_process(app)
+                _, before_all_r, _ = _list_live_windows(app=None)
+                before_all_r_ids = {w["id"] for w in before_all_r}
+                r_pid, resolved_target, launch_mode = _launch_app_process(app)
                 actions.append(f"relaunched_{app}({launch_mode})")
+                r_desc_pids: set[int] = {int(r_pid)} if r_pid else set()
                 deadline = time.monotonic() + 8.0
                 while time.monotonic() < deadline:
                     time.sleep(0.35)
@@ -1027,6 +1093,17 @@ def gui_recover(
                         target_window = found[0]
                         live_wins = found
                         break
+                    if r_pid is not None:
+                        r_desc_pids.update(desktop.descendant_pids(r_pid))
+                        _, after_all_r, _ = _list_live_windows(app=None)
+                        pid_hits = [
+                            w for w in after_all_r
+                            if w["id"] not in before_all_r_ids and int(w.get("pid") or 0) in r_desc_pids
+                        ]
+                        if pid_hits:
+                            target_window = pid_hits[0]
+                            live_wins = pid_hits
+                            break
 
         return {
             "ok": True,
@@ -1092,8 +1169,8 @@ def gui_window_action(
         if action == "launch":
             if app is None or window_id is not None:
                 raise ValueError("Specify an app name/path/URL and no window_id when launching.")
-            if not 500 <= wait_ms <= 20000:
-                raise ValueError("wait_ms must be between 500 and 20000.")
+            if not 500 <= wait_ms <= 30000:
+                raise ValueError("wait_ms must be between 500 and 30000.")
             launch_args = list(args or [])
             if url:
                 launch_args.append(url)
@@ -1113,10 +1190,18 @@ def gui_window_action(
                 }
 
             is_uri_or_uwp = desktop.is_uri_scheme(str(resolved_target)) or launch_mode in ("shell_medium_uri", "startfile", "shell_folder")
+            resolved_stem = ""
+            if resolved_target and not is_uri_or_uwp:
+                try:
+                    resolved_stem = Path(str(resolved_target)).stem.casefold()
+                except Exception:
+                    resolved_stem = ""
+            desc_pids: set[int] = {int(pid)} if pid else set()
+            extended_once = False
             discovered = None
             deadline = time.monotonic() + (wait_ms / 1000.0)
             reuse_existing_deadline = time.monotonic() + 1.2 if (before_ids and (url or launch_args)) else None
-            while time.monotonic() < deadline:
+            while True:
                 time.sleep(0.3)
                 _, after, _ = _list_live_windows(app=app)
                 new_wins = [w for w in after if w["id"] not in before_ids]
@@ -1126,28 +1211,72 @@ def gui_window_action(
                 if after and not before_ids:
                     discovered = after[0]
                     break
-                if is_uri_or_uwp or pid is None:
+
+                # Track descendant process tree (handles PyInstaller/onefile/launcher bootstrappers)
+                if pid is not None:
+                    cur_desc = desktop.descendant_pids(pid)
+                    desc_pids.update(cur_desc)
+                if is_uri_or_uwp or pid is None or desc_pids or resolved_stem:
                     _, after_all, _ = _list_live_windows(app=None)
                     new_any = [w for w in after_all if w["id"] not in before_all_ids]
                     if new_any:
-                        # Prefer focused newly spawned window (e.g. SystemSettings.exe for ms-settings:display)
-                        focused_new = [w for w in new_any if w.get("is_focused")]
-                        discovered = focused_new[0] if focused_new else new_any[0]
-                        break
+                        if desc_pids:
+                            pid_hits = [w for w in new_any if int(w.get("pid") or 0) in desc_pids]
+                            if pid_hits:
+                                focused_hits = [w for w in pid_hits if w.get("is_focused")]
+                                discovered = focused_hits[0] if focused_hits else pid_hits[0]
+                                break
+                        if resolved_stem and len(resolved_stem) >= 3:
+                            stem_hits = [
+                                w for w in new_any
+                                if resolved_stem in str(w.get("app") or "").casefold()
+                                or resolved_stem in str(w.get("title") or "").casefold()
+                            ]
+                            if stem_hits:
+                                focused_hits = [w for w in stem_hits if w.get("is_focused")]
+                                discovered = focused_hits[0] if focused_hits else stem_hits[0]
+                                break
+                        if is_uri_or_uwp or pid is None:
+                            focused_new = [w for w in new_any if w.get("is_focused")]
+                            discovered = focused_new[0] if focused_new else new_any[0]
+                            break
+
                 if reuse_existing_deadline and time.monotonic() >= reuse_existing_deadline and after:
                     discovered = after[0]
                     break
+
+                if time.monotonic() >= deadline:
+                    # Cold-start patience: if a launcher/bootstrapper spawned live child processes, grant one +4s extension
+                    if not extended_once and pid is not None:
+                        live_desc = desktop.descendant_pids(pid)
+                        desc_pids.update(live_desc)
+                        if len(live_desc - {int(pid)}) > 0:
+                            extended_once = True
+                            deadline = time.monotonic() + 4.0
+                            continue
+                    break
+
             if discovered is None and before:
                 discovered = before[0]
-            return {
+            if pid is not None:
+                gui_overlay.register_task_window(None, pid=pid)
+            for cpid in desc_pids:
+                gui_overlay.register_task_window(None, pid=cpid)
+            if discovered and discovered.get("id"):
+                gui_overlay.register_task_window(discovered["id"], pid=discovered.get("pid"))
+            out_launch: dict[str, Any] = {
                 "ok": True,
                 "app": app,
                 "resolved_target": resolved_target,
                 "launch_mode": launch_mode,
                 "pid": pid,
+                "child_pids": sorted(p for p in desc_pids if pid is None or p != int(pid)),
                 "window": discovered,
                 "window_id": discovered["id"] if discovered else None,
             }
+            if extended_once:
+                out_launch["extended_wait"] = True
+            return out_launch
         if window_id is None:
             raise ValueError("Specify a window_id returned by gui_list_windows.")
         _window(window_id, auto_restore=(action in ("focus", "move", "resize", "snap_left", "snap_right", "center", "move_to_monitor")))
@@ -1168,12 +1297,17 @@ def gui_window_action(
                 raise ValueError("Specify positive width and height for action='resize'.")
             return _driver("resize-window", "--window-id", window_id, f"--width={width}", f"--height={height}")
         if action == "focus":
-            res = _driver("focus-window", "--window-id", window_id)
             hwnd = desktop.hwnd_from_id(window_id)
+            gui_overlay.register_task_window(window_id)
+            if desktop.foreground_window() == hwnd:
+                return {"ok": True, "window_id": window_id, "method": "already_foreground"}
+            if desktop.force_focus_window(window_id):
+                return {"ok": True, "window_id": window_id, "method": "win32_force_focus"}
+            res = _driver("focus-window", "--window-id", window_id)
             if res.get("ok") and desktop.foreground_window() == hwnd:
                 return res
             if desktop.force_focus_window(window_id):
-                return {"ok": True, "window_id": window_id, "method": "force_focus_window", "driver_result": res}
+                return {"ok": True, "window_id": window_id, "method": "win32_force_focus_retry"}
             return res
         return _driver(action, "--window-id", window_id)
 
@@ -1727,17 +1861,30 @@ def gui_find_image(
             cx, cy = matches[index]["screen_center"]
             target_wid = None if use_screen else window_id
             if modifiers or button in ("x1", "x2"):
+                activated_wid: str | None = None
                 if target_wid:
                     _ensure_foreground(target_wid)
                     desktop.require_point(target_wid, cx, cy, allow_same_process_popup=True)
+                else:
+                    act_info = desktop.activate_window_under_point(
+                        int(cx), int(cy), exclude_hwnds=gui_overlay.own_overlay_hwnds()
+                    )
+                    if act_info.get("window_id"):
+                        gui_overlay.register_task_window(act_info["window_id"])
+                    if act_info.get("activated"):
+                        activated_wid = act_info.get("window_id")
+                        gui_overlay.interruptible_sleep(0.06)
                 if gui_overlay.is_smooth_cursor():
                     win32_input.mouse_glide_to(
                         int(cx), int(cy), duration_ms=200, settle_ms=200, cancel_check=gui_overlay.check_cancelled
                     )
                 gui_overlay.show_click_ripple(int(cx), int(cy), button=button)
-                result["click_result"] = win32_input.mouse_click(
+                clk = win32_input.mouse_click(
                     cx, cy, button=button, count=count, modifiers=modifiers, cancel_check=gui_overlay.check_cancelled
                 )
+                if activated_wid and isinstance(clk, dict):
+                    clk["activated_window_id"] = activated_wid
+                result["click_result"] = clk
             else:
                 result["click_result"] = _point_click(target_wid, cx, cy, button, count)
         return result
@@ -1860,24 +2007,42 @@ def gui_mouse_click(
     count: int = 1,
     modifiers: list[str] | None = None,
     action: MouseAction = "click",
+    ensure_active: bool = True,
 ) -> dict:
     """
     Operate physical mouse pointer at screen coordinate (x, y).
     Supports left/right/middle/x1/x2 buttons, click count 1-3, optional modifier chords
     (e.g. modifiers=['shift'] or ['ctrl'] for range/multi-select), and independent
     action='click' | 'down' | 'up' | 'move'.
+    When `window_id` is omitted and `ensure_active=True` (default), automatically activates an
+    inactive normal top-level window under `(x, y)` before clicking (excluding popups/menus/shell)
+    so Qt/Fluent/Electron apps never swallow the first click.
     """
     with lock:
         _require_desktop()
         if window_id is not None:
             _window(window_id, auto_restore=True)
         if action == "click" and not modifiers and button in ("left", "right", "middle"):
-            return _point_click(window_id, x, y, button, count)
+            return _point_click(window_id, x, y, button, count, ensure_active=ensure_active)
 
+        activated_wid: str | None = None
         if window_id is not None:
             _ensure_foreground(window_id)
             if action in ("click", "down"):
                 desktop.require_point(window_id, x, y, allow_same_process_popup=True)
+        elif action in ("click", "down"):
+            excl = gui_overlay.own_overlay_hwnds()
+            if ensure_active:
+                act_info = desktop.activate_window_under_point(int(x), int(y), exclude_hwnds=excl)
+                if act_info.get("window_id"):
+                    gui_overlay.register_task_window(act_info["window_id"])
+                if act_info.get("activated"):
+                    activated_wid = act_info.get("window_id")
+                    gui_overlay.interruptible_sleep(0.06)
+            else:
+                wid_pt = desktop.top_window_id_at_point(int(x), int(y), exclude_hwnds=excl)
+                if wid_pt:
+                    gui_overlay.register_task_window(wid_pt)
         if action == "move":
             if gui_overlay.is_smooth_cursor():
                 win32_input.mouse_glide_to(int(x), int(y), duration_ms=200, settle_ms=0, cancel_check=gui_overlay.check_cancelled)
@@ -1886,15 +2051,21 @@ def gui_mouse_click(
             if gui_overlay.is_smooth_cursor():
                 win32_input.mouse_glide_to(int(x), int(y), duration_ms=200, settle_ms=200, cancel_check=gui_overlay.check_cancelled)
             gui_overlay.show_click_ripple(int(x), int(y), button=button)
-            return win32_input.mouse_down(x, y, button=button, modifiers=modifiers)
+            res_d = win32_input.mouse_down(x, y, button=button, modifiers=modifiers)
+            if activated_wid and isinstance(res_d, dict):
+                res_d["activated_window_id"] = activated_wid
+            return res_d
         if action == "up":
             return win32_input.mouse_up(x, y, button=button, modifiers=modifiers)
         if gui_overlay.is_smooth_cursor():
             win32_input.mouse_glide_to(int(x), int(y), duration_ms=200, settle_ms=200, cancel_check=gui_overlay.check_cancelled)
         gui_overlay.show_click_ripple(int(x), int(y), button=button)
-        return win32_input.mouse_click(
+        res_c = win32_input.mouse_click(
             x, y, button=button, count=count, modifiers=modifiers, cancel_check=gui_overlay.check_cancelled
         )
+        if activated_wid and isinstance(res_c, dict):
+            res_c["activated_window_id"] = activated_wid
+        return res_c
 
 
 @mcp.tool(annotations=WRITE)
@@ -2179,6 +2350,7 @@ def _gui_wait_impl(
                             "query": query_str,
                             "match_count": len(matches),
                             "match": matches[0],
+                            "matches": matches,
                             "screen_center": matches[0].get("screen_center"),
                             "screen_bounds": matches[0].get("screen_bounds"),
                             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
@@ -2867,38 +3039,44 @@ def gui_batch(
     restore_clipboard: bool = True,
     screenshot_after: bool = False,
     screenshot_window_id: str | None = None,
+    screenshot_scope: ScreenshotScope = "auto",
     screenshot_max_width: int | None = 1440,
     screenshot_grid: bool = False,
     task: str | None = None,
     restore_focus: bool | None = None,
     keep_session: bool = False,
+    suspend_task: bool = False,
+    handoff_mode: HandoffMode = "external",
     end_task: bool = False,
 ) -> list:
     """
     Execute 1-25 sequential GUI actions in a single MCP call (3-5x faster), optionally returning inline JPEG screenshots!
 
     Key power features:
-    - Continuous multi-turn Task Session (zero HUD flicker): pass a concise macro `task` title (e.g. `"新建 GitHub 仓库"`)
-      and `keep_session=True` on intermediate turns so the floating HUD pill, edge aura, Esc hook, and original window
-      stay rock-steady while the LLM inspects screenshots and plans the next step (auto-protected by a 30s safety watchdog).
-      Pass `end_task=True` on the final turn (or call `gui_control(action='end_task')`) to fade out cleanly in ~350ms and
-      restore focus once.
-    - Smart auto focus restore: remembers the user's pre-automation window and returns focus automatically once idle/ended
-      (pass `restore_focus=True` to restore immediately at batch end, or `restore_focus=False` to stay in the target app).
-    - Inline screenshot step OR trailing capture: include `{"action": "screenshot", "window_id": "...", "max_width": 1440, "grid": true}`
-      anywhere in `steps`, OR pass `screenshot_after=True` to automatically inspect the result in the same turn!
-    - Smart conditional waits (no blind delay_ms): `{"action": "wait", "title_changed": true, "window_id": "..."}` (auto-tracks pre-batch title!),
-      `{"action": "wait", "dialog_appear": true, "window_id": "..."}` (file pickers/modals),
-      `{"action": "wait", "element_appear": true, "name": "重新加载", "window_id": "..."}` (or `element_gone=True`, `title_contains="..."`).
+    - Continuous multi-turn Big Task Session (zero HUD flicker & smart dual-slot focus return):
+      pass a concise macro `task` title (e.g. `"新建 GitHub 仓库"`), `keep_session=True` on intermediate turns,
+      `suspend_task=True` (with `handoff_mode='external'|'user_assist'`) when yielding the desktop to long external
+      programs/games/installers or user login/CAPTCHA (hides HUD, unhooks Esc, tracks real user window switches during the gap),
+      and `end_task=True` on the final turn (or `gui_control(action='end_task')`) to fade out cleanly and restore focus once.
+    - Smart auto focus restore: remembers dual-slot origin windows (`initial_origin` + `current_origin`) and returns cleanly
+      once idle/ended (pass `restore_focus=True` to restore immediately at batch end, or `restore_focus=False` to stay).
+    - Native OCR wait+click chaining inside steps: `{"action": "ocr_click", "query": "保存"}` or
+      `{"action": "wait_ocr_click", "query": "开始校准", "timeout_ms": 10000, "offset_x": 0, "offset_y": 0}`
+      (supports `window_id`, `screen`, `region`, `lang`, `index`, `button`, `count`, `modifiers`, `ensure_active`).
+    - Inline screenshot step OR trailing capture (`screenshot_after=True`): with `screenshot_scope='auto'` (default),
+      auto-crops cleanly to the operated window (`screenshot_window_id` > `last_window_id` > `last_interacted_window_id`)
+      using fast GDI BitBlt when foreground + crisp 4-edge full-screen physical coordinate rulers (`screenshot_grid=True`).
+      Pass `screenshot_scope='screen'` for full-monitor capture.
+    - Smart conditional waits (no blind delay_ms): `{"action": "wait", "title_changed": true, "window_id": "..."}`,
+      `{"action": "wait", "dialog_appear": true, "window_id": "..."}`,
+      `{"action": "wait", "element_appear": true, "name": "重新加载", "window_id": "..."}`, `ocr_appear`/`ocr_gone`, `visual_changed`/`visual_stable`.
     - Merged clipboard backup/restore: when a batch contains 2+ `smart_input` steps, backs up the clipboard ONCE before the batch
       and restores ONCE after (skipping per-step overhead; preserves user copies if `restore_clipboard=False` or a step runs `ctrl+c`).
     - Direct auto-locators on element actions (`click`, `check`, `hover`, `select`, `expand`, `collapse`, `scroll_to`, `clear`, `smart_input`, `get`):
       omit `ref` and pass `window_id` + `name`/`role`/`native_id`/`exact`/`match_index`.
-    - Focused `smart_input`: omit `ref`, `(x, y)`, and locators to paste straight into the active caret.
     - Flattened clipboard & system actions (no `sub_action` needed):
       `clipboard_get`, `clipboard_get_text`, `clipboard_set_text`, `clipboard_set_image`, `clipboard_set_files`, `clipboard_clear`,
       `open_surface`, `list_notifications`, `dismiss_notification`, `dismiss_all_notifications`, `notification_action`, `extract_text`.
-      (Nested `action: "clipboard"` / `"system"` also accepts `sub_action` / `clipboard_action` / `system_action` / `op`.)
     """
     if not steps or len(steps) > 25:
         raise ValueError("Provide between 1 and 25 steps for gui_batch.")
@@ -2922,7 +3100,10 @@ def gui_batch(
     cancelled_payload: dict[str, Any] | None = None
     step_action_names: list[str] = []
     focus_restored_immediate: bool | None = None
+    focus_restore_reason: str | None = None
+    restored_window_id: str | None = None
     session_ended_flag: bool | None = None
+    task_suspended_flag: bool | None = None
 
     CLIPBOARD_FLAT = {
         "clipboard_get": "get",
@@ -2965,6 +3146,7 @@ def gui_batch(
     batch_clip_restored: bool | None = None
     user_mutated_clipboard = False
     last_window_id: str | None = None
+    last_interacted_window_id: str | None = None
     baseline_titles: dict[str, str] = {}
     baseline_top_ids: set[str] = set()
     _LOCATOR_KEYS = ("name", "role", "native_id", "description", "target_text")
@@ -3037,7 +3219,12 @@ def gui_batch(
         }
         only_window_open = bool(declared_actions) and all(a in _KEEP_OPEN_ACTIONS for a in declared_actions)
         suppress_batch_restore = (restore_focus is False) or (
-            restore_focus is None and only_window_open and (not keep_session) and (not gui_overlay.is_session_active())
+            restore_focus is None
+            and only_window_open
+            and (not keep_session)
+            and (not suspend_task)
+            and (not gui_overlay.is_session_active())
+            and (not gui_overlay.is_big_task_active())
         )
 
         _batch_op = None
@@ -3051,7 +3238,7 @@ def gui_batch(
                 task=task,
                 app_hint=batch_app_hint or None,
                 suppress_focus_restore=suppress_batch_restore,
-                keep_session=bool(keep_session and not end_task),
+                keep_session=bool((keep_session or suspend_task) and not end_task),
             )
             _batch_op.__enter__()
             for idx, raw_step in enumerate(steps):
@@ -3093,6 +3280,7 @@ def gui_batch(
                 step_wid = step.get("window_id") or step.get("paste_window_id")
                 if isinstance(step_wid, str) and step_wid.startswith("w-"):
                     last_window_id = step_wid
+                    gui_overlay.register_task_window(step_wid)
                 located = None
                 try:
                     if act == "click":
@@ -3136,12 +3324,154 @@ def gui_batch(
                         res = gui_press(action="up", **step)
                     elif act == "mouse_click":
                         res = gui_mouse_click(**step)
+                        if isinstance(res, dict):
+                            pt_wid = res.get("activated_window_id") or step.get("window_id")
+                            if not pt_wid and step.get("x") is not None and step.get("y") is not None:
+                                pt_wid = desktop.top_window_id_at_point(
+                                    int(step["x"]), int(step["y"]), exclude_hwnds=gui_overlay.own_overlay_hwnds()
+                                )
+                            if isinstance(pt_wid, str) and pt_wid.startswith("w-"):
+                                last_interacted_window_id = pt_wid
+                                gui_overlay.register_task_window(pt_wid)
                     elif act == "mouse_down":
                         res = gui_mouse_click(action="down", **step)
+                        if isinstance(res, dict):
+                            pt_wid = res.get("activated_window_id") or step.get("window_id")
+                            if not pt_wid and step.get("x") is not None and step.get("y") is not None:
+                                pt_wid = desktop.top_window_id_at_point(
+                                    int(step["x"]), int(step["y"]), exclude_hwnds=gui_overlay.own_overlay_hwnds()
+                                )
+                            if isinstance(pt_wid, str) and pt_wid.startswith("w-"):
+                                last_interacted_window_id = pt_wid
+                                gui_overlay.register_task_window(pt_wid)
                     elif act == "mouse_up":
                         res = gui_mouse_click(action="up", **step)
                     elif act == "mouse_move":
                         res = gui_mouse_click(action="move", **step)
+                    elif act in ("ocr_click", "wait_ocr_click"):
+                        q_ocr = str(step.get("query") or step.get("text") or "").strip()
+                        if not q_ocr:
+                            raise ValueError(f"{act} requires a non-empty 'query' string.")
+                        use_scr_ocr = bool(step.get("screen", False))
+                        ocr_wid = None if use_scr_ocr else (step.get("window_id") or (None if step.get("region") else last_window_id))
+                        if ocr_wid is None:
+                            use_scr_ocr = True
+                        ocr_lang = step.get("lang", "both")
+                        ocr_reg = step.get("region")
+                        ocr_mon = int(step.get("monitor_index", 0) or 0)
+                        ocr_idx = int(step.get("index", 0) or 0)
+                        default_tmo = 10000 if act == "wait_ocr_click" else 0
+                        ocr_tmo = int(step.get("timeout_ms", default_tmo) or 0)
+                        ocr_btn = step.get("button", "left")
+                        ocr_cnt = int(step.get("count", 1) or 1)
+                        ocr_mods = step.get("modifiers")
+                        off_x = int(step.get("offset_x", 0) or 0)
+                        off_y = int(step.get("offset_y", 0) or 0)
+                        ocr_ens = bool(step.get("ensure_active", True))
+                        wait_ms_taken = None
+                        if ocr_tmo > 0:
+                            w_res = _gui_wait_impl(
+                                ocr_appear=q_ocr,
+                                window_id=None if use_scr_ocr else ocr_wid,
+                                timeout_ms=ocr_tmo,
+                                lang=ocr_lang,
+                                region=ocr_reg,
+                                monitor_index=ocr_mon,
+                            )
+                            if not w_res.get("ok"):
+                                res = w_res
+                            else:
+                                wait_ms_taken = w_res.get("elapsed_ms")
+                                ocr_matches = w_res.get("matches") or ([w_res["match"]] if w_res.get("match") else [])
+                                if not 0 <= ocr_idx < len(ocr_matches):
+                                    res = {
+                                        "ok": False,
+                                        "query": q_ocr,
+                                        "match_count": len(ocr_matches),
+                                        "error": f"OCR match index {ocr_idx} out of range (found {len(ocr_matches)} match(es)).",
+                                    }
+                                else:
+                                    chosen_m = ocr_matches[ocr_idx]
+                                    cx = int(chosen_m["screen_center"][0]) + off_x
+                                    cy = int(chosen_m["screen_center"][1]) + off_y
+                                    click_res = gui_mouse_click(
+                                        x=cx,
+                                        y=cy,
+                                        window_id=None if use_scr_ocr else ocr_wid,
+                                        button=ocr_btn,
+                                        count=ocr_cnt,
+                                        modifiers=ocr_mods,
+                                        action="click",
+                                        ensure_active=ocr_ens,
+                                    )
+                                    pt_wid = (click_res.get("activated_window_id") if isinstance(click_res, dict) else None) or ocr_wid
+                                    if not pt_wid:
+                                        pt_wid = desktop.top_window_id_at_point(cx, cy, exclude_hwnds=gui_overlay.own_overlay_hwnds())
+                                    if isinstance(pt_wid, str) and pt_wid.startswith("w-"):
+                                        last_interacted_window_id = pt_wid
+                                        gui_overlay.register_task_window(pt_wid)
+                                    res = {
+                                        "ok": bool(click_res.get("ok", True)) if isinstance(click_res, dict) else True,
+                                        "query": q_ocr,
+                                        "match": chosen_m,
+                                        "match_count": len(ocr_matches),
+                                        "clicked_xy": [cx, cy],
+                                        "wait_elapsed_ms": wait_ms_taken,
+                                        "click_result": click_res,
+                                    }
+                        else:
+                            f_res = gui_ocr_find(
+                                query=q_ocr,
+                                window_id=None if use_scr_ocr else ocr_wid,
+                                lang=ocr_lang,
+                                click=False,
+                                screen=use_scr_ocr,
+                                region=ocr_reg,
+                                monitor_index=ocr_mon,
+                            )
+                            if not f_res.get("ok"):
+                                res = f_res
+                            else:
+                                ocr_matches = f_res.get("matches") or []
+                                if not 0 <= ocr_idx < len(ocr_matches):
+                                    res = {
+                                        "ok": False,
+                                        "query": q_ocr,
+                                        "match_count": len(ocr_matches),
+                                        "error": (
+                                            f"No OCR match found for {q_ocr!r}."
+                                            if not ocr_matches
+                                            else f"OCR match index {ocr_idx} out of range (found {len(ocr_matches)} match(es))."
+                                        ),
+                                    }
+                                else:
+                                    chosen_m = ocr_matches[ocr_idx]
+                                    cx = int(chosen_m["screen_center"][0]) + off_x
+                                    cy = int(chosen_m["screen_center"][1]) + off_y
+                                    click_res = gui_mouse_click(
+                                        x=cx,
+                                        y=cy,
+                                        window_id=None if use_scr_ocr else ocr_wid,
+                                        button=ocr_btn,
+                                        count=ocr_cnt,
+                                        modifiers=ocr_mods,
+                                        action="click",
+                                        ensure_active=ocr_ens,
+                                    )
+                                    pt_wid = (click_res.get("activated_window_id") if isinstance(click_res, dict) else None) or ocr_wid
+                                    if not pt_wid:
+                                        pt_wid = desktop.top_window_id_at_point(cx, cy, exclude_hwnds=gui_overlay.own_overlay_hwnds())
+                                    if isinstance(pt_wid, str) and pt_wid.startswith("w-"):
+                                        last_interacted_window_id = pt_wid
+                                        gui_overlay.register_task_window(pt_wid)
+                                    res = {
+                                        "ok": bool(click_res.get("ok", True)) if isinstance(click_res, dict) else True,
+                                        "query": q_ocr,
+                                        "match": chosen_m,
+                                        "match_count": len(ocr_matches),
+                                        "clicked_xy": [cx, cy],
+                                        "click_result": click_res,
+                                    }
                     elif act == "scroll":
                         res = gui_scroll(**step)
                     elif act == "drag":
@@ -3219,17 +3549,43 @@ def gui_batch(
                         if "window_id" not in step and not step.get("screen") and last_window_id:
                             step["window_id"] = last_window_id
                         res = gui_find_image(**step)
+                        if step.get("click") and isinstance(res, dict) and res.get("ok"):
+                            cr = res.get("click_result") or {}
+                            pt_wid = (cr.get("activated_window_id") if isinstance(cr, dict) else None) or step.get("window_id")
+                            if not pt_wid:
+                                ms = res.get("matches") or []
+                                c_idx = int(step.get("index", 0) or 0)
+                                if 0 <= c_idx < len(ms) and ms[c_idx].get("screen_center"):
+                                    mx_c, my_c = ms[c_idx]["screen_center"]
+                                    pt_wid = desktop.top_window_id_at_point(
+                                        int(mx_c), int(my_c), exclude_hwnds=gui_overlay.own_overlay_hwnds()
+                                    )
+                            if isinstance(pt_wid, str) and pt_wid.startswith("w-"):
+                                last_interacted_window_id = pt_wid
+                                gui_overlay.register_task_window(pt_wid)
                     elif act == "ocr_find":
                         if "window_id" not in step and not step.get("screen") and last_window_id:
                             step["window_id"] = last_window_id
                         res = gui_ocr_find(**step)
+                        if step.get("click") and isinstance(res, dict) and res.get("ok"):
+                            cr = res.get("click_result") or {}
+                            pt_wid = (cr.get("activated_window_id") if isinstance(cr, dict) else None) or step.get("window_id")
+                            if not pt_wid:
+                                ms = res.get("matches") or []
+                                c_idx = int(step.get("index", 0) or 0)
+                                if 0 <= c_idx < len(ms) and ms[c_idx].get("screen_center"):
+                                    mx_c, my_c = ms[c_idx]["screen_center"]
+                                    pt_wid = desktop.top_window_id_at_point(int(mx_c), int(my_c), exclude_hwnds=gui_overlay.own_overlay_hwnds())
+                            if isinstance(pt_wid, str) and pt_wid.startswith("w-"):
+                                last_interacted_window_id = pt_wid
+                                gui_overlay.register_task_window(pt_wid)
                     elif act == "inspect_point":
                         res = gui_inspect_point(**step)
                     elif act == "extract_text":
                         res = gui_extract_text(**step)
                     elif act == "screenshot":
-                        if "window_id" not in step and not step.get("screen") and last_window_id:
-                            step["window_id"] = last_window_id
+                        if "window_id" not in step and not step.get("screen") and (last_window_id or last_interacted_window_id):
+                            step["window_id"] = last_window_id or last_interacted_window_id
                         if "max_width" not in step and not step.get("region") and step.get("zoom", 1.0) == 1.0:
                             step["max_width"] = 1440
                         meta, jpeg_bytes = _capture_screenshot_bytes(**step)
@@ -3286,7 +3642,14 @@ def gui_batch(
         screenshot_after_meta = None
         if screenshot_after and cancelled_payload is None:
             try:
-                shot_wid = screenshot_window_id or last_window_id
+                if screenshot_scope == "screen":
+                    shot_wid = None
+                else:
+                    shot_wid = screenshot_window_id or last_window_id or last_interacted_window_id
+                    if shot_wid is None and screenshot_scope == "window":
+                        fg_h = desktop.normalize_top_level_hwnd(desktop.foreground_window())
+                        if fg_h and not desktop.is_shell_or_transient_hwnd(fg_h, exclude_hwnds=gui_overlay.own_overlay_hwnds()):
+                            shot_wid = f"w-{fg_h}"
                 meta, jpeg_bytes = _capture_screenshot_bytes(
                     window_id=shot_wid,
                     screen=(shot_wid is None),
@@ -3301,9 +3664,15 @@ def gui_batch(
                 screenshot_after_meta = {"ok": False, "error": str(exc)}
 
         if end_task and cancelled_payload is None:
-            end_res = gui_overlay.end_task(restore_focus=restore_focus)
+            settle = 250 if gui_overlay.status().get("hud_enabled") else 0
+            end_res = gui_overlay.end_task(restore_focus=restore_focus, settle_ms=settle)
             session_ended_flag = True
             focus_restored_immediate = bool(end_res.get("focus_restored"))
+            focus_restore_reason = end_res.get("focus_restore_reason")
+            restored_window_id = end_res.get("restored_window_id")
+        elif suspend_task and cancelled_payload is None:
+            susp_res = gui_overlay.suspend_task(task=task, handoff_mode=handoff_mode)
+            task_suspended_flag = bool(susp_res.get("task_suspended", True))
         elif restore_focus is True and cancelled_payload is None:
             focus_restored_immediate = gui_overlay.restore_origin_focus_now()
         elif restore_focus is False:
@@ -3311,7 +3680,7 @@ def gui_batch(
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
     if prev_audit_depth == 0:
-        end_wid = last_window_id or first_wid
+        end_wid = last_window_id or last_interacted_window_id or first_wid
         a_name, w_title, _ = _resolve_window_meta(end_wid, batch_app_name)
         acts_brief = ",".join(step_action_names[:8]) + ("…" if len(step_action_names) > 8 else "")
         err_code = (
@@ -3340,8 +3709,15 @@ def gui_batch(
     }
     if session_ended_flag is not None:
         summary["session_ended"] = session_ended_flag
+    if task_suspended_flag is not None:
+        summary["task_suspended"] = task_suspended_flag
+        summary["handoff_mode"] = handoff_mode
     if focus_restored_immediate is not None:
         summary["focus_restored"] = focus_restored_immediate
+    if focus_restore_reason is not None:
+        summary["focus_restore_reason"] = focus_restore_reason
+    if restored_window_id is not None:
+        summary["restored_window_id"] = restored_window_id
     if cancelled_payload is not None:
         for k in ("error_code", "user_interrupted", "paused", "do_not_retry", "reason", "error", "message"):
             if k in cancelled_payload:

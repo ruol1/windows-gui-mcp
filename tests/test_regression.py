@@ -1425,6 +1425,402 @@ class TestGroup8V22UXUpgrades(unittest.TestCase):
                     os.environ["PLUGIN_DATA"] = orig_pd
 
 
+class TestGroup9V23FocusReturnAndOptimizations(unittest.TestCase):
+    """Dual-slot focus return, suspend_task gap tracking, OCR batch click, click guard, child-tree launch & fast focus."""
+
+    def setUp(self):
+        self._tmp_home = tempfile.TemporaryDirectory(prefix="agy_gui_test_v23_")
+        self._orig_home = os.environ.get("AGENT_DESKTOP_HOME")
+        os.environ["AGENT_DESKTOP_HOME"] = self._tmp_home.name
+        gui_overlay.shutdown()
+        gui_overlay.resume(force=True)
+        gui_overlay.end_task(restore_focus=False)
+        gui_overlay.configure(
+            hud_enabled=True,
+            border_enabled=True,
+            click_ripple=True,
+            smooth_cursor=True,
+            restore_focus=True,
+            cancel_mode="esc",
+            mouse_override=False,
+            idle_hide_ms=500,
+            session_watchdog_s=30.0,
+            orphan_listener_timeout_s=1800.0,
+            cancel_window_s=6.0,
+            resume_cooldown_s=1.5,
+            persist=False,
+        )
+
+    def tearDown(self):
+        gui_overlay.register_focus_restorer(None)
+        gui_overlay.end_task(restore_focus=False)
+        gui_overlay.resume(force=True)
+        gui_overlay.shutdown()
+        if self._orig_home is None:
+            os.environ.pop("AGENT_DESKTOP_HOME", None)
+        else:
+            os.environ["AGENT_DESKTOP_HOME"] = self._orig_home
+        self._tmp_home.cleanup()
+
+    def test_dual_slot_suspend_program_popup_vs_real_user_switch(self):
+        from unittest import mock
+
+        restored: list[int] = []
+        gui_overlay.register_focus_restorer(lambda hwnd: restored.append(hwnd) or True)
+        fg_state = {"hwnd": 55555}
+        tick_state = {"sys": 50000, "now": 50000}
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(gui_overlay.user32, "GetForegroundWindow", side_effect=lambda: fg_state["hwnd"]), \
+            mock.patch.object(gui_overlay.user32, "IsWindow", return_value=1), \
+            mock.patch.object(gui_overlay.user32, "IsWindowVisible", return_value=1), \
+            mock.patch.object(gui_overlay.user32, "IsIconic", return_value=0), \
+            mock.patch.object(win32_input, "get_system_last_input_tick", side_effect=lambda: tick_state["sys"]), \
+            mock.patch.object(win32_input, "get_tick_count", side_effect=lambda: tick_state["now"]), \
+            mock.patch.object(win32_input, "_LAST_AI_INPUT_TICK", 0):
+
+            # Turn 1: launch/operate and suspend into external wait gap (baseline sys_tick=50000)
+            r1 = mcp_server.gui_batch(
+                task="运行外部程序校准",
+                suspend_task=True,
+                handoff_mode="external",
+                steps=[{"action": "wait", "ms": 15}],
+            )
+            o1 = json.loads(r1[0].text)
+            self.assertTrue(o1["ok"] and o1.get("task_suspended"))
+            self.assertEqual(o1.get("handoff_mode"), "external")
+            self.assertEqual(restored, [], "suspend_task must NOT yank focus away")
+            st_susp = gui_overlay.status()
+            self.assertTrue(st_susp["big_task_active"])
+            self.assertTrue(st_susp["task_suspended"])
+            self.assertEqual(st_susp["initial_origin"]["window_id"], "w-55555")
+            self.assertEqual(st_susp["current_origin"]["window_id"], "w-55555")
+            self.assertTrue(gui_overlay.focus_session_path().is_file())
+
+            # Wait past fade-out -> HUD hidden, Esc unhooked, gap listener armed
+            time.sleep(0.45)
+            st_gap = gui_overlay.status()
+            self.assertFalse(st_gap["hud_visible"], f"HUD stayed visible during suspend: {st_gap}")
+            self.assertFalse(st_gap["hooks_armed"], f"Esc stayed armed during suspend: {st_gap}")
+            self.assertTrue(st_gap["gap_listener_armed"], f"Gap foreground listener not armed: {st_gap}")
+
+            # Program-driven popup (NO new real physical input: sys still 50000) must NOT overwrite current_origin
+            fg_state["hwnd"] = 77777
+            tick_state["now"] = 50300
+            updated_prog = gui_overlay.on_gap_foreground_event(77777, _force_real_input=None)
+            self.assertFalse(updated_prog)
+            self.assertEqual(gui_overlay.status()["current_origin"]["window_id"], "w-55555")
+
+            # Real user manually switches to window 88888 during the gap (sys=60000, now=60050) -> current_origin updates!
+            fg_state["hwnd"] = 88888
+            tick_state["sys"] = 60000
+            tick_state["now"] = 60050
+            updated_user = gui_overlay.on_gap_foreground_event(88888, _force_real_input=None)
+            self.assertTrue(updated_user)
+            st_upd = gui_overlay.status()
+            self.assertEqual(st_upd["initial_origin"]["window_id"], "w-55555")
+            self.assertEqual(st_upd["current_origin"]["window_id"], "w-88888")
+
+            # Program popup arriving 400ms AFTER user's switch with NO new user input (sys still 60000)
+            # must NOT overwrite current_origin!
+            fg_state["hwnd"] = 77777
+            tick_state["now"] = 60400
+            self.assertFalse(gui_overlay.on_gap_foreground_event(77777, _force_real_input=None))
+            self.assertEqual(gui_overlay.status()["current_origin"]["window_id"], "w-88888")
+
+            # AI resumes final step & ends big task (now=62000, >800ms since user's 60000 click) -> restores 88888!
+            tick_state["now"] = 62000
+            r2 = mcp_server.gui_batch(
+                end_task=True,
+                steps=[{"action": "wait", "ms": 15}],
+            )
+            o2 = json.loads(r2[0].text)
+            self.assertTrue(o2["ok"] and o2.get("session_ended") and o2.get("focus_restored"))
+            self.assertEqual(o2.get("focus_restore_reason"), "current_origin")
+            self.assertEqual(o2.get("restored_window_id"), "w-88888")
+            self.assertEqual(restored, [88888])
+            self.assertFalse(gui_overlay.focus_session_path().is_file())
+
+    def test_return_priority_closed_fallback_minimized_and_anti_collision(self):
+        from unittest import mock
+
+        restored: list[int] = []
+        gui_overlay.register_focus_restorer(lambda hwnd: restored.append(hwnd) or True)
+        fg_state = {"hwnd": 55555}
+        alive = {55555: True, 88888: True, 77777: True}
+        iconic = {55555: False, 88888: False, 77777: False}
+
+        with mock.patch.object(gui_overlay.user32, "GetForegroundWindow", side_effect=lambda: fg_state["hwnd"]), \
+            mock.patch.object(gui_overlay.user32, "IsWindow", side_effect=lambda h: 1 if alive.get(int(h), False) else 0), \
+            mock.patch.object(gui_overlay.user32, "IsWindowVisible", side_effect=lambda h: 1 if alive.get(int(h), False) else 0), \
+            mock.patch.object(gui_overlay.user32, "IsIconic", side_effect=lambda h: 1 if iconic.get(int(h), False) else 0):
+
+            # Case A: current_origin closed -> fall back cleanly to initial_origin (55555)
+            with mock.patch.object(win32_input, "ms_since_last_real_user_input", return_value=None):
+                gui_overlay.start_task(task="Fallback 测试")
+                gui_overlay.suspend_task(handoff_mode="external")
+                gui_overlay.on_gap_foreground_event(88888, _force_real_input=True)
+                alive[88888] = False
+                fg_state["hwnd"] = 77777
+                res_a = mcp_server.gui_control(action="end_task")
+                self.assertTrue(res_a["focus_restored"])
+                self.assertEqual(res_a["focus_restore_reason"], "fallback_initial_origin")
+                self.assertEqual(restored, [55555])
+
+            # Case B: current_origin minimized by user -> respect user, do NOT pop up or fall back!
+            restored.clear()
+            alive[88888] = True
+            iconic[88888] = True
+            fg_state["hwnd"] = 55555
+            with mock.patch.object(win32_input, "ms_since_last_real_user_input", return_value=None):
+                gui_overlay.start_task(task="Minimized 测试")
+                gui_overlay.suspend_task(handoff_mode="external")
+                iconic[88888] = False
+                gui_overlay.on_gap_foreground_event(88888, _force_real_input=True)
+                iconic[88888] = True
+                fg_state["hwnd"] = 77777
+                res_b = mcp_server.gui_control(action="end_task")
+                self.assertFalse(res_b["focus_restored"])
+                self.assertEqual(res_b["focus_restore_reason"], "user_minimized")
+                self.assertEqual(restored, [])
+
+            # Case C: current_origin already foreground -> no-op
+            restored.clear()
+            iconic[88888] = False
+            fg_state["hwnd"] = 55555
+            with mock.patch.object(win32_input, "ms_since_last_real_user_input", return_value=None):
+                gui_overlay.start_task(task="AlreadyFG 测试")
+                res_c = mcp_server.gui_control(action="end_task")
+                self.assertFalse(res_c["focus_restored"])
+                self.assertEqual(res_c["focus_restore_reason"], "already_foreground")
+                self.assertEqual(restored, [])
+
+            # Case D: Pre-return anti-collision -> user actively typing (<800ms) yields focus restore
+            restored.clear()
+            fg_state["hwnd"] = 55555
+            gui_overlay.start_task(task="AntiCollision 测试")
+            fg_state["hwnd"] = 77777
+            with mock.patch.object(win32_input, "ms_since_last_real_user_input", return_value=220):
+                res_d = mcp_server.gui_control(action="end_task")
+                self.assertFalse(res_d["focus_restored"])
+                self.assertEqual(res_d["focus_restore_reason"], "user_actively_typing")
+                self.assertEqual(restored, [])
+
+    def test_handoff_mode_user_assist_ignores_task_window_clicks(self):
+        from unittest import mock
+
+        restored: list[int] = []
+        gui_overlay.register_focus_restorer(lambda hwnd: restored.append(hwnd) or True)
+        fg_state = {"hwnd": 55555}
+        with mock.patch.object(gui_overlay.user32, "GetForegroundWindow", side_effect=lambda: fg_state["hwnd"]), \
+            mock.patch.object(gui_overlay.user32, "IsWindow", return_value=1), \
+            mock.patch.object(gui_overlay.user32, "IsWindowVisible", return_value=1), \
+            mock.patch.object(gui_overlay.user32, "IsIconic", return_value=0), \
+            mock.patch.object(win32_input, "ms_since_last_real_user_input", return_value=None):
+
+            gui_overlay.start_task(task="等待用户登录")
+            gui_overlay.register_task_window("w-77777")
+            mcp_server.gui_control(action="suspend_task", handoff_mode="user_assist")
+
+            # Clicking the registered AI task window during user_assist must NOT overwrite origin
+            self.assertFalse(gui_overlay.on_gap_foreground_event(77777, _force_real_input=True))
+            self.assertEqual(gui_overlay.status()["current_origin"]["window_id"], "w-55555")
+
+            # Switching to an unrelated window (e.g., notes/chat) DOES update current_origin
+            self.assertTrue(gui_overlay.on_gap_foreground_event(99999, _force_real_input=True))
+            self.assertEqual(gui_overlay.status()["current_origin"]["window_id"], "w-99999")
+
+            fg_state["hwnd"] = 77777
+            res = mcp_server.gui_control(action="end_task")
+            self.assertTrue(res["focus_restored"])
+            self.assertEqual(restored, [99999])
+
+    def test_snapshot_persistence_reboot_invalidation_hot_reload_and_orphan_timeout(self):
+        from unittest import mock
+
+        with mock.patch.object(gui_overlay.user32, "GetForegroundWindow", return_value=55555), \
+            mock.patch.object(gui_overlay.user32, "IsWindow", return_value=1), \
+            mock.patch.object(gui_overlay.user32, "IsWindowVisible", return_value=1), \
+            mock.patch.object(gui_overlay.user32, "IsIconic", return_value=0):
+
+            gui_overlay.start_task(task="热重载保持测试")
+            gui_overlay.suspend_task(handoff_mode="external")
+            gui_overlay.on_gap_foreground_event(88888, _force_real_input=True)
+
+            # Export -> fresh manager -> import preserves dual-slot archive cleanly (gui_recover hot-reload)
+            exported = gui_overlay.export_session_state()
+            self.assertTrue(exported["big_task_active"])
+            fresh = gui_overlay.SafetyOverlayManager()
+            try:
+                self.assertTrue(fresh.import_session_state(exported))
+                st_f = fresh.status()
+                self.assertTrue(st_f["big_task_active"] and st_f["task_suspended"])
+                self.assertEqual(st_f["initial_origin"]["window_id"], "w-55555")
+                self.assertEqual(st_f["current_origin"]["window_id"], "w-88888")
+            finally:
+                fresh.shutdown()
+
+            # Reboot invalidation: snapshot from previous boot epoch must be discarded automatically
+            snap_path = gui_overlay.focus_session_path()
+            self.assertTrue(snap_path.is_file())
+            stale_data = json.loads(snap_path.read_text(encoding="utf-8"))
+            stale_data["boot_epoch"] = 1000.0
+            snap_path.write_text(json.dumps(stale_data), encoding="utf-8")
+            after_reboot = gui_overlay.SafetyOverlayManager()
+            try:
+                self.assertFalse(after_reboot.is_big_task_active())
+                self.assertFalse(snap_path.is_file(), "Stale pre-reboot snapshot should be removed")
+            finally:
+                after_reboot.shutdown()
+
+            # Orphan listener timeout: heartbeat keeps alive; total silence detaches cleanly without focus steal
+            restored: list[int] = []
+            gui_overlay.register_focus_restorer(lambda hwnd: restored.append(hwnd) or True)
+            gui_overlay.configure(orphan_listener_timeout_s=1.0, persist=False)
+            gui_overlay.start_task(task="孤儿监听清理测试")
+            gui_overlay.suspend_task(handoff_mode="external")
+            time.sleep(0.55)
+            gui_overlay.heartbeat()  # read-only heartbeat extends lifetime
+            time.sleep(0.55)
+            self.assertTrue(gui_overlay.is_big_task_active(), "heartbeat must keep suspended big task alive")
+            time.sleep(1.15)  # now exceed 1.0s silence -> orphan cleanup detaches cleanly
+            st_clean = gui_overlay.status()
+            self.assertFalse(st_clean["big_task_active"], f"Orphan timeout failed to clean up: {st_clean}")
+            self.assertFalse(st_clean["gap_listener_armed"])
+            self.assertEqual(restored, [], "Orphan cleanup must NOT yank focus unexpectedly")
+
+    def test_batch_ocr_click_wait_ocr_click_and_screenshot_scope(self):
+        from unittest import mock
+
+        clicked_calls: list[dict] = []
+        shot_calls: list[dict] = []
+
+        def fake_ocr_find(query, **kwargs):
+            return {
+                "ok": True,
+                "query": query,
+                "matches": [{"text": query, "screen_center": [400, 300], "screen_bounds": [360, 285, 80, 30]}],
+            }
+
+        def fake_wait_impl(**kwargs):
+            return {
+                "ok": True,
+                "condition": "ocr_appear",
+                "query": kwargs.get("ocr_appear"),
+                "match": {"text": kwargs.get("ocr_appear"), "screen_center": [500, 350]},
+                "matches": [{"text": kwargs.get("ocr_appear"), "screen_center": [500, 350]}],
+                "elapsed_ms": 42.0,
+            }
+
+        def fake_mouse_click(**kwargs):
+            clicked_calls.append(dict(kwargs))
+            return {"ok": True, "activated_window_id": "w-42424"}
+
+        def fake_capture_bytes(**kwargs):
+            shot_calls.append(dict(kwargs))
+            return {"ok": True, "capture_engine": "win32_gdi_window", "window_id": kwargs.get("window_id")}, b"\xff\xd8\xff\xd9"
+
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "gui_ocr_find", side_effect=fake_ocr_find), \
+            mock.patch.object(mcp_server, "_gui_wait_impl", side_effect=fake_wait_impl), \
+            mock.patch.object(mcp_server, "gui_mouse_click", side_effect=fake_mouse_click), \
+            mock.patch.object(mcp_server, "_capture_screenshot_bytes", side_effect=fake_capture_bytes):
+
+            # Auto screenshot_scope should infer w-42424 from ocr_click/wait_ocr_click!
+            r_auto = mcp_server.gui_batch(
+                steps=[
+                    {"action": "ocr_click", "query": "保存设置", "offset_x": 10, "offset_y": -5},
+                    {"action": "wait_ocr_click", "query": "开始测试", "timeout_ms": 5000},
+                ],
+                screenshot_after=True,
+                screenshot_grid=True,
+                screenshot_scope="auto",
+                restore_focus=False,
+            )
+            o_auto = json.loads(r_auto[0].text)
+            self.assertTrue(o_auto["ok"])
+            self.assertEqual(clicked_calls[0]["x"], 410)
+            self.assertEqual(clicked_calls[0]["y"], 295)
+            self.assertEqual(clicked_calls[1]["x"], 500)
+            self.assertEqual(clicked_calls[1]["y"], 350)
+            self.assertEqual(shot_calls[0]["window_id"], "w-42424")
+            self.assertFalse(shot_calls[0]["screen"])
+            self.assertTrue(shot_calls[0]["grid"])
+
+            # screenshot_scope="screen" must force full-screen capture
+            r_scr = mcp_server.gui_batch(
+                steps=[{"action": "ocr_click", "query": "继续"}],
+                screenshot_after=True,
+                screenshot_scope="screen",
+                restore_focus=False,
+            )
+            self.assertTrue(json.loads(r_scr[0].text)["ok"])
+            self.assertIsNone(shot_calls[1]["window_id"])
+            self.assertTrue(shot_calls[1]["screen"])
+
+    def test_click_activation_guard_child_tree_launch_fast_focus_and_input_ticks(self):
+        from unittest import mock
+
+        # 1. Click-target activation guard: activates inactive normal window, skips popup/shell
+        with mock.patch.object(desktop_scope, "window_from_point", return_value=2001), \
+            mock.patch.object(desktop_scope, "is_popup_or_menu_hwnd", return_value=False), \
+            mock.patch.object(desktop_scope, "normalize_top_level_hwnd", return_value=2000), \
+            mock.patch.object(desktop_scope, "is_shell_or_transient_hwnd", return_value=False), \
+            mock.patch.object(desktop_scope, "foreground_window", return_value=1000), \
+            mock.patch.object(desktop_scope, "force_focus_window", return_value=True) as mock_ff:
+            act = desktop_scope.activate_window_under_point(300, 300)
+            self.assertTrue(act["activated"])
+            self.assertEqual(act["window_id"], "w-2000")
+            mock_ff.assert_called_once_with("w-2000")
+
+        with mock.patch.object(desktop_scope, "window_from_point", return_value=3001), \
+            mock.patch.object(desktop_scope, "is_popup_or_menu_hwnd", return_value=True), \
+            mock.patch.object(desktop_scope, "force_focus_window") as mock_ff_popup:
+            act_pop = desktop_scope.activate_window_under_point(300, 300)
+            self.assertFalse(act_pop["activated"])
+            self.assertEqual(act_pop["reason"], "popup_or_menu")
+            mock_ff_popup.assert_not_called()
+
+        # 2. Child-process-tree discovery in gui_window_action(action="launch")
+        poll_calls = {"n": 0}
+
+        def fake_list_live(app=None):
+            poll_calls["n"] += 1
+            if app is None and poll_calls["n"] >= 4:
+                return True, [{"id": "w-90909", "pid": 4444, "app": "ChildApp", "title": "Child Window", "is_focused": True}], None
+            return True, [], None
+
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "_list_live_windows", side_effect=fake_list_live), \
+            mock.patch.object(mcp_server, "_launch_app_process", return_value=(3333, r"C:\Apps\Launcher.exe", "direct_exe")), \
+            mock.patch.object(desktop_scope, "descendant_pids", return_value={3333, 4444}):
+            launch_res = mcp_server.gui_window_action(action="launch", app=r"C:\Apps\Launcher.exe", wait_ms=2000)
+            self.assertTrue(launch_res["ok"])
+            self.assertEqual(launch_res["window_id"], "w-90909")
+            self.assertEqual(launch_res["child_pids"], [4444])
+
+        # 3. Fast focus without noisy nested failed driver_result
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "_window", return_value={"id": "w-77777", "pid": 123, "app": "Demo"}), \
+            mock.patch.object(desktop_scope, "foreground_window", return_value=11111), \
+            mock.patch.object(desktop_scope, "force_focus_window", return_value=True), \
+            mock.patch.object(mcp_server, "_driver") as mock_drv:
+            foc_res = mcp_server.gui_window_action(action="focus", window_id="w-77777")
+            self.assertTrue(foc_res["ok"])
+            self.assertEqual(foc_res["method"], "win32_force_focus")
+            self.assertNotIn("driver_result", foc_res)
+            mock_drv.assert_not_called()
+
+        # 4. AI-injected vs real physical user input differentiation
+        with mock.patch.object(win32_input, "get_tick_count", return_value=50000), \
+            mock.patch.object(win32_input, "get_system_last_input_tick", return_value=50010):
+            win32_input.mark_ai_input()
+            self.assertFalse(win32_input.has_real_user_input_since(49000, ai_grace_ms=120)[0])
+        with mock.patch.object(win32_input, "get_tick_count", return_value=50800), \
+            mock.patch.object(win32_input, "get_system_last_input_tick", return_value=50600):
+            self.assertTrue(win32_input.has_real_user_input_since(49000, ai_grace_ms=120)[0])
+            self.assertEqual(win32_input.ms_since_last_real_user_input(since_tick=49000, ai_grace_ms=120), 200)
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=2)

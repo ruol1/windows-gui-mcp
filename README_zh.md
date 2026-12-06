@@ -3,14 +3,14 @@
   <h1>Windows GUI Automation（Antigravity / MCP 插件）</h1>
   <p>
     <strong>27 工具混合架构 Windows 全桌面自动化引擎</strong><br />
-    Codex 级截屏隐形安全 HUD 与 Esc 急停 · 平滑光标与焦点归还 · 极简系统托盘 · 四层感知路由 · 常驻 Worker（6–45×）· 纯 PIL 图标匹配 · 可选零依赖 CDP
+    Codex 级截屏隐形安全 HUD 与 Esc 急停 · 双槽智能焦点归还与间隙切窗追踪 · 极简系统托盘 · 四层感知路由 · 常驻 Worker（6–45×）· 纯 PIL 图标匹配 · 可选零依赖 CDP
   </p>
   <p>
     <a href="README.md">English</a> | <strong>简体中文</strong>
   </p>
   <p>
     <a href="https://github.com/ruol1/windows-gui-mcp/actions/workflows/ci.yml"><img src="https://github.com/ruol1/windows-gui-mcp/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-    <a href="https://github.com/ruol1/windows-gui-mcp/releases"><img src="https://img.shields.io/badge/version-2.2.0-2563EB?style=flat-square" alt="版本 2.2.0" /></a>
+    <a href="https://github.com/ruol1/windows-gui-mcp/releases"><img src="https://img.shields.io/badge/version-2.3.0-2563EB?style=flat-square" alt="版本 2.3.0" /></a>
     <img src="https://img.shields.io/badge/MCP%20Tools-27-059669?style=flat-square" alt="27 个 MCP 工具" />
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?style=flat-square" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/deps-Python%203.10%2B%20%7C%20Pillow%20%7C%20mcp%3C2-4F46E5?style=flat-square" alt="极简依赖" />
@@ -30,7 +30,7 @@
 
 ## 与现有主流方案的核心差异
 
-| 对比维度 | 纯视觉 Computer Use | OmniParser + SoM | Playwright / Browserbase | 原始桌面驱动 / 传统 RPA | **`windows-gui` v2.2（27 工具）** |
+| 对比维度 | 纯视觉 Computer Use | OmniParser + SoM | Playwright / Browserbase | 原始桌面驱动 / 传统 RPA | **`windows-gui` v2.3（27 工具）** |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **控制边界** | 全桌面（纯像素盲点） | 全桌面 | **仅限浏览器内部** | 全桌面（普通权限） | **全桌面 + 可选管理员 UIPI + Win11 壳层/OS + 富剪贴板 + 可选 CDP** |
 | **感知与定位路由** | 100% 原始像素猜坐标 | 额外 GPU YOLO + Caption 模型 | 原生 DOM / CDP | 仅 UIA 树（微信 4.x / Canvas 失效） | **四层路由**：可选 stdlib CDP（穿 Shadow DOM）→ UIA/`TextPattern` → 常驻双通道 OCR → 纯 PIL 3 阶段 NCC 图标匹配与像素探针 |
@@ -121,6 +121,7 @@ v2.0 将 `gui_assist` 改为 **In-Process 进程内直调**（砍掉每次 ~250�
 | **系统进程快照（`list_processes`）** | ~550 ms | **`24.8 ms`** | **~22×** |
 | **WMI 屏幕亮度读取（`get_brightness`）** | ~650 ms | **`93.9 ms`** | **~7×** |
 | **全屏 2560×1600 → 1280px JPEG（`screen=True`）** | ~450–600 ms | **`86.3 ms`** (GDI `BitBlt`) | **~6×** |
+| **前台窗口裁剪 + 四边标尺 JPEG（`win32_gdi_window`）** | ~1,200 ms | **`191.3 ms`** (GDI 窗口直截) | **~6×** |
 | **局部区域截取（弹窗 / 输入框 `region`）** | ~400 ms | **`6.8 – 16.1 ms`** | **~30×** |
 | **UIA 文档文本提取（计算器实测）** | `723.5 ms` | **`288.3 ms`** | **2.5×** |
 | **Worker 强杀崩溃自愈（`taskkill /F` → 透明重拉）** | N/A | **`493.1 ms`** | **零报错** |
@@ -129,12 +130,12 @@ v2.0 将 `gui_assist` 改为 **In-Process 进程内直调**（砍掉每次 ~250�
 
 | 模块分类 | 工具清单 | 核心能力 |
 | :--- | :--- | :--- |
-| **安全 HUD、托盘与审计** | `gui_control` | Codex 风格截屏隐形（`WDA_EXCLUDEFROMCAPTURE`）磨砂宏观任务胶囊（`set_task` / 友好应用名兜底）、柔和边缘光晕、平滑光标滑行与任务结束自动归还焦点（均默认开启）、常驻极简系统托盘、硬件级 `Esc`/`double_esc`/物理甩鼠急停（6 秒自动复位）、持久化偏好设置与隐私脱敏 `audit_log` |
-| **诊断与自愈** | `gui_doctor`, `gui_recover` | 检测 `WinSta0\Default`、权限、DPI、`SnapshotOK`、`PowerShellWorker` 与 `SafetyOverlay`；清理僵死子进程、重启 Worker、两步加固状态目录 DACL、热重载全部模块 |
-| **窗口与冷启动** | `gui_list_windows`, `gui_window_action` | 中英文全自动发现（注册表 `App Paths` / 开始菜单 `.lnk` 过滤卸载项 / 微软商店 UWP `Get-StartApps` / URI `ms-settings:*`）；DWM 边框补偿分屏（`snap_left`/`snap_right`/`center`/`move_to_monitor`/`set_topmost`） |
-| **四层感知路由** | `gui_browser_cdp`, `gui_extract_text`, `gui_snapshot`, `gui_find`, `gui_get`, `gui_annotate`, `gui_ocr_find`, `gui_screenshot`, `gui_find_image`, `gui_inspect_point` | 可选 stdlib RFC 6455 CDP（直穿 Shadow DOM）；UIA `TextPattern` + `WM_GETOBJECT` 唤醒 + 正文裁剪去重 OCR；8 快照 LRU 缓存；纯 PIL 3 阶段 NCC 图标匹配（支持透明 Alpha 内蚀）；像素 RGB/光标/插入符探针；四边透明物理标尺 |
-| **全功能 Win32 输入** | `gui_click`, `gui_check`, `gui_interact`, `gui_press`, `gui_mouse_click`, `gui_scroll`, `gui_drag`, `gui_smart_input` | 严格 40B x64 `SendInput` ABI：中键/`x1`/`x2` + 修饰键点击、水平 `HWHEEL`、`Ctrl+滚轮`、多航点折线拖拽 `path`、UIA 直填、无损剪贴板粘贴、零剪贴板 CJK 自动节流 `KEYEVENTF_UNICODE` |
-| **条件等待与单轮宏** | `gui_wait`, `gui_batch` | 全模态等待（`title_changed` 0.3ms、`dialog_appear`、`element_appear`/`gone`、`ocr_appear`/`gone`、`visual_changed`/`stable`）；单轮串联 1–25 步，批内合并剪贴板备份并附带同轮结果图 |
+| **安全 HUD、托盘与审计** | `gui_control` | Codex 风格截屏隐形（`WDA_EXCLUDEFROMCAPTURE`）磨砂宏观任务胶囊（`start_task`/`suspend_task`/`end_task`/`set_task`）、柔和边缘光晕、平滑光标滑行、**双槽智能焦点归还**（挂起间隙零轮询监听真人切窗、忽略程序弹窗、区分外部等待/用户协助模式、尊重最小化与防打字抢焦）、常驻极简系统托盘、硬件级 `Esc`/`double_esc`/甩鼠急停、持久化偏好与脱敏 `audit_log` |
+| **诊断与自愈** | `gui_doctor`, `gui_recover` | 检测 `WinSta0\Default`、权限、DPI、`SnapshotOK`、`PowerShellWorker` 与 `SafetyOverlay`；清理僵死子进程、重启 Worker、两步加固状态目录 DACL、热重载全部模块并完整保留进行中/挂起态双槽焦点会话 |
+| **窗口与冷启动** | `gui_list_windows`, `gui_window_action` | 中英文全自动发现（注册表 / 开始菜单 `.lnk` / 商店 UWP / URI）+ **Toolhelp32 子进程树追踪**（支持 30 秒等待与冷启动宽限）；Win32 极速直连 `focus`（游戏/提权窗口在前台亦毫秒切换）；DWM 边框补偿分屏与 `set_topmost` |
+| **四层感知路由** | `gui_browser_cdp`, `gui_extract_text`, `gui_snapshot`, `gui_find`, `gui_get`, `gui_annotate`, `gui_ocr_find`, `gui_screenshot`, `gui_find_image`, `gui_inspect_point` | 可选 stdlib RFC 6455 CDP（直穿 Shadow DOM）；UIA `TextPattern` + `WM_GETOBJECT` 唤醒 + 正文裁剪去重 OCR；8 快照 LRU 缓存；纯 PIL 3 阶段 NCC 图标匹配；像素 RGB/光标/插入符探针；前台窗口 GDI 直截（`win32_gdi_window` 兼拍弹窗）+ 四边全屏物理标尺 |
+| **全功能 Win32 输入** | `gui_click`, `gui_check`, `gui_interact`, `gui_press`, `gui_mouse_click`, `gui_scroll`, `gui_drag`, `gui_smart_input` | 严格 40B x64 `SendInput` ABI：中键/`x1`/`x2` + 修饰键点击、**点击目标窗口激活护栏**（默认先激活失焦普通窗口防 Qt/Electron 吞首击，跳过弹窗/菜单/壳层）、水平 `HWHEEL`、`Ctrl+滚轮`、多航点折线拖拽 `path`、UIA 直填、无损粘贴、CJK 自动节流 `KEYEVENTF_UNICODE` |
+| **条件等待与单轮宏** | `gui_wait`, `gui_batch` | 全模态等待（`title_changed` 0.3ms、`dialog_appear`、`element_appear`/`gone`、`ocr_appear`/`gone`、`visual_changed`/`stable`）；单轮串联 1–25 步，支持**原生 `ocr_click`/`wait_ocr_click`**、`keep_session`/`suspend_task`/`end_task`、批内合并剪贴板备份与 `screenshot_scope="auto"` 自动裁剪窗口标尺图 |
 | **OS 控制与富剪贴板** | `gui_system`, `gui_clipboard` | 中英文 Win11 壳层表面、无闪烁无头 WinRT 通知、音量、亮度、虚拟桌面、防休眠、进程与多屏；全格式剪贴板（文本、`PNG`/`CF_DIB` 图像、`CF_HDROP` 文件、`CF_HTML`、`CF_RTF`） |
 
 ---
@@ -145,7 +146,7 @@ v2.0 已通过**零 UIA / 零文字 / 禁用粘贴 HTML5 `<canvas>` 地狱压测
 
 ![v2.0 实战压测与六类异构桌面栈验收矩阵](docs/images/eval_matrix.png)
 
-随时可运行零外部测试依赖的自动化回归套件（**34/34 测试约 13 秒全绿**，含 Google Antigravity 插件 Schema 与 `PLUGIN_DATA` 严格合规校验、`WDA_EXCLUDEFROMCAPTURE` 多轮连续控屏会话 HUD 与看门狗、200ms 平滑光标滑行与落点停顿、焦点自动归还、中/英双语纯 Win32 系统托盘、隐私脱敏审计日志轮转、物理/注入 `Esc`/`double_esc`/`mouse_override` 钩子、CJK 自动节流、Worker 强杀自愈与内置 Mock RFC 6455 CDP 服务器）：
+随时可运行零外部测试依赖的自动化回归套件（**40/40 测试约 16 秒全绿**，含 Google Antigravity 插件 Schema 与 `PLUGIN_DATA` 严格合规校验、`WDA_EXCLUDEFROMCAPTURE` 多轮连续控屏会话 HUD 与看门狗、双槽智能焦点归还与挂起间隙真人切窗追踪/防抢焦、批内 `ocr_click`/`wait_ocr_click`、点击激活护栏、子进程树启动与极速聚焦、200ms 平滑光标滑行与落点停顿、中/英双语纯 Win32 系统托盘、隐私脱敏审计日志轮转、物理/注入 `Esc`/`double_esc`/`mouse_override` 钩子、CJK 自动节流、Worker 强杀自愈与内置 Mock RFC 6455 CDP 服务器）：
 
 ```powershell
 # 离线单元测试 + 集成测试 + Worker 强杀自愈 + Mock RFC 6455 CDP 验证
