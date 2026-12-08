@@ -2,57 +2,58 @@
 
 > [English](USER_GUIDE.md) | **简体中文** · 返回 [README](../README_zh.md)
 
-本文档说明 `windows-gui-mcp` 的安装部署、多客户端接入、可选浏览器桥接扩展、状态浮层与中断机制、核心能力以及日常维护方法。
+`windows-gui-mcp` 用于为 AI 客户端提供 Windows 桌面操作能力。本文档介绍安装方式、多客户端配置、可选浏览器扩展、桌面提示胶囊与中断控制，以及主要功能的使用说明。
 
 ---
 
 ## 目录
 
 1. [快速开始](#一快速开始)
-2. [多客户端配置与技能同步](#二多客户端配置与技能同步)
-3. [可选 Chrome / Edge 浏览器桥接扩展](#三可选-chrome--edge-浏览器桥接扩展)
-4. [状态提示胶囊、系统托盘与中断机制](#四状态提示胶囊系统托盘与中断机制)
-5. [核心能力与典型场景](#五核心能力与典型场景)
-6. [安装验证与本地维护](#六安装验证与本地维护)
-7. [常见问题与安全边界](#七常见问题与安全边界)
+2. [接入多个 AI 客户端](#二接入多个-ai-客户端)
+3. [安装浏览器扩展（后台操作 Chrome / Edge）](#三安装浏览器扩展后台操作-chrome--edge)
+4. [桌面状态胶囊、托盘与紧急停止](#四桌面状态胶囊托盘与紧急停止)
+5. [主要功能说明](#五主要功能说明)
+6. [验证安装与日常维护](#六验证安装与日常维护)
+7. [常见问题与安全说明](#七常见问题与安全说明)
 
 ---
 
 ## 一、快速开始
 
-### 环境要求
-- **操作系统**：Windows 10 / 11（x64 或 ARM64）
-- **Python**：3.10 及以上（已加入 `PATH`，可执行 `python --version`）
-- **运行时依赖**：仅 `mcp<2` 与 `Pillow`（不依赖 GPU、OpenCV、NumPy、Playwright、Node 或第三方 Office 解析库）
+### 运行环境
+- Windows 10 或 Windows 11
+- Python 3.10 及以上版本（命令行执行 `python --version` 可正常输出版本号）
 
-### 运行模式对比
+### 三种运行模式
 
-| 模式 | 适用场景 | 系统托盘与开机自启 | 管理员窗口操作 | UAC 授权 |
+| 运行模式 | 特点与适用情况 | 系统托盘与开机自启 | 能否操作管理员窗口 | 安装时是否弹权限确认 |
 | :--- | :--- | :---: | :---: | :---: |
-| **提权常驻模式（默认）** | 需操作任务管理器、安装器等高权限窗口 | 支持 | 支持 | 安装时 1 次 |
-| **标准常驻模式（`-Standard`）** | 常规桌面与办公软件操作，不需要提权 | 支持 | 不支持 | 无 |
-| **纯 Stdio 模式（`-StdioOnly` / `uvx`）** | 单客户端按需拉起，不驻留后台进程 | 不支持 | 不支持 | 无 |
+| **管理员常驻模式（默认推荐）** | 能力最完整，可操作任务管理器、安装程序等高权限窗口 | 有 | 能 | 弹 1 次 |
+| **普通权限常驻模式（`-Standard`）** | 仅操作常规办公软件与网页，不需要管理员权限 | 有 | 不能 | 不弹 |
+| **单次随启模式（`-StdioOnly` / `uvx`）** | 随 AI 客户端启动和退出，不在后台常驻 | 无 | 不能 | 不弹 |
 
-> 在提权常驻模式下，通过 `gui_window_action(action="launch")` 启动 Chrome、Office、微信等常规应用，以及附着普通权限 Office 窗口时，服务端会通过桌面 Shell 令牌降权至 `Medium Integrity`，避免高权限进程引发拖拽失效或配置目录隔离。
+> 在管理员常驻模式下，由 AI 打开的 Chrome、微信、Office 等日常软件仍会以普通用户权限启动，不影响拖拽文件或读取原有配置。
 
-### 安装方式 1：源码克隆 + 初始化脚本（推荐）
+### 方式 1：下载仓库并一键安装（推荐）
+
+打开 PowerShell，依次执行：
 
 ```powershell
 git clone https://github.com/ruol1/windows-gui-mcp.git "$env:USERPROFILE\windows-gui-mcp"
 cd "$env:USERPROFILE\windows-gui-mcp"
 
-# 安装 Python 依赖、校验下载 agent-desktop.exe、注册本地 HTTP 常驻服务并配置已检测到的 MCP 客户端
+# 自动安装依赖、下载底层驱动、注册后台服务，并自动配置本机已安装的 AI 客户端
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -AllClients
 ```
 
-常用参数：
-- `-Standard`：安装非提权常驻服务（无 UAC 弹窗）
-- `-StdioOnly`：仅安装依赖与驱动，不注册后台常驻服务
-- `-DryRun`：仅输出拟执行操作，不修改任何文件
+常用可选参数：
+- 加 `-Standard`：使用普通权限常驻模式（不弹管理员授权窗）
+- 加 `-StdioOnly`：不安装后台服务，仅配置单次随启模式
+- 加 `-DryRun`：仅预览将要修改的文件，不做实际改动
 
-### 安装方式 2：`uvx` 直接启动
+### 方式 2：使用 `uvx` 免下载仓库直接运行
 
-在已安装 `uv` 的环境中，无需克隆仓库，直接在 MCP 客户端配置中声明以下条目。首次启动时会自动从官方 Release 拉取并校验 SHA-256 的 `agent-desktop.exe` 至 `%LOCALAPPDATA%\windows-gui-mcp\bin`：
+如果电脑已安装 `uv`，无需克隆仓库，直接把以下配置填入任意支持 MCP 的客户端即可。首次启动时会自动下载并校验所需驱动：
 
 ```json
 {
@@ -71,7 +72,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -AllClients
 }
 ```
 
-### 安装方式 3：Antigravity 插件安装
+### 方式 3：通过 Antigravity 插件命令安装
 
 ```powershell
 agy plugin install https://github.com/ruol1/windows-gui-mcp
@@ -81,145 +82,163 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 
 ---
 
-## 二、多客户端配置与技能同步
+## 二、接入多个 AI 客户端
 
-`scripts/setup.ps1` 支持自动扫描本机已安装的 MCP 客户端，完成服务注册并同步 `skills/windows-gui/SKILL.md`：
+安装脚本支持自动识别本机已安装的 5 款主流 AI 客户端，自动写入服务配置，并把配套的使用说明文件（`SKILL.md`）同步到对应目录，使不同客户端中的 AI 都能正确调用桌面能力：
 
-| 客户端 | MCP 配置文件路径 | `SKILL.md` 同步路径 |
-| :--- | :--- | :--- |
-| **Antigravity** | `%USERPROFILE%\.gemini\config\mcp_config.json` | `%USERPROFILE%\.gemini\config\skills\windows-gui\SKILL.md` |
-| **Codex** | `%USERPROFILE%\.codex\config.toml` | `%USERPROFILE%\.codex\skills\windows-gui\SKILL.md` |
-| **Claude Desktop / Code** | `%APPDATA%\Claude\claude_desktop_config.json` | `%USERPROFILE%\.claude\skills\windows-gui\SKILL.md` |
-| **Cursor** | `%USERPROFILE%\.cursor\mcp.json` | `%USERPROFILE%\.cursor\skills\windows-gui\SKILL.md` |
-| **Windsurf** | `%USERPROFILE%\.codeium\windsurf\mcp_config.json` | `%USERPROFILE%\.codeium\windsurf\skills\windows-gui\SKILL.md` |
+| 客户端 | 写入的配置文件位置 |
+| :--- | :--- |
+| **Antigravity** | `%USERPROFILE%\.gemini\config\mcp_config.json` |
+| **Codex** | `%USERPROFILE%\.codex\config.toml` |
+| **Claude Desktop / Code** | `%APPDATA%\Claude\claude_desktop_config.json` |
+| **Cursor** | `%USERPROFILE%\.cursor\mcp.json` |
+| **Windsurf** | `%USERPROFILE%\.codeium\windsurf\mcp_config.json` |
 
-### 常用配置命令
+### 常用管理命令
 
 ```powershell
-# 预览目标路径与操作，不写入文件
+# 预览将要修改哪些客户端配置（不改动文件）
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -AllClients -DryRun
 
-# 仅更新指定客户端配置与 SKILL.md（跳过依赖、驱动及后台服务安装）
+# 后台服务已装好时，只给指定客户端写入配置（不重复装依赖、不弹权限窗）
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -ClientsOnly -Clients antigravity,codex
 
-# 跳过 SKILL.md 同步，仅写入 MCP 配置
-powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -ClientsOnly -AllClients -SkipSkill
-
-# 校验依赖与驱动状态并执行自检
+# 检查并修复缺失的依赖或驱动
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Repair
 
-# 完整卸载（移除后台服务、各客户端 windows-gui 条目及已同步的 SKILL.md）
+# 完整卸载（移除后台服务和所有客户端中的本工具配置）
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Uninstall -AllClients
 
-# 仅移除指定客户端条目，保留本地后台服务
+# 仅从某个客户端中移除（保留后台服务）
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Uninstall -ClientsOnly -Clients antigravity
 ```
 
-> **配置保护**：修改任何既有配置文件前，脚本会在同目录生成带时间戳的备份（如 `config.toml.bak.20261209-012751`），并采用增量合并策略，保留原有其他 MCP 服务配置。若检测到 Antigravity 已安装插件版 `windows-gui`，脚本会自动跳过重复写入全局 `SKILL.md` 并输出提示。
+> 写入任何配置文件前，脚本都会在原文件旁自动生成带时间戳的备份文件，且只增删本工具的条目，不会破坏你原有的其他工具配置。配置完成后，**重启对应的 AI 客户端**即可生效。
 
 ---
 
-## 三、可选 Chrome / Edge 浏览器桥接扩展
+## 三、安装浏览器扩展（后台操作 Chrome / Edge）
 
-未安装浏览器扩展时，所有桌面能力照常运行（自动使用 CDP / UIA / OCR）。如需在不带 `--remote-debugging-port` 重启日常浏览器的前提下进行后台标签页读写与 DOM 操作，可加载项目内置的 Manifest V3 扩展。
+### 这个扩展有什么用？
+不装扩展时，AI 依然可以通过看屏幕和模拟点击来操作浏览器，但需要把浏览器切到前台，也会占用鼠标。
 
-### 安装步骤
-1. 打开 `chrome://extensions`（Edge 为 `edge://extensions`），开启**开发者模式**。
-2. 点击**加载已解压的扩展程序**，选择 `<仓库目录>\extensions\browser-bridge`。
-3. 复制常驻服务生成的 48 位本地 Bearer Token 至剪贴板：
-   ```powershell
-   (Get-Content "<仓库目录>\http_token.txt" -Raw).Trim() | Set-Clipboard
+**安装这个可选扩展后，无需关闭或重启平时已经登录好的 Chrome / Edge：**
+- **纯后台读写网页**：AI 可以直接查看你打开了哪些标签页、读取后台网页的文字和链接，即使浏览器最小化或在别的窗口后面也能读取；
+- **纯后台点击和填表**：可以在后台打开或关闭标签页、跳转网址、填写输入框、点击网页按钮，**不会把浏览器弹到前台，也不会动你的鼠标**，你可以继续在当前窗口处理自己的事；
+- **自动唤醒休眠标签页**：如果浏览器为了省内存把很久没看的后台标签页休眠了，扩展会自动在后台重新加载唤醒后再读取，同样不会切走你的窗口；
+- **随时可关、不影响使用**：关闭开关或卸载后，系统会自动切回常规桌面识别方式，不会报错。
+
+### 安装与连接步骤
+1. 在 Chrome 地址栏输入 `chrome://extensions`（Edge 输入 `edge://extensions`）并回车。
+2. 打开页面中的 **开发者模式** 开关。
+3. 点击 **加载已解压的扩展程序**，选择项目文件夹中的：
+   ```text
+   <项目目录>\extensions\browser-bridge
    ```
-4. 点击扩展图标打开配置弹窗：
+4. 打开 PowerShell，运行下面这行命令，把本机生成的访问口令复制到剪贴板：
+   ```powershell
+   (Get-Content "<项目目录>\http_token.txt" -Raw).Trim() | Set-Clipboard
+   ```
+5. 点击浏览器右上角的扩展图标（可在拼图图标里将其固定到工具栏），在弹窗中：
    - 勾选右上角 **`Enable`**；
-   - `Local MCP Daemon URL` 保持默认 `http://127.0.0.1:18765`；
-   - 将口令粘贴至 **`Bearer Token`**；
+   - 第一栏地址保持默认 `http://127.0.0.1:18765`；
+   - 在 **`Bearer Token`** 框内粘贴刚才复制的口令；
    - 点击 **`Save & Connect`**。
 
-### 状态指示与行为特性
-- **绿色 `ON` 徽章**：与本地常驻服务连接正常；可点击 **`Test`** 验证连通性与当前标签页数量。
-- **红色 `!` 徽章**：本地 HTTP 服务未运行或 Token 校验失败。
-- **断开回落**：取消勾选 `Enable` 或卸载扩展后，`gui_browser_cdp` 在 `<0.1 ms` 内自动回落至 CDP / UIA / OCR，不产生阻塞或报错。
-- **休眠标签页自动唤醒**：访问被 Chrome 内存节省程序置为休眠态（`discarded`）的后台标签页时，扩展会自动在后台重载唤醒后再执行读取或交互，不切换活动标签页且不抢占前台焦点。
-- **回环鉴权边界**：服务端 `/ext/*` 接口严格限定 `127.0.0.1`、Bearer Token 与 `chrome-extension://` / `extension://` 来源，拒绝所有网页 `Origin` 请求；态势总览接口自动剔除 URL 查询参数。
+### 图标状态含义
+- **绿色 `ON`**：已连接到本地服务，可点击弹窗里的 **`Test`** 查看当前识别到的标签页数量。
+- **红色 `!`**：未连上本地服务（请确认桌面右下角托盘里的后台服务正在运行，或重新粘贴一次口令）。
+- **无文字标记**：已关闭扩展开关。
 
 ---
 
-## 四、状态提示胶囊、系统托盘与中断机制
+## 四、桌面状态胶囊、托盘与紧急停止
 
-全部屏幕浮层（顶部胶囊、屏幕边缘微光与点击涟漪）均启用了 Win32 `WDA_EXCLUDEFROMCAPTURE` 与点击穿透标志（`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`）：人眼可见，在 `BitBlt` / `PrintWindow` 截屏、OCR 与图像匹配中完全不可见。
+操作期间出现在屏幕顶部的悬浮胶囊与边缘微光**仅对你肉眼可见**，对截屏和画面识别完全隐形，不会遮挡 AI 识别页面，也不会拦截你的鼠标点击。
 
 ![桌面状态胶囊中英文对照图例](images/hud_pills_legend.png)
 
-### 1. 胶囊状态说明
+### 1. 五种顶部胶囊的含义
 
-| 胶囊样式 | 触发条件 | 边缘微光与桌面租约 | 显示周期 |
+| 胶囊样式 | 什么时候出现 | 是否会动鼠标 / 抢焦点 | 显示时长 |
 | :--- | :--- | :---: | :--- |
-| **珠白点 · `AI 控制中 \| <任务> \| [Esc] 停止`** | 执行物理鼠标、键盘或前台窗口操控 | 暖金色边缘微光 + FIFO 桌面租约 + 武装物理 `Esc` 钩子 | 单步操作结束约 2.2 s 淡出；连续多轮会话期间常亮，调用 `end_task` 时平滑淡出 |
-| **青蓝点 · `AI 正在后台操作 Chrome \| 不影响当前使用`** | 通过浏览器扩展或 CDP 执行后台写操作（Edge 显示 `Edge`） | 无边缘微光、不占桌面租约、不挂键盘钩子 | `0.25 s` 淡入 → `3.25 s` 停留 → `0.80 s` 淡出；按应用 30 s 滑动冷却，单次连续流程仅提示 1 次 |
-| **青蓝点 · `AI 正在后台编辑 Excel / Word / PowerPoint \| 不影响当前使用`** | 通过原生 Office COM 修改桌面上**已打开**的 Office 文档 | 无边缘微光、不占桌面租约、不挂键盘钩子 | 同上（4.3 s 一次性提示；后台静默读写未打开的本地磁盘文件时不弹出提示） |
-| **琥珀点 · `已关闭控屏 \| [Ctrl+Alt+R] 开启`** | 物理 `Esc`、物理甩鼠接管或托盘手动关闭控屏 | 琥珀色短时提示微光 | 物理 `Esc`/甩鼠触发 6 s 自动复位拦截窗；手动暂停保持锁定直至显式恢复 |
-| **翡翠绿点 · `已开启控屏`** | 通过 `Ctrl+Alt+R`、托盘菜单或 `gui_control(action="resume")` 恢复 | 翡翠绿短时提示微光 | 约 1.5 s 后淡出 |
+| **白色圆点 · `AI 控制中 \| <任务> \| [Esc] 停止`** | AI 正在操作你的鼠标、键盘或切换前台窗口 | 会（屏幕四周带暖金色柔和微光） | 单次操作结束后约 2 秒消失；多步连续任务期间常亮，全部完成后平滑消失 |
+| **青蓝色圆点 · `AI 正在后台操作 Chrome \| 不影响当前使用`** | AI 通过浏览器扩展在后台打开/切换网页、点击或填表（Edge 会显示 `Edge`） | 不会（无边缘微光、不锁鼠标） | 出现约 4 秒后自动柔和消失；同一轮连续操作只提示 1 次，不会反复闪 |
+| **青蓝色圆点 · `AI 正在后台编辑 Excel / Word / PowerPoint \| 不影响当前使用`** | AI 正在后台修改你**桌面上已经打开**的 Office 文档 | 不会（无边缘微光、不锁鼠标） | 同上（只提示 1 次后自动消失；后台修改未打开的本地文件时不弹窗） |
+| **琥珀色圆点 · `已关闭控屏 \| [Ctrl+Alt+R] 开启`** | 你按了 `Esc` 急停、触发甩鼠接管，或在托盘关闭了控屏 | 已停止操控 | 按 `Esc`/甩鼠会拦截 6 秒后自动复位；托盘手动关闭后会一直保持关闭直到手动开启 |
+| **绿色圆点 · `已开启控屏`** | 刚刚重新恢复 AI 控制权限 | 已恢复待命 | 显示约 1.5 秒后消失 |
 
-### 2. 硬件级中断与接管机制
-- **物理 `Esc` 急停**：低级键盘钩子严格校验 `LLKHF_INJECTED == 0`，仅响应物理按键，不受 AI 模拟输入干扰。触发后 `<1 ms` 中断正在执行的等待、宏、脚本与拖拽，自动释放按住的修饰键。
-- **防误触模式**：支持 `esc`（默认单击）、`double_esc`（600 ms 双击，适配中文 IME / Vim 场景）与 `off`，可通过托盘菜单或 `gui_control(action="configure")` 持久化修改。
-- **物理甩鼠接管**：可选开启 `mouse_override`，控屏期间物理鼠标移动超过阈值（默认 180 px）即刻中断。
-- **平滑滑行与点击反馈**：物理点击默认采用 200 ms ease-out 滑行 + 200 ms 可中断停顿 + 30 fps 落点涟漪。
+### 2. 随时打断和接管电脑
+- **按 `Esc` 立即停止（默认）**：AI 控屏过程中按下键盘上的 `Esc`，正在执行的点击、输入、拖拽或脚本会瞬间中止，并自动松开按住的快捷键。AI 自己发出的按键不会误触发急停。
+- **双击 `Esc` 防误触**：如果平时使用中文输入法或编辑器经常按 `Esc`，可以在托盘菜单切换到“双击 ESC”（0.6 秒内连按两次才停止）。
+- **甩动鼠标接管（可选，默认关闭）**：在托盘开启后，AI 控屏期间只要你较大幅度晃动鼠标，AI 会立刻停止并把控制权交还给你。
+- **操作前可见滑行**：AI 点击前光标会平滑移动过去并短暂落点停顿，同时显示点击波纹，方便你看清将要点击的位置并随时按 `Esc` 叫停。
 
-### 3. 系统托盘（常驻 HTTP 模式）
-- **图标状态**：彩色表示服务正常且允许操控；去饱和灰化并带琥珀角标表示已暂停操控。
-- **右键菜单**：提供启停控屏、物理甩鼠开关、「停止电脑操控」单选子菜单、打开脱敏审计日志（`audit.jsonl`）以及退出后台服务。
-- **快捷重启**：退出后可通过 Windows 开始菜单中的 **Windows GUI MCP** 快捷方式重新启动。
-
----
-
-## 五、核心能力与典型场景
-
-1. **原生 Office 后台结构化通道（`gui_office` / `gui.office.*`）**
-   - 基于 Windows 原生 COM，无需安装 Office Add-in 或第三方库，直接读写、格式化已打开（含未保存）或磁盘上的 Excel、Word、PowerPoint 文件。
-   - 全程不抢占前台焦点、不触碰系统剪贴板、不阻塞桌面鼠标租约；已打开窗口的修改默认保留在窗口内待审阅，磁盘文件静默写入模式在完成后自动保存并释放 COM 进程。
-2. **有状态受限脚本编排（`gui_script`）与容错批处理（`gui_batch`）**
-   - `gui_script` 在按会话隔离的受限 Python 沙箱内执行条件分支、翻页循环、坐标运算与本地数据筛选，仅返回精简 JSON 结果，变量跨轮持久保留，内置 `timeout_s`、`max_actions` 与 `<10 ms` `Esc` 中断守卫。
-   - `gui_batch` 支持 1–25 步声明式连招、单步 `on_error="continue"`、`$prev` 坐标/引用传递及原生 `ocr_click` / `wait_ocr_click`。
-3. **外置零遮挡标尺与局部放大（`gui_screenshot` / `gui_annotate`）**
-   - `grid=True` 在图像外围扩展深色四边坐标框，原 UI 画面 0 像素遮挡，坐标与物理像素 1:1 映射（支持负坐标多屏）。
-   - `gui_screenshot(center=[x, y])` 通过 Win32 GDI `BitBlt` 在 ~15–30 ms 内输出 2×–4× 局部放大图；`gui_annotate` 支持真 IoU 去重与 `D1/D2` 密集图标区放大自解簇。
-4. **多会话桌面租约与双槽焦点归还**
-   - 只读感知工具通过线程池并发执行，互不阻塞；桌面写操作按 `session_id` FIFO 排队获取独占租约，超时返回结构化 `DESKTOP_BUSY`。
-   - 调用 `suspend_task` 挂起长耗时外部任务或人工验证时立即释放租约并卸载 `Esc` 钩子，零轮询监听间隙内真实用户切窗，任务结束时优先回归用户最新活动窗口（尊重最小化窗口，用户 800 ms 内正在键鼠输入时主动让路）。
-5. **跨技术栈适配与系统控制（`gui_system` / `gui_clipboard`）**
-   - 覆盖 WinUI、UWP/Store、Tauri/WebView2、重型 Electron、Qt 自绘（如微信 4.x）及无 UIA Canvas；提供系统音量、亮度、虚拟桌面、防休眠、无头 WinRT 通知及多格式无损剪贴板（文本、PNG/DIB、文件、HTML、RTF）。
+### 3. 右下角系统托盘（常驻模式）
+- **彩色图标**：后台服务运行正常，允许 AI 操作。
+- **灰色带黄点图标**：已手动暂停 AI 控屏。
+- **右键菜单功能**：一键开关 AI 控屏、开关甩鼠接管、切换急停方式（单击 ESC / 双击 ESC / 关闭）、打开操作记录日志、退出后台服务。
+- 退出后台服务后，可随时从 Windows **开始菜单 → Windows GUI MCP** 重新启动。
 
 ---
 
-## 六、安装验证与本地维护
+## 五、主要功能说明
 
-### 安装验证清单
-1. **常驻服务状态**：确认系统托盘出现 `Windows GUI MCP` 图标（或 Stdio 模式下跳过此项）。
-2. **客户端工具挂载**：在 Antigravity（`Customizations -> MCP Servers`）、Codex 或其他客户端中确认 `windows-gui` 已连接并暴露 **29 个工具**。
-3. **健康检查调用**：在客户端中调用 `gui_doctor` 或 `gui_list_windows(include_context=True)`，确认返回 `Passed: true`、显示器分辨率、已安装 Office 套件及 `BrowserExtension` 连接状态。
+使用本工具不需要记住任何命令或工具名称，直接在 AI 客户端里用自然语言下达任务即可。以下功能会根据当前任务自动选用：
 
-### 本地代码修改后的生效方式
+1. **后台读写 Excel / Word / PowerPoint**
+   - 直接操作桌面上已经打开的（甚至还未保存的）或硬盘上的本地 Office 文件，支持读取表格与段落、批量写入数据与公式、设置字体与底色、查找替换、插入段落表格以及新增或修改 PPT 页面与演讲备注。
+   - 全程在后台完成，不抢占当前窗口，也不覆盖你的剪贴板。对已打开文档的改动默认不自动保存，方便你核对后再决定保存或撤销。
+   - *使用示例*：“读取我现在开着的 Excel 表格，把第三列求和填到最后一行，表头加粗并标浅蓝底色，先不保存。”
 
-| 修改范围 | 生效操作 |
-| :--- | :--- |
-| 辅助模块与脚本（`gui_overlay.py`、`win_office.py`、`gui_script.py`、`gui_assist.py`、`win_worker.ps1` 等） | 调用 `gui_recover(reload_scope=True)` 即可在进程内热重载模块并回收 Worker，无需重启后台服务 |
-| 主入口 `mcp_server.py` | 托盘右键退出后台服务后从开始菜单重启（或管理员 PowerShell 执行 `Stop-ScheduledTask -TaskName AntigravityWindowsGuiMcp; Start-ScheduledTask -TaskName AntigravityWindowsGuiMcp`）；若增删工具或修改 Schema，同步刷新客户端 MCP 列表 |
-| 浏览器扩展 `extensions/browser-bridge/` | 在 `chrome://extensions` 点击该扩展卡片的刷新按钮 |
-| 技能文档 `skills/windows-gui/SKILL.md` | 执行 `powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -ClientsOnly -AllClients` 同步至已配置客户端 |
+2. **浏览器后台操作（配合可选扩展）**
+   - 无需重启日常浏览器，在后台列出标签页、读取网页正文与链接、点击按钮、填写表单、新建或关闭标签页，全程不把浏览器弹到前台。
+   - *使用示例*：“不要切换我的窗口，直接在后台帮我看看 Chrome 里刚才打开的那篇文档写了什么。”
+
+3. **精准点击小图标与无文字界面**
+   - 截图自带不遮挡画面的外置坐标标尺；遇到工具栏里密集的小图标或没有文字的按钮（如微信、画图或各类自绘软件），AI 会先局部高清放大确认位置再点击，减少点偏。
+
+4. **复杂多步与翻页任务**
+   - 遇到需要循环翻页查找、按条件筛选内容、或者根据是否出现弹窗决定下一步的桌面任务，AI 可以在本地安全环境里一次性连续跑完，减少来回等待。
+
+5. **多窗口同时指挥不抢鼠标，结束后自动回到原窗口**
+   - 同时在 Antigravity、Codex 等多个 AI 窗口发任务时，只看屏幕的任务互不影响；需要动鼠标的任务会自动排队依次执行，不会互相抢光标。
+   - 遇到需要等待软件安装、下载或等你手动输入验证码的长任务，AI 会先交还桌面；全部结束后会自动切回你刚才正在使用的窗口，并且不会在你正在打字时突然抢走焦点。
+
+6. **日常软件启动、系统控制与剪贴板**
+   - 自动查找并打开中英文名称的本地软件和微软商店应用；支持调节系统音量、屏幕亮度、切换虚拟桌面、防休眠、查看或清理系统通知，以及文本/图片/文件/网页格式剪贴板的无损读写（AI 粘贴完内容后会自动还原你原本复制的东西）。
 
 ---
 
-## 七、常见问题与安全边界
+## 六、验证安装与本地维护
 
-- **运行 `setup.ps1 -Clients antigravity` 后，Antigravity 的 Plugins 列表中未显示该项**
-  - `setup.ps1` 将其注册为全局 MCP 服务（`~/.gemini/config/mcp_config.json`）与全局 Skill（`~/.gemini/config/skills/windows-gui/SKILL.md`），需在 **Customizations → MCP Servers** 与 **Skills** 中查看，与插件模式功能一致。
-- **`agent-desktop.exe` 缺失或被安全软件拦截**
-  - 运行 `.\scripts\setup.ps1 -ForceDownload` 重新拉取并校验 SHA-256；若被杀毒软件隔离，可将 `skills\windows-gui\bin\agent-desktop.exe` 或 `%LOCALAPPDATA%\windows-gui-mcp\bin\agent-desktop.exe` 加入信任目录。
-- **浏览器扩展显示红色 `!` 无法连接**
-  - 确认本地常驻 HTTP 服务已启动（`127.0.0.1:18765`），并核对扩展弹窗内填写的 Bearer Token 与当前 `http_token.txt` 一致。
-- **安全与人机协同（HITL）边界**
-  - HTTP 与浏览器桥接严格绑定本机回环并启用 48 位随机 Bearer Token，状态目录自动执行两步 NTFS DACL 加固；
-  - `SKILL.md` 明确约束禁止绕过 Windows UAC 安全桌面、CAPTCHA 验证码、账号 2FA 登录及支付确认页，触及上述边界须暂停交由人工完成；
-  - 所有变更类操作记录至 `<state_dir>/audit.jsonl`（满 1 MB 自动轮转），输入正文、剪贴板内容、密码及 URL 查询参数均自动脱敏。
+### 判断是否安装成功
+1. 确认右下角系统托盘出现 **Windows GUI MCP** 图标（常驻模式）。
+2. 重启 AI 客户端，确认工具列表里已出现 **`windows-gui`**（共 29 个工具）。
+3. 在对话中发一句测试指令：
+   > 用 windows-gui 检查一下当前桌面状态，并列出我打开的窗口，不要动我的鼠标。
+   - 若正常返回当前屏幕分辨率、打开的窗口列表、Office 套件和浏览器扩展状态，即表示安装生效。
+
+### 更新或修改代码后如何生效
+- **常规功能更新**：在对话中让 AI 执行一次自愈刷新，后台服务会自动重新加载最新代码，无需重启。
+- **修改了主服务入口**：右键托盘图标选择 **退出后台服务**，再从开始菜单点击 **Windows GUI MCP** 重新启动；如果增减了工具数量，重启或刷新一次 AI 客户端即可。
+- **更新了浏览器扩展**：打开 `chrome://extensions`，点击 **Windows GUI MCP Browser Bridge** 卡片上的刷新按钮。
+- **更新了说明文档 `SKILL.md`**：在项目目录运行一次：
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -ClientsOnly -AllClients
+  ```
+
+---
+
+## 七、常见问题与安全说明
+
+- **装完后在 Antigravity 的「插件（Plugins）」里看不到它**
+  - 通过一键脚本接入的是全局 MCP 服务和全局 Skill，请前往 **Customizations → MCP Servers** 和 **Customizations → Skills** 查看 `windows-gui`，功能与插件模式完全相同。
+- **安装时提示驱动缺失或被安全软件拦截**
+  - 运行 `powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -ForceDownload` 重新下载并校验驱动；如被杀毒软件误拦截，可将项目内 `skills\windows-gui\bin\agent-desktop.exe`（或 `%LOCALAPPDATA%\windows-gui-mcp\bin\agent-desktop.exe`）加入白名单。
+- **浏览器扩展图标一直显示红色 `!`**
+  - 检查右下角托盘中的后台服务是否处于运行状态，然后重新复制 `http_token.txt` 中的口令粘贴进扩展弹窗并点击 **Save & Connect**。
+- **为什么遇到权限弹窗、登录、验证码或支付页面时 AI 会停下来**
+  - 为保障账号与资金安全，本工具明确限制 AI 绕过系统管理员确认窗（UAC）、图形验证码、账号登录/二次验证以及支付确认页面。遇到这类界面时，AI 会暂停交由你亲自操作，完成后再继续后续步骤。
+- **如何查看 AI 操作过什么**
+  - 右键托盘图标点击 **查看操作审计日志** 即可查看本地操作记录。日志会自动隐藏你输入的正文、密码、剪贴板内容和网址参数，不向外网上传任何数据；服务端口仅限本机访问，外部设备无法连接。
