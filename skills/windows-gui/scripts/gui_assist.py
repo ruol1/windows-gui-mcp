@@ -44,6 +44,10 @@ def _resolve_agent_desktop_exe() -> Path:
         data_exe = Path(plugin_data) / "bin" / "agent-desktop.exe"
         if data_exe.is_file():
             return data_exe
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    user_cache = (Path(local_app) if local_app else Path.home() / "AppData" / "Local") / "windows-gui-mcp" / "bin" / "agent-desktop.exe"
+    if user_cache.is_file():
+        return user_cache
     return bundled
 
 
@@ -126,16 +130,16 @@ if not os.environ.get("AGENT_DESKTOP_HOME"):
     _harden_agent_desktop_home(_ad_home)
     os.environ["AGENT_DESKTOP_HOME"] = str(_ad_home)
 
-# 6-color high-contrast palette for Set-of-Mark UIA boxes
+# 6-color high-contrast palette (crisp on both dark and light Windows themes)
 UIA_PALETTE = [
-    (37, 99, 235),   # Blue
-    (22, 163, 74),   # Green
-    (217, 119, 6),   # Amber
-    (147, 51, 234),  # Purple
-    (220, 38, 38),   # Red
-    (8, 145, 178),   # Cyan
+    (59, 130, 246),  # Bright Blue
+    (34, 197, 94),   # Bright Green
+    (245, 158, 11),  # Bright Amber
+    (168, 85, 247),  # Bright Violet
+    (239, 68, 68),   # Bright Red
+    (6, 182, 212),   # Bright Cyan
 ]
-OCR_COLOR = (13, 148, 136)  # Teal for OCR boxes
+OCR_COLOR = (20, 184, 166)  # Bright Teal for OCR boxes
 
 
 # ---------------------------------------------------------------------------
@@ -1031,6 +1035,553 @@ def _box_iou(a, b) -> float:
     return inter / min(area_a, area_b)
 
 
+def _true_iou(a, b) -> float:
+    """True Intersection-over-Union (inter / union) on [x, y, w, h] rects (never merges child into larger parent)."""
+    ax1, ay1, aw, ah = float(a[0]), float(a[1]), float(a[2]), float(a[3])
+    bx1, by1, bw, bh = float(b[0]), float(b[1]), float(b[2]), float(b[3])
+    ax2, ay2 = ax1 + aw, ay1 + ah
+    bx2, by2 = bx1 + bw, by1 + bh
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    inter = (ix2 - ix1) * (iy2 - iy1)
+    union = max(1.0, aw * ah + bw * bh - inter)
+    return inter / union
+
+
+def _rect_intersect_area(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    return (ix2 - ix1) * (iy2 - iy1)
+
+
+def _rect_edge_dist(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    dx = max(a[0] - b[2], b[0] - a[2], 0.0)
+    dy = max(a[1] - b[3], b[1] - a[3], 0.0)
+    return math.hypot(dx, dy)
+
+
+_CONTAINER_ROLES = {"group", "pane", "list", "tablist", "toolbar", "document", "custom", "scrollbar"}
+_ACTIONABLE_VERBS = {"click", "invoke", "toggle", "select", "setvalue", "set_value"}
+_HIGH_LEAF_ROLES = {
+    "button", "switch", "checkbox", "link", "textbox", "textfield",
+    "menuitem", "menubutton", "combobox", "tab", "slider",
+}
+_MID_LEAF_ROLES = {"option", "listitem", "treeitem", "radiobutton", "splitbutton"}
+
+
+def _uia_priority_key(item: dict) -> tuple[int, int, int, int]:
+    role = str(item.get("role") or "").strip().lower()
+    acts = {str(a).strip().lower() for a in (item.get("actions") or [])}
+    has_act = 1 if (acts & _ACTIONABLE_VERBS) else 0
+    if role in _HIGH_LEAF_ROLES:
+        r_prio = 3
+    elif role in _MID_LEAF_ROLES:
+        r_prio = 2
+    elif role in _CONTAINER_ROLES or role in ("statictext", "text", "image"):
+        r_prio = 0
+    else:
+        r_prio = 1
+    has_name = 1 if str(item.get("name") or "").strip() else 0
+    has_aid = 1 if str(item.get("automation_id") or "").strip() else 0
+    return (has_act, r_prio, has_name, has_aid)
+
+
+def deduplicate_uia_elements(
+    items: list[dict],
+    img_w: float,
+    img_h: float,
+) -> tuple[list[dict], int]:
+    """
+    Production UIA deduplication with SplitButton protection:
+      1) Container pruning: drop layout shells (`group`/`list`/`tablist`/composite SplitButton wrappers)
+         when they enclose >=2 distinct mutually non-overlapping child controls (preserving every child,
+         and inheriting parent `name` onto an unnamed primary child when helpful), or non-actionable
+         oversized containers.
+      2) True-IoU same-slot deduplication (inter/union >= 0.75, center offset <= max(6px, 0.15*min(w,h)),
+         compatible names OR stacked identical-slot IoU >= 0.92) — NEVER eats a small child inside a larger parent.
+      3) Winner priority: actionable > specific leaf role > non-empty name/automation_id, inheriting missing metadata.
+    """
+    if not items:
+        return [], 0
+
+    work = [dict(it) for it in items]
+    img_area = max(1.0, float(img_w) * float(img_h))
+
+    def _box(it: dict) -> list[float]:
+        pb = it.get("_pixel_box")
+        if pb and len(pb) == 4:
+            return [float(v) for v in pb]
+        sb = it.get("screen_bounds") or [0, 0, 0, 0]
+        return [float(v) for v in sb]
+
+    def _contains(parent_b: list[float], child_b: list[float], tol: float = 3.0) -> bool:
+        pw, ph = parent_b[2], parent_b[3]
+        cw, ch = child_b[2], child_b[3]
+        if cw * ch >= pw * ph * 0.95:
+            return False
+        return (
+            child_b[0] >= parent_b[0] - tol
+            and child_b[1] >= parent_b[1] - tol
+            and (child_b[0] + cw) <= (parent_b[0] + pw) + tol
+            and (child_b[1] + ch) <= (parent_b[1] + ph) + tol
+        )
+
+    boxes = [_box(it) for it in work]
+    drop_indices: set[int] = set()
+
+    # Pass 1: Container & SplitButton wrapper pruning
+    for i, it in enumerate(work):
+        bi = boxes[i]
+        area_i = bi[2] * bi[3]
+        role_i = str(it.get("role") or "").strip().lower()
+        acts_i = {str(a).strip().lower() for a in (it.get("actions") or [])}
+        # Find strictly contained smaller children
+        children: list[int] = []
+        for j, other in enumerate(work):
+            if i == j:
+                continue
+            bj = boxes[j]
+            if bj[2] < 6 or bj[3] < 6:
+                continue
+            if _contains(bi, bj):
+                r_j = str(other.get("role") or "").strip().lower()
+                if r_j not in _CONTAINER_ROLES or (set(str(a).lower() for a in (other.get("actions") or [])) & _ACTIONABLE_VERBS):
+                    children.append(j)
+
+        # Count mutually non-overlapping children (true IoU < 0.35)
+        distinct_children: list[int] = []
+        for cj in children:
+            if all(_true_iou(boxes[cj], boxes[k]) < 0.35 for k in distinct_children):
+                distinct_children.append(cj)
+
+        if len(distinct_children) >= 2:
+            # Composite wrapper (layout container OR SplitButton like Paint's '选择'/'画笔'):
+            # inherit parent's name onto the largest unnamed child before pruning wrapper!
+            p_name = str(it.get("name") or "").strip()
+            if p_name:
+                unnamed = [cj for cj in distinct_children if not str(work[cj].get("name") or "").strip()]
+                if unnamed:
+                    primary = max(unnamed, key=lambda idx: boxes[idx][2] * boxes[idx][3])
+                    work[primary]["name"] = p_name
+            drop_indices.add(i)
+            continue
+
+        # Also prune oversized non-actionable layout shells (e.g. empty canvas group/tablist)
+        if role_i in _CONTAINER_ROLES and (not (acts_i & _ACTIONABLE_VERBS)) and (area_i > 0.04 * img_area or bi[2] > img_w * 0.35):
+            drop_indices.add(i)
+
+    stage1 = [it for idx, it in enumerate(work) if idx not in drop_indices]
+
+    # Pass 2: True-IoU same-slot wrapper/sibling deduplication
+    kept: list[dict] = []
+    kept_boxes: list[list[float]] = []
+    for it in stage1:
+        bi = _box(it)
+        if bi[2] < 4 or bi[3] < 4:
+            continue
+        cix, ciy = bi[0] + bi[2] / 2.0, bi[1] + bi[3] / 2.0
+        ni = str(it.get("name") or "").strip().casefold()
+        merged = False
+        for k_idx, prev in enumerate(kept):
+            bp = kept_boxes[k_idx]
+            iou = _true_iou(bi, bp)
+            np_name = str(prev.get("name") or "").strip().casefold()
+            exact_same_name = bool(ni and np_name and ni == np_name)
+            # Same-name scroll-clipped wrapper+leaf pairs (e.g. 33x11 outer + 30x9 inner -> IoU 0.744)
+            # safely deduplicate down to IoU >= 0.60 when one sits inside the other with tiny center shift;
+            # all other pairs require strict true IoU >= 0.75 (never merging SplitButton children).
+            iou_floor = 0.60 if exact_same_name else 0.75
+            if iou < iou_floor:
+                continue
+            cpx, cpy = bp[0] + bp[2] / 2.0, bp[1] + bp[3] / 2.0
+            max_shift = max(6.0, 0.15 * min(bi[2], bi[3], bp[2], bp[3]))
+            if math.hypot(cix - cpx, ciy - cpy) > max_shift:
+                continue
+            sem_compat = (not ni) or (not np_name) or exact_same_name or (ni in np_name) or (np_name in ni)
+            if not sem_compat and iou < 0.92:
+                continue
+
+            # Pick better winner and inherit missing name/automation_id
+            if _uia_priority_key(it) > _uia_priority_key(prev):
+                winner, loser = dict(it), prev
+                kept_boxes[k_idx] = bi
+            else:
+                winner, loser = prev, it
+            if (not str(winner.get("name") or "").strip()) and str(loser.get("name") or "").strip():
+                winner["name"] = loser["name"]
+            if (not winner.get("automation_id")) and loser.get("automation_id"):
+                winner["automation_id"] = loser["automation_id"]
+            kept[k_idx] = winner
+            merged = True
+            break
+        if not merged:
+            kept.append(it)
+            kept_boxes.append(bi)
+
+    dropped_count = max(0, len(items) - len(kept))
+    return kept, dropped_count
+
+
+def detect_dense_clusters_render_space(
+    items: list[dict],
+    img_w: int,
+    img_h: int,
+    bw: float,
+    bh: float,
+    *,
+    min_cluster_size: int = 4,
+) -> tuple[list[int], list[dict]]:
+    """
+    DPI- & resolution-independent render-space collision-driven dense icon clustering.
+
+    Uses actual badge size `(bw, bh)` in output image pixels:
+      1) Compact items (`img_w < 2.4*bw` and `img_h < 2.4*bh`) are tested for trapped-core status:
+         - Rule A (2D surrounded): ALL 4 tight outside slots (top/bottom/left/right) collide with
+           other items or exit image bounds.
+         - Rule B (ultra-cramped horizontal strip): adjacent same-row compact item has horizontal
+           center-to-center distance < 0.55*bw (staggered top/bottom badges still collide).
+      2) Connected components of compact items with render-space edge gap < 0.60*bh that contain
+         >=1 Trapped Core and >= min_cluster_size items are grouped into clean clusters `D1, D2...`
+         with auto-padded `zoom_params` (zero mis-clustering of 1-row toolbars or 2-row blocks!).
+    """
+    if not items:
+        return [], []
+
+    rects: list[tuple[float, float, float, float]] = []
+    compact_idxs: list[int] = []
+    for i, it in enumerate(items):
+        x, y, w, h = [float(v) for v in it["_pixel_box"]]
+        r = (x, y, x + w, y + h)
+        rects.append(r)
+        if w < 3.0 * bw and h < 3.5 * bh:
+            compact_idxs.append(i)
+
+    def _slot_collides(slot: tuple[float, float, float, float], self_idx: int) -> bool:
+        sx1, sy1, sx2, sy2 = slot
+        if sx1 < 1.0 or sy1 < 1.0 or sx2 > img_w - 1.0 or sy2 > img_h - 1.0:
+            return True
+        for j, er in enumerate(rects):
+            if j == self_idx:
+                continue
+            if _rect_intersect_area(slot, er) > 0.0:
+                return True
+        return False
+
+    trapped: set[int] = set()
+    for i in compact_idxs:
+        x1, y1, x2, y2 = rects[i]
+        cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+        tight_4 = (
+            (cx - bw / 2.0, y1 - bh - 2.0, cx + bw / 2.0, y1 - 2.0),  # Top
+            (cx - bw / 2.0, y2 + 2.0, cx + bw / 2.0, y2 + 2.0 + bh),  # Bottom
+            (x1 - bw - 2.0, cy - bh / 2.0, x1 - 2.0, cy + bh / 2.0),  # Left
+            (x2 + 2.0, cy - bh / 2.0, x2 + 2.0 + bw, cy + bh / 2.0),  # Right
+        )
+        if all(_slot_collides(sl, i) for sl in tight_4):
+            trapped.add(i)
+
+    # Rule B: ultra-cramped horizontal strip (even staggered top/bottom badges collide horizontally)
+    for pos, i in enumerate(compact_idxs):
+        x1, y1, x2, y2 = rects[i]
+        cxi, cyi, hi = (x1 + x2) / 2.0, (y1 + y2) / 2.0, (y2 - y1)
+        for j in compact_idxs[pos + 1 :]:
+            jx1, jy1, jx2, jy2 = rects[j]
+            cxj, cyj, hj = (jx1 + jx2) / 2.0, (jy1 + jy2) / 2.0, (jy2 - jy1)
+            if abs(cyi - cyj) < max(hi, hj) * 0.6 and abs(cxi - cxj) < bw * 0.55:
+                trapped.add(i)
+                trapped.add(j)
+
+    # Connected components among compact items with render-space edge gap < 0.75 * bh
+    gap_thresh = max(5.0, bh * 0.75)
+    adj: dict[int, list[int]] = {i: [] for i in compact_idxs}
+    for pos, i in enumerate(compact_idxs):
+        ri = rects[i]
+        for j in compact_idxs[pos + 1 :]:
+            if _rect_edge_dist(ri, rects[j]) < gap_thresh:
+                adj[i].append(j)
+                adj[j].append(i)
+
+    visited: set[int] = set()
+    clusters: list[dict] = []
+    clustered_set: set[int] = set()
+    cid_num = 1
+    for i in compact_idxs:
+        if i in visited:
+            continue
+        comp: list[int] = []
+        stack = [i]
+        visited.add(i)
+        while stack:
+            u = stack.pop()
+            comp.append(u)
+            for v in adj[u]:
+                if v not in visited:
+                    visited.add(v)
+                    stack.append(v)
+        if len(comp) >= min_cluster_size and any(k in trapped for k in comp):
+            comp.sort()
+            clustered_set.update(comp)
+            sbs = [items[k]["screen_bounds"] for k in comp]
+            sx1 = min(int(b[0]) for b in sbs)
+            sy1 = min(int(b[1]) for b in sbs)
+            sx2 = max(int(b[0] + b[2]) for b in sbs)
+            sy2 = max(int(b[1] + b[3]) for b in sbs)
+            cw = max(1, sx2 - sx1)
+            ch = max(1, sy2 - sy1)
+            cx = int(round((sx1 + sx2) / 2.0))
+            cy = int(round((sy1 + sy2) / 2.0))
+            crop_w = max(240, min(960, int(math.ceil(cw * 1.25 / 10.0) * 10)))
+            crop_h = max(180, min(640, int(math.ceil(ch * 1.35 / 10.0) * 10)))
+            # Pick zoom factor that guarantees both readability AND enough magnified tile width
+            # for two-digit inner-corner badges on zoomed auto-unclustered annotations (up to 4.0x)
+            z_base = 2.5 if max(crop_w, crop_h) <= 440 else 2.0
+            full_member_widths = [int(b[2]) for b in sbs if int(b[2]) >= 14 and int(b[3]) >= 14]
+            if full_member_widths:
+                min_w = min(full_member_widths)
+                z_needed = (3.2 * max(20.0, bw)) / float(max(12, min_w))
+                # Round neatly to nearest 0.5 step within [z_base, 4.0], avoiding huge >1440px zoomed canvases
+                z_max_safe = min(4.0, 1440.0 / float(max(1, crop_w)))
+                z_rec = min(z_max_safe, max(z_base, math.ceil(z_needed * 2.0) / 2.0))
+                z_rec = round(max(1.5, min(4.0, z_rec)), 1)
+            else:
+                z_rec = z_base
+            # Render-space union bbox for drawing dashed frame
+            rx1 = min(rects[k][0] for k in comp)
+            ry1 = min(rects[k][1] for k in comp)
+            rx2 = max(rects[k][2] for k in comp)
+            ry2 = max(rects[k][3] for k in comp)
+            clusters.append(
+                {
+                    "id": f"D{cid_num}",
+                    "count": len(comp),
+                    "bounds": [sx1, sy1, cw, ch],
+                    "center": [cx, cy],
+                    "zoom_params": {
+                        "center": [cx, cy],
+                        "crop_width": crop_w,
+                        "crop_height": crop_h,
+                        "zoom": z_rec,
+                    },
+                    "_member_indices": comp,
+                    "_img_rect": (rx1, ry1, rx2, ry2),
+                }
+            )
+            cid_num += 1
+
+    normal_indices = [i for i in range(len(items)) if i not in clustered_set]
+    return normal_indices, clusters
+
+
+def _draw_dashed_rect(
+    draw: ImageDraw.ImageDraw,
+    rect: tuple[float, float, float, float],
+    color,
+    width: int = 2,
+    dash: int = 7,
+    gap: int = 4,
+) -> None:
+    x1, y1, x2, y2 = [int(round(v)) for v in rect]
+    x = x1
+    while x < x2:
+        draw.line([(x, y1), (min(x2, x + dash), y1)], fill=color, width=width)
+        draw.line([(x, y2), (min(x2, x + dash), y2)], fill=color, width=width)
+        x += dash + gap
+    y = y1
+    while y < y2:
+        draw.line([(x1, y), (x1, min(y2, y + dash))], fill=color, width=width)
+        draw.line([(x2, y), (x2, min(y2, y + dash))], fill=color, width=width)
+        y += dash + gap
+
+
+def _draw_smart_annotations(
+    im: Image.Image,
+    uia_items: list[dict],
+    ocr_items: list[dict],
+    font,
+) -> tuple[Image.Image, list[dict], list[str]]:
+    """
+    Zero-occlusion integrated visual annotation renderer:
+      - Dense congested icon clusters (`D1, D2...`) get ONE clean dashed outer boundary + single outer pill
+        with ready-to-use `zoom_params` (zero stickers on icons, zero cross-row leader lines!).
+      - Normal/edge controls get thin 4-corner L-brackets + 8-direction collision-free outer badges
+        (large controls allow clean top-left interior fallback if surrounded).
+      - Isolated cramped icons with zero collision-free slots omit drawing their badge on the image
+        (never occluding UI pixels!) and are listed in `omitted_crowded_ids`.
+    """
+    img_w, img_h = im.size
+    all_items: list[dict] = []
+    for idx, it in enumerate(uia_items, 1):
+        it["id"] = str(idx)
+        it["_kind"] = "uia"
+        it["_color"] = UIA_PALETTE[(idx - 1) % len(UIA_PALETTE)]
+        all_items.append(it)
+    for it in ocr_items:
+        it["_kind"] = "ocr"
+        it["_color"] = OCR_COLOR
+        all_items.append(it)
+
+    if not all_items:
+        return im, [], []
+
+    overlay = Image.new("RGBA", (img_w, img_h), (0, 0, 0, 0))
+    odraw = ImageDraw.Draw(overlay)
+
+    # Measure representative 2-digit badge size in actual render pixels
+    sample_bb = odraw.textbbox((0, 0), "88", font=font)
+    bw_rep = float((sample_bb[2] - sample_bb[0]) + 6)
+    bh_rep = float((sample_bb[3] - sample_bb[1]) + 4)
+
+    normal_indices, clusters = detect_dense_clusters_render_space(all_items, img_w, img_h, bw_rep, bh_rep)
+
+    all_elem_rects: list[tuple[float, float, float, float]] = []
+    for it in all_items:
+        x, y, w, h = [float(v) for v in it["_pixel_box"]]
+        all_elem_rects.append((x, y, x + w, y + h))
+
+    placed_badges: list[tuple[float, float, float, float]] = []
+    cluster_palette = [(56, 189, 248), (192, 132, 252), (52, 211, 153), (251, 191, 36)]
+
+    # 1) Draw Dense Clusters (D1, D2...)
+    clean_clusters: list[dict] = []
+    for ci, cl in enumerate(clusters):
+        col = cluster_palette[ci % len(cluster_palette)]
+        rx1, ry1, rx2, ry2 = cl["_img_rect"]
+        fx1 = max(2.0, rx1 - 3.0)
+        fy1 = max(2.0, ry1 - 3.0)
+        fx2 = min(float(img_w - 3), rx2 + 3.0)
+        fy2 = min(float(img_h - 3), ry2 + 3.0)
+        _draw_dashed_rect(odraw, (fx1, fy1, fx2, fy2), (col[0], col[1], col[2], 230), width=2, dash=7, gap=4)
+
+        lbl = f"{cl['id']} ({cl['count']})"
+        bb = odraw.textbbox((0, 0), lbl, font=font)
+        tw, th = bb[2] - bb[0], bb[3] - bb[1]
+        pw, ph = float(tw + 10), float(th + 4)
+        pill_slots = (
+            (fx1, fy1 - ph - 3.0),
+            (fx1, fy2 + 3.0),
+            (fx2 - pw, fy1 - ph - 3.0),
+            (fx2 - pw, fy2 + 3.0),
+            (fx2 + 3.0, fy1),
+            (fx1 - pw - 3.0, fy1),
+        )
+        chosen_pill = None
+        for px1, py1 in pill_slots:
+            cand = (max(1.0, min(img_w - pw - 1.0, px1)), max(1.0, min(img_h - ph - 1.0, py1)))
+            pr = (cand[0], cand[1], cand[0] + pw, cand[1] + ph)
+            if all(_rect_intersect_area(pr, pb) == 0.0 for pb in placed_badges) and all(
+                _rect_intersect_area(pr, er) == 0.0 for er in all_elem_rects
+            ):
+                chosen_pill = pr
+                break
+        if chosen_pill is None:
+            px1 = max(1.0, min(img_w - pw - 1.0, fx1))
+            py1 = max(1.0, fy1 - ph - 3.0) if fy1 - ph - 3.0 >= 1.0 else min(img_h - ph - 1.0, fy2 + 3.0)
+            chosen_pill = (px1, py1, px1 + pw, py1 + ph)
+        placed_badges.append(chosen_pill)
+        odraw.rounded_rectangle(
+            chosen_pill,
+            radius=4,
+            fill=(15, 23, 42, 235),
+            outline=(col[0], col[1], col[2], 255),
+            width=1,
+        )
+        odraw.text((chosen_pill[0] + 5, chosen_pill[1] + 2 - bb[1]), lbl, fill=(col[0], col[1], col[2], 255), font=font)
+
+        member_ids: list[str] = []
+        for m_idx in cl["_member_indices"]:
+            all_items[m_idx]["cluster_id"] = cl["id"]
+            all_items[m_idx]["label_drawn"] = False
+            member_ids.append(all_items[m_idx]["id"])
+        clean_clusters.append(
+            {
+                "id": cl["id"],
+                "count": cl["count"],
+                "bounds": cl["bounds"],
+                "center": cl["center"],
+                "zoom_params": cl["zoom_params"],
+                "member_ids": member_ids,
+            }
+        )
+
+    # 2) Draw Normal / Edge elements with thin 4-corner L-brackets + strictly collision-free badges
+    omitted_crowded_ids: list[str] = []
+    for i in normal_indices:
+        it = all_items[i]
+        x1, y1, x2, y2 = all_elem_rects[i]
+        ew, eh = x2 - x1, y2 - y1
+        col = it["_color"]
+        # Brightened 2px 4-corner L-brackets (~92% opacity) stay razor-crisp after JPEG compression
+        # on both dark and light themes while keeping icon centers 100% unobstructed.
+        rgba = (min(255, col[0] + 28), min(255, col[1] + 28), min(255, col[2] + 28), 235)
+        arm = max(5, min(10, int(min(ew, eh) * 0.28)))
+        odraw.line([(x1, y1 + arm), (x1, y1), (x1 + arm, y1)], fill=rgba, width=2)
+        odraw.line([(x2 - arm, y1), (x2, y1), (x2, y1 + arm)], fill=rgba, width=2)
+        odraw.line([(x1, y2 - arm), (x1, y2), (x1 + arm, y2)], fill=rgba, width=2)
+        odraw.line([(x2 - arm, y2), (x2, y2), (x2, y2 - arm)], fill=rgba, width=2)
+
+        lbl = str(it["id"])
+        bb = odraw.textbbox((0, 0), lbl, font=font)
+        tw, th = bb[2] - bb[0], bb[3] - bb[1]
+        bdw, bdh = float(tw + 6), float(th + 4)
+        cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+
+        # 8 outside directions strictly non-overlapping with ALL elements & prior badges
+        slots: list[tuple[float, float, bool]] = [
+            (cx - bdw / 2.0, y1 - bdh - 2.0, False),    # Top
+            (cx - bdw / 2.0, y2 + 2.0, False),          # Bottom
+            (x2 + 2.0, cy - bdh / 2.0, False),          # Right
+            (x1 - bdw - 2.0, cy - bdh / 2.0, False),    # Left
+            (x2 - bdw, y1 - bdh - 2.0, False),          # Top-Right
+            (x1, y1 - bdh - 2.0, False),                # Top-Left
+            (x2 - bdw, y2 + 2.0, False),                # Bottom-Right
+            (x1, y2 + 2.0, False),                      # Bottom-Left
+        ]
+        # Spacious tile/button interior top-left corner exception (e.g. >=64x30px zoomed tiles or large buttons;
+        # keeps center icon/text completely clear while allowing 100% labeling on zoomed auto-unclustered grids)
+        if ew >= 3.2 * bdw and eh >= 2.5 * bdh:
+            slots.append((x1 + 3.0, y1 + 3.0, True))
+
+        chosen = None
+        for px1, py1, is_inner in slots:
+            cand = (px1, py1, px1 + bdw, py1 + bdh)
+            if cand[0] < 1.0 or cand[1] < 1.0 or cand[2] > img_w - 1.0 or cand[3] > img_h - 1.0:
+                continue
+            if any(_rect_intersect_area(cand, pb) > 0.0 for pb in placed_badges):
+                continue
+            hit_elem = False
+            for j, er in enumerate(all_elem_rects):
+                if is_inner and j == i:
+                    continue
+                if _rect_intersect_area(cand, er) > 0.0:
+                    hit_elem = True
+                    break
+            if not hit_elem:
+                chosen = cand
+                break
+
+        if chosen is not None:
+            placed_badges.append(chosen)
+            odraw.rounded_rectangle(chosen, radius=3, fill=(col[0], col[1], col[2], 225))
+            odraw.text((chosen[0] + 3, chosen[1] + 2 - bb[1]), lbl, fill=(255, 255, 255, 255), font=font)
+            it["label_drawn"] = True
+        else:
+            # Orphan cramped icon: omit badge rather than occluding neighboring UI pixels!
+            it["label_drawn"] = False
+            it["label_omitted"] = True
+            omitted_crowded_ids.append(lbl)
+
+    for it in all_items:
+        it.pop("_kind", None)
+        it.pop("_color", None)
+
+    out_im = Image.alpha_composite(im.convert("RGBA"), overlay).convert("RGB")
+    return out_im, clean_clusters, omitted_crowded_ids
+
+
 def _draw_badge(draw: ImageDraw.ImageDraw, font, label: str, x1: float, y1: float, x2: float, y2: float, color, img_w: int, img_h: int):
     # Measure text
     bbox = draw.textbbox((0, 0), label, font=font)
@@ -1054,78 +1605,318 @@ def _draw_badge(draw: ImageDraw.ImageDraw, font, label: str, x1: float, y1: floa
     draw.text((bx + pad_x, by + pad_y - bbox[1]), label, fill=(255, 255, 255), font=font)
 
 
-def _draw_grid(im: Image.Image, font, wx: float, wy: float, scale_x: float, scale_y: float) -> Image.Image:
+def _choose_ruler_steps(ww: float, wh: float, scale_x: float, scale_y: float) -> tuple[int, int]:
+    """Choose adaptive (major_step, minor_step) in 1:1 physical screen pixels so labels never overlap."""
+    max_span = max(float(ww), float(wh))
+    sx = max(0.05, float(scale_x))
+    sy = max(0.05, float(scale_y))
+    if max_span <= 240:
+        min_pref = 20
+    elif max_span <= 420:
+        min_pref = 20 if sx >= 2.25 else 25
+    elif max_span <= 760:
+        min_pref = 50
+    elif max_span <= 1500:
+        min_pref = 100
+    else:
+        min_pref = 200
+
+    candidates = (10, 20, 25, 50, 100, 200, 250, 500)
+    major = 500
+    for c in candidates:
+        if c < min_pref:
+            continue
+        if c * sx >= 44.0 and c * sy >= 24.0:
+            major = c
+            break
+
+    minor_map = {
+        10: 5,
+        20: 10,
+        25: 5,
+        50: 10,
+        100: 25,
+        200: 50,
+        250: 50,
+        500: 100,
+    }
+    minor = minor_map.get(major, max(5, major // 4))
+    min_scale = min(sx, sy)
+    if minor * min_scale < 8.0:
+        half = major // 2
+        minor = half if (half * min_scale >= 8.0 and major % 2 == 0) else 0
+    return major, minor
+
+
+def _draw_external_ruler(
+    im: Image.Image,
+    font,
+    wx: float,
+    wy: float,
+    scale_x: float,
+    scale_y: float,
+    *,
+    grid_lines: bool = True,
+    highlight_center: tuple[float, float] | None = None,
+) -> tuple[Image.Image, dict]:
     """
-    Draw a non-intrusive physical-screen coordinate ruler along all 4 edges with ultra-faint
-    translucent guide lines (never obscuring body text). Works identically on zoomed or downsampled images.
+    Frame `im` inside a Photoshop/Figma-style external dark coordinate ruler along all 4 sides.
+    - ZERO UI pixels are occluded by numbers, pills, or tick marks (all ticks & labels sit strictly
+      outside the original UI rectangle).
+    - Optional ultra-faint internal hairline guides (~11% opacity) can be turned off (`grid_lines=False`)
+      for 100% pixel-exact untouched interior content.
+    - Adaptive physical coordinate ticks always stay 1:1 with true Windows screen pixels (including
+      zoomed crops, downsampled frames, and negative-coordinate secondary monitors).
     """
-    img_w, img_h = im.size
+    content = im.convert("RGB")
+    img_w, img_h = content.size
     ww = img_w / scale_x if scale_x > 0 else float(img_w)
     wh = img_h / scale_y if scale_y > 0 else float(img_h)
-    max_span = max(ww, wh)
-    if max_span <= 600:
-        step = 50
-    elif max_span <= 1400:
-        step = 100
-    else:
-        step = 200
+    major, minor = _choose_ruler_steps(ww, wh, scale_x, scale_y)
 
-    overlay = Image.new("RGBA", (img_w, img_h), (0, 0, 0, 0))
-    odraw = ImageDraw.Draw(overlay)
-    line_rgba = (30, 144, 255, 40)      # ~16% translucent guide line
-    tick_rgba = (255, 215, 0, 220)      # Crisp 7px border tick
-    pill_bg = (18, 24, 34, 185)         # Compact translucent label badge
-    pill_fg = (255, 238, 110, 255)
-    tick_len = 7
-    corner_pad = 44
+    # Optional ultra-faint internal hairline guides (~11% opacity) on major physical multiples only
+    if grid_lines:
+        overlay = Image.new("RGBA", (img_w, img_h), (0, 0, 0, 0))
+        odraw = ImageDraw.Draw(overlay)
+        guide_rgba = (56, 189, 248, 28)  # ~11% translucent sky-cyan hairline
+        first_sx = int(math.ceil(wx / major) * major)
+        sx = first_sx
+        while sx <= wx + ww + 1e-6:
+            ox = int(round((sx - wx) * scale_x))
+            if 0 < ox < img_w:
+                odraw.line([(ox, 0), (ox, img_h - 1)], fill=guide_rgba, width=1)
+            sx += major
+        first_sy = int(math.ceil(wy / major) * major)
+        sy = first_sy
+        while sy <= wy + wh + 1e-6:
+            oy = int(round((sy - wy) * scale_y))
+            if 0 < oy < img_h:
+                odraw.line([(0, oy), (img_w - 1, oy)], fill=guide_rgba, width=1)
+            sy += major
+        content = Image.alpha_composite(content.convert("RGBA"), overlay).convert("RGB")
 
-    # Vertical lines + top/bottom edge labels snapped to clean physical screen multiples
-    first_sx = int(math.ceil(wx / step) * step)
+    # Measure label extents so negative / 4-digit coordinates never clip
+    probe = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+    y_samples = [str(int(math.floor(wy))), str(int(math.ceil(wy + wh))), "-1000"]
+    max_y_w = 0
+    max_lbl_h = 10
+    for s in y_samples:
+        bb = probe.textbbox((0, 0), s, font=font)
+        max_y_w = max(max_y_w, bb[2] - bb[0])
+        max_lbl_h = max(max_lbl_h, bb[3] - bb[1])
+
+    tick_major = 8
+    tick_minor = 4
+    mt = max(26, max_lbl_h + tick_major + 8)
+    mb = mt
+    ml = max(44, max_y_w + tick_major + 10)
+    mr = ml
+
+    canvas_w = ml + img_w + mr
+    canvas_h = mt + img_h + mb
+    bar_bg = (20, 25, 35)
+    corner_bg = (14, 18, 26)
+    border_col = (71, 85, 105)
+    major_tick_col = (250, 204, 21)   # crisp amber tick
+    minor_tick_col = (100, 116, 139)  # cool slate minor tick
+    label_col = (248, 250, 252)       # high-contrast crisp white
+    corner_txt_col = (148, 163, 184)
+    center_col = (251, 113, 133)      # vivid coral marker strictly on outer frame
+
+    canvas = Image.new("RGB", (canvas_w, canvas_h), bar_bg)
+    canvas.paste(content, (ml, mt))
+    draw = ImageDraw.Draw(canvas)
+
+    # 4 corner squares strictly outside UI rectangle
+    draw.rectangle([0, 0, ml - 1, mt - 1], fill=corner_bg)
+    draw.rectangle([ml + img_w, 0, canvas_w - 1, mt - 1], fill=corner_bg)
+    draw.rectangle([0, mt + img_h, ml - 1, canvas_h - 1], fill=corner_bg)
+    draw.rectangle([ml + img_w, mt + img_h, canvas_w - 1, canvas_h - 1], fill=corner_bg)
+
+    # Subtle 1px frame border strictly 1px OUTSIDE UI pixels
+    draw.line([(ml - 1, mt - 1), (ml + img_w, mt - 1)], fill=border_col, width=1)
+    draw.line([(ml - 1, mt + img_h), (ml + img_w, mt + img_h)], fill=border_col, width=1)
+    draw.line([(ml - 1, mt - 1), (ml - 1, mt + img_h)], fill=border_col, width=1)
+    draw.line([(ml + img_w, mt - 1), (ml + img_w, mt + img_h)], fill=border_col, width=1)
+
+    # Subtle "px" tag in top-left corner square
+    px_bb = draw.textbbox((0, 0), "px", font=font)
+    px_tw, px_th = px_bb[2] - px_bb[0], px_bb[3] - px_bb[1]
+    draw.text(
+        (max(2, (ml - px_tw) // 2), max(1, (mt - px_th) // 2) - px_bb[1]),
+        "px",
+        fill=corner_txt_col,
+        font=font,
+    )
+
+    # Minor X ticks (top & bottom outer margins)
+    if minor > 0:
+        first_mx = int(math.ceil(wx / minor) * minor)
+        sx = first_mx
+        while sx <= wx + ww + 1e-6:
+            if sx % major != 0:
+                ox = int(round((sx - wx) * scale_x))
+                if 0 <= ox <= img_w:
+                    px = ml + ox
+                    draw.line([(px, mt - tick_minor), (px, mt - 1)], fill=minor_tick_col, width=1)
+                    draw.line([(px, mt + img_h), (px, mt + img_h + tick_minor - 1)], fill=minor_tick_col, width=1)
+            sx += minor
+
+    # Major X ticks + labels (top & bottom outer margins)
+    first_sx = int(math.ceil(wx / major) * major)
     sx = first_sx
-    while sx < wx + ww:
-        px = int(round((sx - wx) * scale_x))
-        if corner_pad <= px <= img_w - corner_pad:
-            odraw.line([(px, 0), (px, img_h)], fill=line_rgba, width=1)
-            odraw.line([(px, 0), (px, tick_len)], fill=tick_rgba, width=2)
-            odraw.line([(px, img_h - tick_len), (px, img_h)], fill=tick_rgba, width=2)
+    last_x_right = -10**9
+    while sx <= wx + ww + 1e-6:
+        ox = int(round((sx - wx) * scale_x))
+        if 0 <= ox <= img_w:
+            px = ml + ox
+            draw.line([(px, mt - tick_major), (px, mt - 1)], fill=major_tick_col, width=2)
+            draw.line([(px, mt + img_h), (px, mt + img_h + tick_major - 1)], fill=major_tick_col, width=2)
             lbl = str(sx)
-            bb = odraw.textbbox((0, 0), lbl, font=font)
+            bb = draw.textbbox((0, 0), lbl, font=font)
             tw, th = bb[2] - bb[0], bb[3] - bb[1]
-            # Top label
-            lx = max(2, min(img_w - tw - 6, px - tw // 2 - 2))
-            odraw.rectangle([lx, tick_len + 1, lx + tw + 4, tick_len + th + 5], fill=pill_bg)
-            odraw.text((lx + 2, tick_len + 2 - bb[1]), lbl, fill=pill_fg, font=font)
-            # Bottom label
-            by = img_h - tick_len - th - 6
-            if by > tick_len + th + 12:
-                odraw.rectangle([lx, by, lx + tw + 4, by + th + 4], fill=pill_bg)
-                odraw.text((lx + 2, by + 1 - bb[1]), lbl, fill=pill_fg, font=font)
-        sx += step
+            lx = max(ml + 1, min(ml + img_w - tw - 1, px - tw // 2))
+            if lx >= last_x_right + 4:
+                ty = max(1, (mt - tick_major - th) // 2) - bb[1]
+                by = mt + img_h + tick_major + max(1, (mb - tick_major - th) // 2) - bb[1]
+                draw.text((lx, ty), lbl, fill=label_col, font=font)
+                draw.text((lx, by), lbl, fill=label_col, font=font)
+                last_x_right = lx + tw
+        sx += major
 
-    # Horizontal lines + left/right edge labels snapped to clean physical screen multiples
-    first_sy = int(math.ceil(wy / step) * step)
+    # Minor Y ticks (left & right outer margins)
+    if minor > 0:
+        first_my = int(math.ceil(wy / minor) * minor)
+        sy = first_my
+        while sy <= wy + wh + 1e-6:
+            if sy % major != 0:
+                oy = int(round((sy - wy) * scale_y))
+                if 0 <= oy <= img_h:
+                    py = mt + oy
+                    draw.line([(ml - tick_minor, py), (ml - 1, py)], fill=minor_tick_col, width=1)
+                    draw.line([(ml + img_w, py), (ml + img_w + tick_minor - 1, py)], fill=minor_tick_col, width=1)
+            sy += minor
+
+    # Major Y ticks + labels (left & right outer margins)
+    first_sy = int(math.ceil(wy / major) * major)
     sy = first_sy
-    while sy < wy + wh:
-        py = int(round((sy - wy) * scale_y))
-        if corner_pad <= py <= img_h - corner_pad:
-            odraw.line([(0, py), (img_w, py)], fill=line_rgba, width=1)
-            odraw.line([(0, py), (tick_len, py)], fill=tick_rgba, width=2)
-            odraw.line([(img_w - tick_len, py), (img_w, py)], fill=tick_rgba, width=2)
+    last_y_bottom = -10**9
+    while sy <= wy + wh + 1e-6:
+        oy = int(round((sy - wy) * scale_y))
+        if 0 <= oy <= img_h:
+            py = mt + oy
+            draw.line([(ml - tick_major, py), (ml - 1, py)], fill=major_tick_col, width=2)
+            draw.line([(ml + img_w, py), (ml + img_w + tick_major - 1, py)], fill=major_tick_col, width=2)
             lbl = str(sy)
-            bb = odraw.textbbox((0, 0), lbl, font=font)
+            bb = draw.textbbox((0, 0), lbl, font=font)
             tw, th = bb[2] - bb[0], bb[3] - bb[1]
-            ly = max(2, min(img_h - th - 6, py - th // 2 - 2))
-            # Left label
-            odraw.rectangle([tick_len + 1, ly, tick_len + tw + 5, ly + th + 4], fill=pill_bg)
-            odraw.text((tick_len + 3, ly + 1 - bb[1]), lbl, fill=pill_fg, font=font)
-            # Right label
-            rx = img_w - tick_len - tw - 6
-            if rx > tick_len + tw + 12:
-                odraw.rectangle([rx, ly, rx + tw + 4, ly + th + 4], fill=pill_bg)
-                odraw.text((rx + 2, ly + 1 - bb[1]), lbl, fill=pill_fg, font=font)
-        sy += step
+            ly = max(mt + 1, min(mt + img_h - th - 1, py - th // 2))
+            if ly >= last_y_bottom + 3:
+                lx = max(2, ml - tick_major - 4 - tw)
+                rx = ml + img_w + tick_major + 4
+                draw.text((lx, ly - bb[1]), lbl, fill=label_col, font=font)
+                draw.text((rx, ly - bb[1]), lbl, fill=label_col, font=font)
+                last_y_bottom = ly + th
+        sy += major
 
-    return Image.alpha_composite(im.convert("RGBA"), overlay).convert("RGB")
+    # Optional center-point indicator triangles strictly on the 4 external margin edges (zero interior occlusion)
+    if highlight_center is not None:
+        cx_phys, cy_phys = float(highlight_center[0]), float(highlight_center[1])
+        if wx <= cx_phys <= wx + ww:
+            px_c = ml + int(round((cx_phys - wx) * scale_x))
+            draw.polygon([(px_c, mt - 1), (px_c - 4, mt - 7), (px_c + 4, mt - 7)], fill=center_col)
+            draw.polygon([(px_c, mt + img_h), (px_c - 4, mt + img_h + 6), (px_c + 4, mt + img_h + 6)], fill=center_col)
+        if wy <= cy_phys <= wy + wh:
+            py_c = mt + int(round((cy_phys - wy) * scale_y))
+            draw.polygon([(ml - 1, py_c), (ml - 7, py_c - 4), (ml - 7, py_c + 4)], fill=center_col)
+            draw.polygon([(ml + img_w, py_c), (ml + img_w + 6, py_c - 4), (ml + img_w + 6, py_c + 4)], fill=center_col)
+
+    ruler_meta = {
+        "style": "external_margin",
+        "occludes_content": False,
+        "grid_lines": bool(grid_lines),
+        "step_px": int(major),
+        "minor_step_px": int(minor),
+        "margins": {"left": ml, "top": mt, "right": mr, "bottom": mb},
+        "content_rect": [ml, mt, img_w, img_h],
+        "scale_x": round(float(scale_x), 4),
+        "scale_y": round(float(scale_y), 4),
+    }
+    return canvas, ruler_meta
+
+
+def _draw_grid(
+    im: Image.Image,
+    font,
+    wx: float,
+    wy: float,
+    scale_x: float,
+    scale_y: float,
+    *,
+    grid_lines: bool = True,
+    highlight_center: tuple[float, float] | None = None,
+) -> Image.Image:
+    """Backward-compatible wrapper returning the external zero-occlusion margin ruler image."""
+    framed, _meta = _draw_external_ruler(
+        im,
+        font,
+        wx,
+        wy,
+        scale_x,
+        scale_y,
+        grid_lines=grid_lines,
+        highlight_center=highlight_center,
+    )
+    return framed
+
+
+def resolve_center_region(
+    center_x: int | float,
+    center_y: int | float,
+    crop_width: int = 400,
+    crop_height: int = 260,
+    bounds: tuple[int, int, int, int] | list[int] | None = None,
+) -> tuple[list[int], bool]:
+    """
+    Compute a physical screen crop [x, y, w, h] centered at (center_x, center_y),
+    sliding cleanly inward at display/window edges to preserve full crop dimensions
+    without going out of bounds. Supports negative-coordinate multi-monitor layouts.
+    Returns (region_list, was_clamped).
+    """
+    cw_req = max(64, min(1920, int(crop_width)))
+    ch_req = max(64, min(1440, int(crop_height)))
+    cx = float(center_x)
+    cy = float(center_y)
+
+    if bounds is not None and len(bounds) == 4:
+        bx, by, bw, bh = [int(round(float(v))) for v in bounds]
+    else:
+        if str(SCRIPT_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPT_DIR))
+        import vision_tools
+
+        bx = by = bw = bh = 0
+        try:
+            for m in vision_tools.list_monitors():
+                mx, my, mw, mh = [int(v) for v in m["bounds"]]
+                if mx <= cx < mx + mw and my <= cy < my + mh:
+                    bx, by, bw, bh = mx, my, mw, mh
+                    break
+        except Exception:
+            pass
+        if bw <= 0 or bh <= 0:
+            bx, by, bw, bh = vision_tools.virtual_desktop_bounds()
+
+    bw = max(1, bw)
+    bh = max(1, bh)
+    rw = max(1, min(cw_req, bw))
+    rh = max(1, min(ch_req, bh))
+    ideal_x = int(round(cx - rw / 2.0))
+    ideal_y = int(round(cy - rh / 2.0))
+    rx = max(bx, min(bx + bw - rw, ideal_x))
+    ry = max(by, min(by + bh - rh, ideal_y))
+    was_clamped = (rx != ideal_x) or (ry != ideal_y) or (rw != cw_req) or (rh != ch_req)
+    return [int(rx), int(ry), int(rw), int(rh)], was_clamped
 
 
 def _screen_origin_bounds(screen_index: int, img_w: int, img_h: int) -> tuple[float, float, float, float]:
@@ -1381,8 +2172,8 @@ def cmd_annotate(args):
     ocr_base_im = im if ocr_source_png is None else None
     ocr_src_w, ocr_src_h = img_w, img_h
     zoom = float(getattr(args, "zoom", 1.0) or 1.0)
-    if zoom < 1.0 or zoom > 3.0:
-        zoom = max(1.0, min(3.0, zoom))
+    if zoom < 1.0 or zoom > 4.0:
+        zoom = max(1.0, min(4.0, zoom))
     if zoom != 1.0:
         im = im.resize((int(round(img_w * zoom)), int(round(img_h * zoom))), Image.Resampling.LANCZOS)
         img_w, img_h = im.size
@@ -1448,6 +2239,9 @@ def cmd_annotate(args):
 
             walk(sdata.get("tree"))
 
+    raw_uia_count = len(uia_items)
+    uia_items, dedup_dropped_count = deduplicate_uia_elements(uia_items, img_w, img_h)
+
     # Count non-titlebar client controls to decide whether auto-OCR should kick in
     chrome_aids = {"Minimize-Restore", "Maximize-Restore", "Close", "SystemMenuBar", "TitleBar"}
     client_uia_count = sum(
@@ -1469,15 +2263,28 @@ def cmd_annotate(args):
             ocr_sx = (img_w / float(ocr_src_w)) if ocr_src_w > 0 else 1.0
             ocr_sy = (img_h / float(ocr_src_h)) if ocr_src_h > 0 else 1.0
             raw_matches = match_ocr_query(ocr_res, None)
-            uia_pboxes = [it["_pixel_box"] for it in uia_items]
             drawn_ocr_boxes = []
             idx_t = 1
             for m in raw_matches:
                 mpb = m["pixel_box"]
                 pb = [mpb[0] * ocr_sx, mpb[1] * ocr_sy, mpb[2] * ocr_sx, mpb[3] * ocr_sy]
-                # Skip OCR lines that heavily overlap an already-labeled UIA box (unless --ocr explicitly forced)
-                if not args.ocr and any(_box_iou(pb, ub) > 0.65 for ub in uia_pboxes):
-                    continue
+                ocx, ocy = pb[0] + pb[2] / 2.0, pb[1] + pb[3] / 2.0
+                m_norm = re.sub(r"\s+", "", str(m.get("text") or "")).casefold()
+                # Skip OCR lines that duplicate an already-kept UIA control (true IoU >= 0.60 or same-name inside UIA)
+                if not args.ocr:
+                    dup_uia = False
+                    for u_it in uia_items:
+                        ub = u_it["_pixel_box"]
+                        if _true_iou(pb, ub) >= 0.60:
+                            dup_uia = True
+                            break
+                        if ub[0] <= ocx <= ub[0] + ub[2] and ub[1] <= ocy <= ub[1] + ub[3]:
+                            u_norm = re.sub(r"\s+", "", str(u_it.get("name") or "")).casefold()
+                            if m_norm and u_norm and (m_norm in u_norm or u_norm in m_norm):
+                                dup_uia = True
+                                break
+                    if dup_uia:
+                        continue
                 # Avoid drawing two overlapping OCR boxes for the same button from dual passes
                 if any(_box_iou(pb, ob) > 0.50 for ob in drawn_ocr_boxes):
                     continue
@@ -1497,30 +2304,37 @@ def cmd_annotate(args):
                 )
                 idx_t += 1
 
-    # 3. Draw annotations
-    badge_font = _load_font(14)
+    # 3. Draw zero-occlusion smart annotations FIRST on content coords, then apply external margin ruler (Mode B default ON, grid_lines=False)
     grid_font = _load_font(11)
     draw_boxes = getattr(args, "draw_boxes", True)
+    ruler_meta = None
+    dense_clusters: list[dict] = []
+    omitted_crowded_ids: list[str] = []
 
-    if args.grid:
-        im = _draw_grid(im, grid_font, wx, wy, scale_x, scale_y)
-    draw = ImageDraw.Draw(im)
+    if draw_boxes:
+        im, dense_clusters, omitted_crowded_ids = _draw_smart_annotations(im, uia_items, ocr_items, grid_font)
+        for it in uia_items:
+            it.pop("_pixel_box", None)
+        for it in ocr_items:
+            it.pop("_pixel_box", None)
+    else:
+        for i, it in enumerate(uia_items, 1):
+            it["id"] = str(i)
+            it.pop("_pixel_box", None)
+        for it in ocr_items:
+            it.pop("_pixel_box", None)
 
-    for i, it in enumerate(uia_items, 1):
-        it["id"] = str(i)
-        color = UIA_PALETTE[(i - 1) % len(UIA_PALETTE)]
-        x, y, w, h = it.pop("_pixel_box")
-        if draw_boxes:
-            x2, y2 = min(img_w - 1, x + w), min(img_h - 1, y + h)
-            draw.rectangle([x, y, x2, y2], outline=color, width=2)
-            _draw_badge(draw, badge_font, str(i), x, y, x2, y2, color, img_w, img_h)
-
-    for it in ocr_items:
-        x, y, w, h = it.pop("_pixel_box")
-        if draw_boxes:
-            x2, y2 = min(img_w - 1, x + w), min(img_h - 1, y + h)
-            draw.rectangle([x, y, x2, y2], outline=OCR_COLOR, width=2)
-            _draw_badge(draw, badge_font, it["id"], x, y, x2, y2, OCR_COLOR, img_w, img_h)
+    if getattr(args, "grid", True):
+        im, ruler_meta = _draw_external_ruler(
+            im,
+            grid_font,
+            wx,
+            wy,
+            scale_x,
+            scale_y,
+            grid_lines=bool(getattr(args, "grid_lines", False)),
+        )
+        img_w, img_h = im.size
 
     if out_img.suffix.lower() in (".jpg", ".jpeg"):
         im.save(out_img, format="JPEG", quality=88)
@@ -1554,13 +2368,19 @@ def cmd_annotate(args):
         else None,
         "snapshot_id": snapshot_id,
         "uia_count": len(uia_items),
+        "raw_uia_count": raw_uia_count,
+        "dedup_dropped_count": dedup_dropped_count,
         "client_uia_count": client_uia_count,
+        "dense_clusters": dense_clusters,
+        "omitted_crowded_ids": omitted_crowded_ids,
         "ocr_triggered": should_ocr,
         "ocr_lang": ocr_lang_used,
         "ocr_count": len(ocr_items),
         "uia_elements": uia_items,
         "ocr_elements": ocr_items,
     }
+    if ruler_meta is not None:
+        result["ruler"] = ruler_meta
     if blank_client_warning:
         result["blank_client_warning"] = True
         result["blank_client_hint"] = "Window client area appears unpainted/solid; focus the window or use screen=True if it is a background hardware-accelerated window."
@@ -2047,11 +2867,45 @@ def cmd_smart_input(args):
 def cmd_screenshot(args):
     t0 = time.perf_counter()
     _maybe_sweep_temp_files()
+    raw_region = getattr(args, "region", None)
+    raw_center = getattr(args, "center", None)
+    if raw_region and raw_center:
+        return _finish({"ok": False, "error": "Specify either region or center, not both."}, 1)
+
     win = None
     if not args.screen:
         win = resolve_window(args.window_id, args.app)
         if not win:
             return _finish({"ok": False, "error": "Target window not found. Run agent-desktop list-windows first."}, 1)
+
+    eff_region_str = raw_region
+    highlight_center: tuple[float, float] | None = None
+    center_clamped = False
+    if raw_center:
+        try:
+            parts = [float(v.strip()) for v in str(raw_center).split(",")]
+            if len(parts) != 2:
+                raise ValueError("center must be x,y")
+            cx, cy = parts[0], parts[1]
+        except Exception:
+            return _finish({"ok": False, "error": "center must be 'x,y' in physical screen pixels."}, 1)
+        win_bounds = None
+        if win is not None:
+            wb = win.get("bounds") or {}
+            wb_w = int(round(float(wb.get("width", 0) or 0)))
+            wb_h = int(round(float(wb.get("height", 0) or 0)))
+            if wb_w >= 32 and wb_h >= 32:
+                win_bounds = [
+                    int(round(float(wb.get("x", 0) or 0))),
+                    int(round(float(wb.get("y", 0) or 0))),
+                    wb_w,
+                    wb_h,
+                ]
+        crop_w = int(getattr(args, "crop_width", 400) or 400)
+        crop_h = int(getattr(args, "crop_height", 260) or 260)
+        resolved_reg, center_clamped = resolve_center_region(cx, cy, crop_w, crop_h, bounds=win_bounds)
+        eff_region_str = f"{resolved_reg[0]},{resolved_reg[1]},{resolved_reg[2]},{resolved_reg[3]}"
+        highlight_center = (cx, cy)
 
     ts = int(time.time() * 1000)
     raw_png = TEMP_DIR / f"shot_raw_{ts}.png"
@@ -2066,7 +2920,7 @@ def cmd_screenshot(args):
     if args.screen:
         try:
             im, wx, wy, ww, wh, applied_region = _fast_capture_screen(
-                getattr(args, "screen_index", 0), getattr(args, "region", None)
+                getattr(args, "screen_index", 0), eff_region_str
             )
             img_w, img_h = im.size
             scale_x = (img_w / ww) if ww > 0 else 1.0
@@ -2078,7 +2932,7 @@ def cmd_screenshot(args):
             im = None
     elif win is not None:
         try:
-            fg_fast = _fast_capture_foreground_window(win, getattr(args, "region", None))
+            fg_fast = _fast_capture_foreground_window(win, eff_region_str)
             if fg_fast is not None:
                 im, wx, wy, ww, wh, applied_region = fg_fast
                 img_w, img_h = im.size
@@ -2090,6 +2944,7 @@ def cmd_screenshot(args):
         except Exception:
             im = None
 
+    ruler_meta = None
     try:
         if im is None:
             shot_cmd = ["screenshot"]
@@ -2114,8 +2969,8 @@ def cmd_screenshot(args):
             scale_x = (img_w / ww) if ww > 0 else 1.0
             scale_y = (img_h / wh) if wh > 0 else 1.0
 
-            if getattr(args, "region", None):
-                rx, ry, rw, rh = [float(v) for v in args.region.split(",")]
+            if eff_region_str:
+                rx, ry, rw, rh = [float(v) for v in eff_region_str.split(",")]
                 if rw <= 0 or rh <= 0:
                     return _finish({"ok": False, "error": "Region width and height must be positive."}, 1)
                 cx1 = max(0, min(img_w - 1, int(round((rx - wx) * scale_x))))
@@ -2133,8 +2988,9 @@ def cmd_screenshot(args):
                 applied_region = [int(round(wx)), int(round(wy)), int(round(ww)), int(round(wh))]
 
         orig_size = [img_w, img_h]
-        zoom = float(getattr(args, "zoom", 1.0) or 1.0)
-        zoom = max(1.0, min(3.0, zoom))
+        raw_zoom = getattr(args, "zoom", None)
+        zoom = (2.0 if highlight_center is not None else 1.0) if raw_zoom is None else float(raw_zoom)
+        zoom = max(1.0, min(4.0, zoom))
         if zoom != 1.0:
             im = im.resize((int(round(img_w * zoom)), int(round(img_h * zoom))), Image.Resampling.LANCZOS)
             img_w, img_h = im.size
@@ -2149,8 +3005,20 @@ def cmd_screenshot(args):
             scale_x = (img_w / ww) if ww > 0 else 1.0
             scale_y = (img_h / wh) if wh > 0 else 1.0
 
-        if getattr(args, "grid", False):
-            im = _draw_grid(im, _load_font(11), wx, wy, scale_x, scale_y)
+        raw_grid = getattr(args, "grid", None)
+        use_grid = (highlight_center is not None) if raw_grid is None else bool(raw_grid)
+        if use_grid:
+            im, ruler_meta = _draw_external_ruler(
+                im,
+                _load_font(11),
+                wx,
+                wy,
+                scale_x,
+                scale_y,
+                grid_lines=bool(getattr(args, "grid_lines", True)),
+                highlight_center=highlight_center,
+            )
+            img_w, img_h = im.size
 
         quality = max(40, min(95, int(getattr(args, "quality", 85) or 85)))
         if out_img.suffix.lower() in (".jpg", ".jpeg"):
@@ -2185,6 +3053,11 @@ def cmd_screenshot(args):
         if win
         else None,
     }
+    if highlight_center is not None:
+        result["center"] = [int(round(highlight_center[0])), int(round(highlight_center[1]))]
+        result["center_clamped"] = bool(center_clamped)
+    if ruler_meta is not None:
+        result["ruler"] = ruler_meta
     if blank_client_warning:
         result["blank_client_warning"] = True
         result["blank_client_hint"] = "Window client area appears unpainted/solid; focus the window or use screen=True if it is a background hardware-accelerated window."
@@ -2400,9 +3273,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ann.add_argument("--ocr", action="store_true", help="Always overlay Windows Native OCR boxes")
     p_ann.add_argument("--no-auto-ocr", dest="auto_ocr", action="store_false", default=True, help="Disable auto-OCR fallback when UIA tree is sparse")
     p_ann.add_argument("--lang", default="zh-Hans-CN", help="WinRT OCR language tag (default: zh-Hans-CN)")
-    p_ann.add_argument("--grid", action="store_true", help="Overlay absolute-screen coordinate ruler grid")
+    p_ann.add_argument("--grid", dest="grid", action="store_true", default=True, help="Frame image with external zero-occlusion physical coordinate ruler (default: on)")
+    p_ann.add_argument("--no-grid", dest="grid", action="store_false", help="Disable external physical coordinate ruler")
+    p_ann.add_argument("--grid-lines", dest="grid_lines", action="store_true", default=False, help="Enable faint internal guide lines when --grid is enabled (default: off)")
+    p_ann.add_argument("--no-grid-lines", dest="grid_lines", action="store_false", help="Omit faint internal guide lines when --grid is enabled (default)")
     p_ann.add_argument("--region", help="Crop to physical screen region x,y,w,h")
-    p_ann.add_argument("--zoom", type=float, default=1.0, help="Zoom factor (1.0-3.0) for cropped regions")
+    p_ann.add_argument("--zoom", type=float, default=1.0, help="Zoom factor (1.0-4.0) for cropped regions")
     p_ann.add_argument("--max-width", type=int, help="Downsample output width to at most N pixels (e.g. 1280 or 1440)")
     p_ann.add_argument("--no-draw-boxes", dest="draw_boxes", action="store_false", default=True, help="Keep clean image without drawing UIA/OCR boxes")
     p_ann.add_argument("--max-depth", type=int, help="Max UIA tree depth")
@@ -2416,10 +3292,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_shot.add_argument("--screen-index", type=int, default=0, help="Display index when using --screen (default: 0)")
     p_shot.add_argument("--out", help="Output JPEG/PNG path")
     p_shot.add_argument("--region", help="Crop to physical screen region x,y,w,h")
-    p_shot.add_argument("--zoom", type=float, default=1.0, help="Zoom factor (1.0-3.0)")
+    p_shot.add_argument("--center", help="Center-point zoom crop x,y in physical screen pixels (auto-clamps at edges, defaults to 400x260 @ 2.0x + external ruler)")
+    p_shot.add_argument("--crop-width", type=int, default=400, help="Crop width around --center in physical pixels (default: 400)")
+    p_shot.add_argument("--crop-height", type=int, default=260, help="Crop height around --center in physical pixels (default: 260)")
+    p_shot.add_argument("--zoom", type=float, default=None, help="Zoom factor (1.0-4.0; defaults to 2.0 with --center, else 1.0)")
     p_shot.add_argument("--max-width", type=int, help="Downsample output width to at most N pixels (e.g. 1280 or 1440)")
     p_shot.add_argument("--quality", type=int, default=85, help="JPEG quality (40-95)")
-    p_shot.add_argument("--grid", action="store_true", help="Overlay 4-edge physical-screen coordinate ruler + subtle translucent grid")
+    p_shot.add_argument("--grid", dest="grid", action="store_true", default=None, help="Frame with external zero-occlusion 4-edge physical coordinate ruler (default on with --center)")
+    p_shot.add_argument("--no-grid", dest="grid", action="store_false", help="Disable external coordinate ruler (even when using --center)")
+    p_shot.add_argument("--no-grid-lines", dest="grid_lines", action="store_false", default=True, help="Keep interior UI pixels 100% untouched (external frame ruler ticks only, no faint internal hairlines)")
     p_shot.set_defaults(func=cmd_screenshot)
 
     # ocr-find

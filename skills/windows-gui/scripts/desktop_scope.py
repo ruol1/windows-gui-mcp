@@ -711,11 +711,18 @@ _create_process_with_token = _bind(
 )
 
 
-def _launch_exe_as_medium_user(exe_path: Path, args: list[str] | None = None) -> int | None:
+def _launch_exe_as_medium_user(
+    exe_path: Path,
+    args: list[str] | None = None,
+    *,
+    creation_flags: int = 0,
+    hide_window: bool = False,
+) -> int | None:
     """
     When running inside an elevated (High Integrity) MCP daemon, spawn a normal desktop app
-    (e.g. Chrome/WeChat) using the desktop Shell (explorer.exe) primary token so the launched app
-    runs cleanly at standard Medium Integrity with full profile & drag-drop support.
+    (e.g. Chrome/WeChat) or silent helper worker using the desktop Shell (explorer.exe) primary
+    token so the launched process runs cleanly at standard Medium Integrity with full user profile,
+    COM ROT visibility, and drag-drop support.
     """
     sh_hwnd = shell_window()
     if not sh_hwnd:
@@ -739,13 +746,16 @@ def _launch_exe_as_medium_user(exe_path: Path, args: list[str] | None = None) ->
         cmdline_buf = ctypes.create_unicode_buffer(cmdline_str)
         si = _STARTUPINFOW()
         si.cb = ctypes.sizeof(_STARTUPINFOW)
+        if hide_window:
+            si.dwFlags = 0x00000001  # STARTF_USESHOWWINDOW
+            si.wShowWindow = 0       # SW_HIDE
         pi = _PROCESS_INFORMATION()
         ok = _create_process_with_token(
             h_dup,
             0x00000001,  # LOGON_WITH_PROFILE
             None,
             cmdline_buf,
-            0,
+            int(creation_flags),
             None,
             str(exe_path.parent),
             ctypes.byref(si),

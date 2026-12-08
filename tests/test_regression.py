@@ -40,16 +40,19 @@ SCRIPTS_DIR = PLUGIN_ROOT / "skills" / "windows-gui" / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import browser_ext_bridge
 import cdp_bridge
 import desktop_scope
 import gui_assist
 import gui_audit
 import gui_overlay
+import gui_script
 import gui_tray
 import mcp_server
 import ps_worker
 import vision_tools
 import win32_input
+import win_office
 import win_system
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -65,17 +68,24 @@ class TestGroup1Core(unittest.TestCase):
             "gui_assist.py",
             "gui_audit.py",
             "gui_overlay.py",
+            "gui_script.py",
             "gui_tray.py",
             "win32_input.py",
             "vision_tools.py",
+            "win_office.py",
             "win_system.py",
             "ps_worker.py",
+            "browser_ext_bridge.py",
             "cdp_bridge.py",
             "mcp_server.py",
         ]
         for fname in py_files:
             p = SCRIPTS_DIR / fname
             self.assertTrue(p.is_file(), f"Missing module {p}")
+            py_compile.compile(str(p), doraise=True)
+        for rel in ("windows_gui_mcp/__init__.py", "windows_gui_mcp/__main__.py", "windows_gui_mcp/cli.py"):
+            p = PLUGIN_ROOT / rel
+            self.assertTrue(p.is_file(), f"Missing package module {p}")
             py_compile.compile(str(p), doraise=True)
 
     def test_all_powershell_scripts_parse(self):
@@ -110,7 +120,7 @@ class TestGroup1Core(unittest.TestCase):
                 for d in node.decorator_list
             )
         ]
-        self.assertEqual(len(tools), 27, f"Expected 27 MCP tools, got {len(tools)}: {tools}")
+        self.assertEqual(len(tools), 29, f"Expected 29 MCP tools, got {len(tools)}: {tools}")
         for required in (
             "gui_doctor",
             "gui_control",
@@ -119,6 +129,9 @@ class TestGroup1Core(unittest.TestCase):
             "gui_extract_text",
             "gui_find_image",
             "gui_inspect_point",
+            "gui_batch",
+            "gui_script",
+            "gui_office",
             "gui_system",
             "gui_browser_cdp",
         ):
@@ -1819,6 +1832,2353 @@ class TestGroup9V23FocusReturnAndOptimizations(unittest.TestCase):
             mock.patch.object(win32_input, "get_system_last_input_tick", return_value=50600):
             self.assertTrue(win32_input.has_real_user_input_since(49000, ai_grace_ms=120)[0])
             self.assertEqual(win32_input.ms_since_last_real_user_input(since_tick=49000, ai_grace_ms=120), 200)
+
+
+class TestGroup10V24R1MultiSessionLeaseAndGlobalState(unittest.TestCase):
+    """Round 1 (v2.4.0-r1): Multi-session Desktop Lease, per-session focus isolation, and 1-call global overview."""
+
+    def setUp(self):
+        self._tmp_home = tempfile.TemporaryDirectory(prefix="agy_gui_test_v24r1_")
+        self._orig_home = os.environ.get("AGENT_DESKTOP_HOME")
+        os.environ["AGENT_DESKTOP_HOME"] = self._tmp_home.name
+        gui_overlay.shutdown()
+        gui_overlay.resume(force=True)
+        gui_overlay.trigger_cancel("esc", release_inputs=False)
+        gui_overlay.resume(force=True)
+        gui_audit.clear()
+        gui_overlay.configure(
+            hud_enabled=False,
+            border_enabled=False,
+            click_ripple=False,
+            smooth_cursor=False,
+            restore_focus=True,
+            cancel_mode="esc",
+            mouse_override=False,
+            idle_hide_ms=500,
+            session_watchdog_s=30.0,
+            orphan_listener_timeout_s=1800.0,
+            cancel_window_s=6.0,
+            resume_cooldown_s=1.5,
+            lease_wait_ms=4000,
+            lease_ttl_s=35.0,
+            persist=False,
+        )
+
+    def tearDown(self):
+        gui_overlay.register_focus_restorer(None)
+        gui_overlay.trigger_cancel("esc", release_inputs=False)
+        gui_overlay.resume(force=True)
+        gui_overlay.shutdown()
+        if self._orig_home is None:
+            os.environ.pop("AGENT_DESKTOP_HOME", None)
+        else:
+            os.environ["AGENT_DESKTOP_HOME"] = self._orig_home
+        self._tmp_home.cleanup()
+
+    def test_readonly_concurrency_during_active_mutating_batch(self):
+        from unittest import mock
+
+        batch_out: dict[str, Any] = {}
+        started = threading.Event()
+
+        def run_a():
+            started.set()
+            res = mcp_server.gui_batch(
+                session_id="conv-a",
+                task="长耗时桌面任务",
+                steps=[{"action": "wait", "ms": 450}],
+                restore_focus=False,
+            )
+            batch_out["res"] = json.loads(res[0].text)
+
+        fake_wins = [{"id": "w-11111", "app": "Notepad", "title": "Note", "pid": 1001, "minimized": False}]
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "_list_live_windows", return_value=(True, fake_wins, None)), \
+            mock.patch.object(desktop_scope, "foreground_window", return_value=11111), \
+            mock.patch.object(desktop_scope, "normalize_top_level_hwnd", return_value=11111):
+            t_a = threading.Thread(target=run_a, daemon=True)
+            t_a.start()
+            started.wait(timeout=1.0)
+            time.sleep(0.08)
+
+            # Session B read-only overview must NOT block behind Session A's 450ms batch!
+            t0 = time.perf_counter()
+            ov = mcp_server.gui_list_windows(session_id="conv-b", include_context=True, include_cdp=False)
+            ro_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertTrue(ov["ok"])
+            self.assertLess(ro_ms, 220.0, f"Read-only gui_list_windows blocked behind mutating batch ({ro_ms:.1f}ms)")
+            self.assertFalse(ov["lease"]["available"])
+            self.assertEqual(ov["lease"]["holder_session_id"], "conv-a")
+            self.assertEqual(ov["lease"]["holder_task"], "长耗时桌面任务")
+            t_a.join(timeout=2.0)
+            self.assertTrue(batch_out["res"]["ok"])
+            self.assertEqual(batch_out["res"]["session_id"], "conv-a")
+
+    def test_mutating_lease_busy_fifo_handoff_and_zero_flicker_focus(self):
+        from unittest import mock
+
+        restored: list[int] = []
+        gui_overlay.register_focus_restorer(lambda hwnd: restored.append(hwnd) or True)
+        fg_state = {"hwnd": 55555}
+
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(gui_overlay.user32, "GetForegroundWindow", side_effect=lambda: fg_state["hwnd"]), \
+            mock.patch.object(gui_overlay.user32, "IsWindow", return_value=1), \
+            mock.patch.object(gui_overlay.user32, "IsWindowVisible", return_value=1), \
+            mock.patch.object(gui_overlay.user32, "IsIconic", return_value=0), \
+            mock.patch.object(win32_input, "ms_since_last_real_user_input", return_value=None):
+
+            # Subcase A: Held multi-turn session rejects contending session with DESKTOP_BUSY after short wait
+            st_a = mcp_server.gui_control(action="start_task", session_id="conv-a", task="微信发消息")
+            self.assertTrue(st_a["ok"] and st_a["session_active"])
+            r_busy = mcp_server.gui_batch(
+                session_id="conv-b",
+                task="浏览器填表",
+                lease_wait_ms=100,
+                steps=[{"action": "wait", "ms": 10}],
+            )
+            o_busy = json.loads(r_busy[0].text)
+            self.assertFalse(o_busy["ok"])
+            self.assertEqual(o_busy["error_code"], "DESKTOP_BUSY")
+            self.assertTrue(o_busy["desktop_busy"] and o_busy["retryable"])
+            self.assertEqual(o_busy["holder_session_id"], "conv-a")
+            self.assertEqual(o_busy["holder_task"], "微信发消息")
+            # Audit log records session_id & DESKTOP_BUSY
+            aud = mcp_server.gui_control(action="audit_log", limit=5)
+            self.assertTrue(any(e.get("session_id") == "conv-b" and e.get("error_code") == "DESKTOP_BUSY" for e in aud["entries"]))
+            mcp_server.gui_control(action="end_task", session_id="conv-a", restore_focus=False)
+
+            # Subcase B: Queued handoff skips intermediate focus flash & restores user's original 55555 ONCE at end!
+            restored.clear()
+            fg_state["hwnd"] = 55555  # user is in Editor
+            out_a: dict[str, Any] = {}
+            out_b: dict[str, Any] = {}
+
+            def run_session_a():
+                res = mcp_server.gui_batch(
+                    session_id="conv-a",
+                    task="任务A",
+                    end_task=True,
+                    steps=[{"action": "wait", "ms": 260}],
+                )
+                out_a["res"] = json.loads(res[0].text)
+
+            def run_session_b():
+                res = mcp_server.gui_batch(
+                    session_id="conv-b",
+                    task="任务B",
+                    lease_wait_ms=2500,
+                    end_task=True,
+                    steps=[{"action": "wait", "ms": 60}],
+                )
+                out_b["res"] = json.loads(res[0].text)
+
+            ta = threading.Thread(target=run_session_a, daemon=True)
+            tb = threading.Thread(target=run_session_b, daemon=True)
+            ta.start()
+            time.sleep(0.06)
+            fg_state["hwnd"] = 77777  # Session A moved focus to Notepad
+            tb.start()
+            ta.join(timeout=3.0)
+            tb.join(timeout=3.0)
+
+            self.assertTrue(out_a["res"]["ok"])
+            self.assertFalse(out_a["res"]["focus_restored"], "Handoff must NOT flash focus back between A and B")
+            self.assertEqual(out_a["res"]["focus_restore_reason"], "handed_off_to_queued_session")
+            self.assertTrue(out_b["res"]["ok"])
+            self.assertTrue(out_b["res"]["focus_restored"])
+            self.assertEqual(out_b["res"]["restored_window_id"], "w-55555")
+            self.assertEqual(restored, [55555], f"Expected single zero-flicker restore to 55555, got {restored}")
+
+    def test_suspend_releases_lease_and_isolates_per_session_archives(self):
+        from unittest import mock
+
+        restored: list[int] = []
+        gui_overlay.register_focus_restorer(lambda hwnd: restored.append(hwnd) or True)
+        fg_state = {"hwnd": 55555}
+
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(gui_overlay.user32, "GetForegroundWindow", side_effect=lambda: fg_state["hwnd"]), \
+            mock.patch.object(gui_overlay.user32, "IsWindow", return_value=1), \
+            mock.patch.object(gui_overlay.user32, "IsWindowVisible", return_value=1), \
+            mock.patch.object(gui_overlay.user32, "IsIconic", return_value=0), \
+            mock.patch.object(win32_input, "ms_since_last_real_user_input", return_value=None):
+
+            # Session A starts from 55555 and suspends -> immediately releases lease!
+            mcp_server.gui_control(action="start_task", session_id="conv-a", task="外部安装器")
+            susp_a = mcp_server.gui_control(action="suspend_task", session_id="conv-a", handoff_mode="external")
+            self.assertTrue(susp_a["task_suspended"] and susp_a["lease_released"])
+            self.assertTrue(susp_a["lease"]["available"])
+
+            # Session B takes over immediately from 66666 while A stays suspended
+            fg_state["hwnd"] = 66666
+            mcp_server.gui_control(action="start_task", session_id="conv-b", task="浏览器查资料", lease_wait_ms=0)
+            # While B holds lease, foreground events must NOT overwrite A's suspended archive!
+            fg_state["hwnd"] = 77777
+            self.assertFalse(gui_overlay.on_gap_foreground_event(77777, _force_real_input=True))
+            st_a_mid = mcp_server.gui_control(action="status", session_id="conv-a")
+            self.assertEqual(st_a_mid["current_origin"]["window_id"], "w-55555")
+
+            # Export -> fresh manager -> import preserves BOTH sessions cleanly!
+            exported = gui_overlay.export_session_state()
+            fresh = gui_overlay.SafetyOverlayManager()
+            try:
+                self.assertTrue(fresh.import_session_state(exported))
+                self.assertEqual(fresh.status(session_id="conv-a")["current_origin"]["window_id"], "w-55555")
+                self.assertEqual(fresh.status(session_id="conv-b")["current_origin"]["window_id"], "w-66666")
+            finally:
+                fresh.shutdown()
+
+            # Session B finishes -> restores B's 66666 without harming A's suspended archive
+            end_b = mcp_server.gui_control(action="end_task", session_id="conv-b")
+            self.assertTrue(end_b["focus_restored"])
+            self.assertEqual(end_b["restored_window_id"], "w-66666")
+            self.assertTrue(gui_overlay.focus_session_path().is_file(), "A's persisted snapshot must remain intact")
+            self.assertTrue(gui_overlay.is_big_task_active(session_id="conv-a"))
+
+            # Session A finishes -> restores A's 55555 and removes snapshot cleanly
+            fg_state["hwnd"] = 77777
+            end_a = mcp_server.gui_control(action="end_task", session_id="conv-a")
+            self.assertTrue(end_a["focus_restored"])
+            self.assertEqual(end_a["restored_window_id"], "w-55555")
+            self.assertEqual(restored, [66666, 55555])
+            self.assertFalse(gui_overlay.focus_session_path().is_file())
+
+    def test_lease_ttl_expiry_heartbeat_isolation_esc_aborts_waiters_and_release(self):
+        from unittest import mock
+
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None):
+            # 1. Non-holder heartbeat must NOT renew holder's expiring lease; expired lease auto-reclaims!
+            gui_overlay.configure(lease_ttl_s=0.5, session_watchdog_s=5.0, persist=False)
+            st_a = mcp_server.gui_control(action="start_task", session_id="conv-a", task="卡死会话")
+            self.assertEqual(st_a["lease"]["holder_session_id"], "conv-a")
+            time.sleep(0.25)
+            gui_overlay.heartbeat(session_id="conv-b")  # must NOT touch conv-a's lease
+            time.sleep(0.32)
+            st_b = mcp_server.gui_control(action="start_task", session_id="conv-b", task="新会话接管", lease_wait_ms=100)
+            self.assertTrue(st_b["ok"])
+            self.assertEqual(st_b["lease"]["holder_session_id"], "conv-b")
+
+            # Explicit release_lease frees desktop immediately
+            rel = mcp_server.gui_control(action="release_lease", session_id="conv-b")
+            self.assertTrue(rel["ok"] and rel["released"] and rel["lease"]["available"])
+
+            # 2. Physical Esc wakes & aborts BOTH active holder and queued waiter in <200ms (no sneak-in!)
+            gui_overlay.configure(lease_ttl_s=35.0, cancel_window_s=2.0, persist=False)
+            res_holder: dict[str, Any] = {}
+            res_waiter: dict[str, Any] = {}
+
+            def run_holder():
+                r = mcp_server.gui_batch(
+                    session_id="conv-hold",
+                    task="长动作",
+                    steps=[{"action": "wait", "ms": 2000}],
+                    restore_focus=False,
+                )
+                res_holder["out"] = json.loads(r[0].text)
+
+            def run_waiter():
+                r = mcp_server.gui_batch(
+                    session_id="conv-wait",
+                    task="排队动作",
+                    lease_wait_ms=3000,
+                    steps=[{"action": "wait", "ms": 20}],
+                    restore_focus=False,
+                )
+                res_waiter["out"] = json.loads(r[0].text)
+
+            th = threading.Thread(target=run_holder, daemon=True)
+            tw = threading.Thread(target=run_waiter, daemon=True)
+            th.start()
+            time.sleep(0.08)
+            tw.start()
+            time.sleep(0.08)
+            t_cancel = time.perf_counter()
+            gui_overlay.trigger_cancel("esc", release_inputs=False)
+            th.join(timeout=1.5)
+            tw.join(timeout=1.5)
+            abort_ms = (time.perf_counter() - t_cancel) * 1000.0
+
+            self.assertLess(abort_ms, 300.0, f"Esc did not abort holder & queued waiter promptly ({abort_ms:.1f}ms)")
+            self.assertEqual(res_holder["out"]["error_code"], "USER_CANCELLED_ESC")
+            self.assertEqual(res_waiter["out"]["error_code"], "USER_CANCELLED_ESC")
+            self.assertTrue(gui_overlay.status()["lease"]["available"])
+
+    def test_global_desktop_state_overview_fast_cdp_probe_and_header_context(self):
+        from unittest import mock
+
+        # 1. Closed-port fast parallel probe completes in <300ms (vs ~1.8s sequential timeout)
+        t0 = time.perf_counter()
+        closed = cdp_bridge.discover(ports=[59991, 59992, 59993], timeout=0.06, fast_probe=True)
+        probe_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertFalse(closed["ok"])
+        self.assertFalse(closed["cdp_available"])
+        self.assertLess(probe_ms, 400.0, f"Fast CDP probe took too long on closed ports: {probe_ms:.1f}ms")
+
+        # 2. gui_list_windows(include_context=True) returns complete 1-call global overview & strips URL query secrets
+        fake_wins = [
+            {"id": "w-22222", "app": "chrome.exe", "title": "Docs - Chrome", "pid": 2002, "minimized": False},
+            {"id": "w-33333", "app": "Weixin.exe", "title": "微信", "pid": 3003, "minimized": False},
+        ]
+        fake_cdp = {
+            "ok": True,
+            "cdp_available": True,
+            "port": 9222,
+            "tabs": [
+                {"id": "t1", "title": "GitLab MR", "url": "https://git.local/mr/1?token=SECRET_SHOULD_STRIP"},
+            ],
+        }
+        tok = mcp_server._REQUEST_SESSION_ID.set("hdr-conv-99")
+        try:
+            with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+                mock.patch.object(mcp_server, "_list_live_windows", return_value=(True, fake_wins, None)), \
+                mock.patch.object(desktop_scope, "foreground_window", return_value=22222), \
+                mock.patch.object(desktop_scope, "normalize_top_level_hwnd", return_value=22222), \
+                mock.patch.object(cdp_bridge, "discover", return_value=fake_cdp):
+                ov = mcp_server.gui_list_windows(include_context=True, include_cdp=True)
+                self.assertTrue(ov["ok"])
+                self.assertEqual(ov["window_count"], 2)
+                self.assertEqual(ov["foreground_window"]["window_id"], "w-22222")
+                self.assertEqual(ov["foreground_window"]["app"], "chrome.exe")
+                self.assertIn("desktop", ov)
+                self.assertIn("lease", ov)
+                self.assertEqual(ov["session"]["session_id"], "hdr-conv-99")
+                cdp_ch = ov["channels"]["browser_cdp"]
+                self.assertTrue(cdp_ch["available"])
+                self.assertEqual(cdp_ch["port"], 9222)
+                self.assertEqual(cdp_ch["tab_count"], 1)
+                self.assertNotIn("SECRET_SHOULD_STRIP", cdp_ch["tabs"][0]["url"])
+                self.assertEqual(cdp_ch["tabs"][0]["url"], "https://git.local/mr/1")
+
+                # include_context=False keeps minimal window-only payload
+                minimal = mcp_server.gui_list_windows(include_context=False)
+                self.assertEqual(set(minimal.keys()), {"ok", "windows"})
+        finally:
+            mcp_server._REQUEST_SESSION_ID.reset(tok)
+
+    def test_fastmcp_async_threadpool_true_concurrency_and_suspend_resume(self):
+        """Regression for live-test findings:
+        1) FastMCP tools run in AnyIO worker threads so blocking tools never freeze the HTTP event loop:
+           concurrent read-only calls return immediately and queued mutating calls trigger live handoff.
+        2) Resuming a suspended big task via a normal mutating tool restores `session_active=True`.
+        """
+        import anyio
+        from unittest import mock
+
+        mgr = gui_overlay._MANAGER
+        restore_calls: list[int] = []
+        fg_state = {"hwnd": 77777}
+        fake_origin = {"hwnd": 77777, "pid": 777, "proc_create_time": 111, "app_name": "Antigravity.exe", "title": "Editor", "source": "initial"}
+
+        def fake_capture(hwnd: int, source: str = "initial"):
+            return dict(fake_origin, hwnd=hwnd, source=source)
+
+        def fake_select(cur_prof, init_prof, anti_collision_since_tick=0):
+            prof = cur_prof or init_prof or {}
+            return int(prof.get("hwnd") or 0), "current_origin"
+
+        def fake_restore(hwnd: int) -> bool:
+            restore_calls.append(int(hwnd))
+            return True
+
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server.desktop, "visible_top_windows", return_value=[]), \
+            mock.patch.object(gui_overlay.user32, "GetForegroundWindow", side_effect=lambda: fg_state["hwnd"]), \
+            mock.patch.object(mgr, "_capture_origin_profile_locked", side_effect=fake_capture), \
+            mock.patch.object(mgr, "_select_return_target", side_effect=fake_select), \
+            mock.patch.object(mgr, "_ensure_ui_started", return_value=False):
+            gui_overlay.register_focus_restorer(fake_restore)
+
+            # 1) Suspend -> resume via normal operation() must re-activate session_active=True
+            gui_overlay.start_task("挂起再续测", session_id="conv-sr")
+            gui_overlay.suspend_task(session_id="conv-sr", handoff_mode="external")
+            self.assertFalse(gui_overlay.status(session_id="conv-sr")["session_active"])
+            with gui_overlay.operation("resume_click", mutating=True, show_hud=False, session_id="conv-sr"):
+                pass
+            st_after = gui_overlay.status(session_id="conv-sr")
+            self.assertTrue(st_after["session_active"], "Resuming suspended big task must restore session_active=True")
+            self.assertFalse(st_after["task_suspended"])
+            gui_overlay.end_task(restore_focus=False, session_id="conv-sr")
+            restore_calls.clear()
+
+            # 2) Concurrent FastMCP call_tool on real AnyIO event loop (must NOT block event loop!)
+            results: dict[str, Any] = {}
+
+            async def _extract_json(call_res):
+                if isinstance(call_res, tuple):
+                    items = call_res[0]
+                else:
+                    items = call_res
+                return json.loads(items[0].text)
+
+            async def _run_concurrent():
+                async def run_a():
+                    fg_state["hwnd"] = 88888  # simulate switched away to target app
+                    res = await mcp_server.mcp.call_tool(
+                        "gui_batch",
+                        {
+                            "session_id": "async-a",
+                            "task": "异步A长批次",
+                            "steps": [{"action": "wait", "ms": 480}],
+                            "end_task": True,
+                            "restore_clipboard": False,
+                        },
+                    )
+                    results["a"] = await _extract_json(res)
+
+                async def run_b_readonly_and_write():
+                    await anyio.sleep(0.08)
+                    t_ro = time.perf_counter()
+                    ro_raw = await mcp_server.mcp.call_tool(
+                        "gui_control",
+                        {"action": "status", "session_id": "async-b"},
+                    )
+                    results["ro_ms"] = (time.perf_counter() - t_ro) * 1000.0
+                    results["ro"] = await _extract_json(ro_raw)
+
+                    b_raw = await mcp_server.mcp.call_tool(
+                        "gui_batch",
+                        {
+                            "session_id": "async-b",
+                            "task": "异步B接棒",
+                            "lease_wait_ms": 2500,
+                            "steps": [{"action": "wait", "ms": 50}],
+                            "end_task": True,
+                            "restore_clipboard": False,
+                        },
+                    )
+                    results["b"] = await _extract_json(b_raw)
+
+                # Prime origin as Editor (77777) before A starts
+                gui_overlay.start_task("异步A长批次", session_id="async-a")
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(run_a)
+                    tg.start_soon(run_b_readonly_and_write)
+
+            anyio.run(_run_concurrent)
+
+            self.assertLess(results["ro_ms"], 220.0, f"Read-only tool blocked on FastMCP event loop ({results['ro_ms']:.1f}ms)")
+            self.assertEqual(results["ro"]["lease"]["holder_session_id"], "async-a")
+            self.assertTrue(results["a"]["ok"])
+            self.assertEqual(results["a"]["focus_restore_reason"], "handed_off_to_queued_session")
+            self.assertFalse(results["a"]["focus_restored"])
+            self.assertTrue(results["b"]["ok"])
+            self.assertTrue(results["b"]["focus_restored"])
+            self.assertEqual(restore_calls, [77777])
+
+
+class TestGroup11V24R2ExternalRulerAndCenterZoom(unittest.TestCase):
+    """Round 2 (v2.4.0-r2): External zero-occlusion margin ruler & center-point zoom-and-refine."""
+
+    def test_external_ruler_zero_occlusion_and_exact_1to1_mapping(self):
+        from PIL import Image, ImageChops
+
+        font = gui_assist._load_font(11)
+
+        # Build a synthetic high-contrast UI image with distinct corner & edge pixels (simulating toolbar icons right at edges)
+        w, h = 800, 550  # represents 320x220 physical region at zoom=2.5
+        ui = Image.new("RGB", (w, h), (245, 247, 250))
+        px = ui.load()
+        for x in range(w):
+            px[x, 0] = (220, 38, 38)        # crisp red top edge
+            px[x, h - 1] = (22, 163, 74)    # crisp green bottom edge
+        for y in range(h):
+            px[0, y] = (37, 99, 235)        # crisp blue left edge
+            px[w - 1, y] = (147, 51, 234)   # crisp purple right edge
+        # Place bright icon dot at physical (2420, 110) inside region wx=2240, wy=0, scale=2.5
+        icon_ox = int(round((2420 - 2240) * 2.5))  # 450
+        icon_oy = int(round((110 - 0) * 2.5))      # 275
+        for dy in range(-6, 7):
+            for dx in range(-6, 7):
+                px[icon_ox + dx, icon_oy + dy] = (255, 102, 0)
+
+        # 1) grid_lines=False + highlight_center=(2420, 110): interior pixels MUST be 100% bit-for-bit untouched!
+        framed_pure, meta_pure = gui_assist._draw_external_ruler(
+            ui, font, wx=2240.0, wy=0.0, scale_x=2.5, scale_y=2.5, grid_lines=False, highlight_center=(2420.0, 110.0)
+        )
+        self.assertEqual(meta_pure["style"], "external_margin")
+        self.assertFalse(meta_pure["occludes_content"])
+        self.assertFalse(meta_pure["grid_lines"])
+        self.assertEqual(meta_pure["step_px"], 20)
+        self.assertEqual(meta_pure["minor_step_px"], 10)
+        ml = meta_pure["margins"]["left"]
+        mt = meta_pure["margins"]["top"]
+        mr = meta_pure["margins"]["right"]
+        mb = meta_pure["margins"]["bottom"]
+        self.assertEqual(framed_pure.size, (ml + w + mr, mt + h + mb))
+        self.assertEqual(meta_pure["content_rect"], [ml, mt, w, h])
+        # Exact bit-for-bit equality of ENTIRE interior UI rectangle (0 pixels occluded!)
+        extracted = framed_pure.crop((ml, mt, ml + w, mt + h))
+        self.assertIsNone(
+            ImageChops.difference(ui, extracted).getbbox(),
+            "External ruler with grid_lines=False must leave 100% of interior UI pixels bit-for-bit untouched!",
+        )
+        # Verify coral center pointer sits strictly on the outer margins aligned to (2420, 110)
+        self.assertEqual(framed_pure.getpixel((ml + icon_ox, mt - 2)), (251, 113, 133))
+        self.assertEqual(framed_pure.getpixel((ml - 2, mt + icon_oy)), (251, 113, 133))
+
+        # 2) grid_lines=True: subtle translucent hairlines only, icon center & edges still clearly visible, no dark pills inside!
+        framed_guides, meta_guides = gui_assist._draw_external_ruler(
+            ui, font, wx=2240.0, wy=0.0, scale_x=2.5, scale_y=2.5, grid_lines=True, highlight_center=(2420.0, 110.0)
+        )
+        self.assertTrue(meta_guides["grid_lines"])
+        self.assertFalse(meta_guides["occludes_content"])
+        # Edge corner pixels inside UI must NOT be overwritten by any dark label box!
+        self.assertEqual(framed_guides.getpixel((ml + 10, mt + 0)), (220, 38, 38))
+        self.assertEqual(framed_guides.getpixel((ml + 0, mt + 10)), (37, 99, 235))
+        # Icon pixel at (2420, 110) is on x=2420 (a major 20px line), verify alpha composite kept orange vivid (>200 R)
+        r_ic, g_ic, _b_ic = framed_guides.getpixel((ml + icon_ox, mt + icon_oy))
+        self.assertGreater(r_ic, 210, "Faint ~11% guide line must never obscure icon colors")
+
+        # 3) Negative-coordinate left secondary monitor (-1920, -200) & full-screen downsampled scale
+        neg_ui = Image.new("RGB", (640, 440), (30, 34, 42))
+        framed_neg, meta_neg = gui_assist._draw_external_ruler(
+            neg_ui, font, wx=-1920.0, wy=-200.0, scale_x=2.0, scale_y=2.0, grid_lines=False
+        )
+        self.assertEqual(meta_neg["step_px"], 25)
+        self.assertEqual(meta_neg["minor_step_px"], 5)
+        nml, nmt = meta_neg["margins"]["left"], meta_neg["margins"]["top"]
+        self.assertGreaterEqual(nml, 44)
+        self.assertIsNone(ImageChops.difference(neg_ui, framed_neg.crop((nml, nmt, nml + 640, nmt + 440))).getbbox())
+
+        # Full-screen 2560x1440 downsampled to 1440x810 -> step=200, minor=50
+        step_fs, minor_fs = gui_assist._choose_ruler_steps(2560.0, 1440.0, 1440.0 / 2560.0, 810.0 / 1440.0)
+        self.assertEqual((step_fs, minor_fs), (200, 50))
+        # Unzoomed small 320x220 crop (scale=1.0) -> bumps to 50 so numbers never collide!
+        step_1x, minor_1x = gui_assist._choose_ruler_steps(320.0, 220.0, 1.0, 1.0)
+        self.assertEqual((step_1x, minor_1x), (50, 10))
+
+    def test_center_region_edge_clamping_primary_and_negative_monitors(self):
+        # Primary 2560x1440 interior point -> centered cleanly, not clamped
+        reg, clamped = gui_assist.resolve_center_region(1000, 500, 320, 220, bounds=[0, 0, 2560, 1440])
+        self.assertEqual(reg, [840, 390, 320, 220])
+        self.assertFalse(clamped)
+
+        # Top-right close-button corner -> slides cleanly inward preserving full 320x220!
+        reg_tr, cl_tr = gui_assist.resolve_center_region(2545, 16, 320, 220, bounds=[0, 0, 2560, 1440])
+        self.assertEqual(reg_tr, [2240, 0, 320, 220])
+        self.assertTrue(cl_tr)
+
+        # Bottom-left Start-button corner -> slides cleanly inward preserving full 320x220!
+        reg_bl, cl_bl = gui_assist.resolve_center_region(12, 1430, 320, 220, bounds=[0, 0, 2560, 1440])
+        self.assertEqual(reg_bl, [0, 1220, 320, 220])
+        self.assertTrue(cl_bl)
+
+        # Secondary monitor at negative X [-1920, 0, 1920, 1080] near top-left edge
+        reg_neg, cl_neg = gui_assist.resolve_center_region(-1905, 15, 320, 220, bounds=[-1920, 0, 1920, 1080])
+        self.assertEqual(reg_neg, [-1920, 0, 320, 220])
+        self.assertTrue(cl_neg)
+
+        # Bounds smaller than requested crop -> clamps dimensions safely
+        reg_sm, cl_sm = gui_assist.resolve_center_region(500, 300, 320, 220, bounds=[400, 200, 180, 120])
+        self.assertEqual(reg_sm, [400, 200, 180, 120])
+        self.assertTrue(cl_sm)
+
+    def test_gui_screenshot_center_zoom_e2e_defaults_and_validation(self):
+        import io
+        from unittest import mock
+        from PIL import Image
+
+        # Validation guards
+        with self.assertRaises(ValueError):
+            mcp_server._capture_screenshot_bytes(region=[0, 0, 100, 100], center=[50, 50])
+        with self.assertRaises(ValueError):
+            mcp_server._capture_screenshot_bytes(center=[100])  # type: ignore[list-item]
+        with self.assertRaises(ValueError):
+            mcp_server._capture_screenshot_bytes(center=[100, 100], zoom=5.0)
+        with self.assertRaises(ValueError):
+            mcp_server._capture_screenshot_bytes(center=[100, 100], crop_width=32)
+
+        fake_monitors = [
+            {"index": 0, "is_primary": True, "bounds": [0, 0, 2560, 1440], "work_area": [0, 0, 2560, 1400]},
+            {"index": 1, "is_primary": False, "bounds": [-1920, 0, 1920, 1080], "work_area": [-1920, 0, 1920, 1040]},
+        ]
+        captured_rects: list[tuple[int, int, int, int]] = []
+
+        def fake_capture_pil(x: int, y: int, w: int, h: int):
+            captured_rects.append((x, y, w, h))
+            return Image.new("RGB", (w, h), (235, 240, 248))
+
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(vision_tools, "list_monitors", return_value=fake_monitors), \
+            mock.patch.object(vision_tools, "monitor_bounds", return_value=[0, 0, 2560, 1440]), \
+            mock.patch.object(vision_tools, "virtual_desktop_bounds", return_value=[-1920, 0, 4480, 1440]), \
+            mock.patch.object(vision_tools, "capture_region_pil", side_effect=fake_capture_pil):
+
+            # 1) One-call center zoom: defaults to 400x260 clamped, zoom=2.0, external zero-occlusion ruler ON!
+            items = mcp_server.gui_screenshot(center=[2540, 22])
+            self.assertEqual(len(items), 2)
+            meta = json.loads(items[0].text)
+            self.assertTrue(meta["ok"])
+            self.assertEqual(meta["capture_engine"], "win32_gdi")
+            self.assertEqual(captured_rects[-1], (2160, 0, 400, 260))
+            self.assertEqual(meta["screen_bounds"], [2160, 0, 400, 260])
+            self.assertEqual(meta["center"], [2540, 22])
+            self.assertTrue(meta["center_clamped"])
+            self.assertAlmostEqual(meta["zoom"], 2.0, places=2)
+            self.assertIn("ruler", meta)
+            self.assertEqual(meta["ruler"]["style"], "external_margin")
+            self.assertFalse(meta["ruler"]["occludes_content"])
+            self.assertTrue(meta["ruler"]["grid_lines"])
+            self.assertEqual(meta["ruler"]["step_px"], 25)
+            self.assertEqual(meta["ruler"]["content_rect"][2:], [800, 520])
+            # Final output JPEG must match reported image_size (includes outer ruler margins)
+            ml = meta["ruler"]["margins"]["left"]
+            mt = meta["ruler"]["margins"]["top"]
+            self.assertEqual(meta["image_size"], [800 + ml * 2, 520 + mt * 2])
+
+            # 1b) Tighter explicit 320x220 @ 2.5x micro-zoom -> 20px step
+            items_tight = mcp_server.gui_screenshot(center=[2540, 22], crop_width=320, crop_height=220, zoom=2.5)
+            meta_t = json.loads(items_tight[0].text)
+            self.assertTrue(meta_t["ok"])
+            self.assertEqual(meta_t["screen_bounds"], [2240, 0, 320, 220])
+            self.assertEqual(meta_t["ruler"]["step_px"], 20)
+
+            # 2) Explicit grid_lines=False + custom zoom=3.0 + crop 200x160 on negative secondary monitor
+            items_neg = mcp_server.gui_screenshot(
+                center=[-1910, 20], crop_width=200, crop_height=160, zoom=3.0, grid_lines=False
+            )
+            meta_neg = json.loads(items_neg[0].text)
+            self.assertTrue(meta_neg["ok"])
+            self.assertEqual(meta_neg["screen_bounds"], [-1920, 0, 200, 160])
+            self.assertTrue(meta_neg["center_clamped"])
+            self.assertAlmostEqual(meta_neg["zoom"], 3.0, places=2)
+            self.assertFalse(meta_neg["ruler"]["grid_lines"])
+            self.assertEqual(meta_neg["ruler"]["step_px"], 20)
+
+            # 3) Explicit grid=False suppresses ruler even with center=[x, y]
+            items_nogrid = mcp_server.gui_screenshot(center=[500, 400], grid=False, zoom=2.0)
+            meta_ng = json.loads(items_nogrid[0].text)
+            self.assertTrue(meta_ng["ok"])
+            self.assertNotIn("ruler", meta_ng)
+            self.assertEqual(meta_ng["image_size"], [800, 520])
+
+    def test_true_iou_dedup_and_splitbutton_protection(self):
+        # 1) Paint-style SplitButton ('选择' wrapper enclosing 2 distinct sub-buttons) MUST preserve BOTH children & inherit name
+        # 2) Paint-style wrapper+leaf duplicate ('直线' option + switch, IoU >= 0.75) MUST merge to 1 actionable leaf
+        # 3) Oversized empty layout group MUST be dropped without losing children
+        # 4) Chrome-style identical-slot stacked buttons (IoU >= 0.92) MUST collapse to 1 anchor
+        raw = [
+            {"ref_id": "@s:g1", "role": "group", "name": "", "actions": [], "screen_bounds": [0, 0, 1400, 200], "_pixel_box": [0, 0, 1400, 200]},
+            # SplitButton wrapper + 2 distinct child buttons (unnamed main icon + '更多选项' arrow)
+            {"ref_id": "@s:sb_wrap", "role": "radiobutton", "name": "选择", "actions": ["Select"], "screen_bounds": [20, 20, 60, 84], "_pixel_box": [20, 20, 60, 84]},
+            {"ref_id": "@s:sb_main", "role": "button", "name": "", "actions": ["Click"], "screen_bounds": [22, 22, 56, 54], "_pixel_box": [22, 22, 56, 54]},
+            {"ref_id": "@s:sb_more", "role": "button", "name": "更多选项", "actions": ["Click"], "screen_bounds": [22, 78, 56, 24], "_pixel_box": [22, 78, 56, 24]},
+            # True-IoU same-slot duplicate (option + switch on exact same 33x33 icon)
+            {"ref_id": "@s:opt1", "role": "option", "name": "直线", "actions": ["Select"], "screen_bounds": [200, 40, 33, 33], "_pixel_box": [200, 40, 33, 33]},
+            {"ref_id": "@s:sw1", "role": "switch", "name": "直线", "actions": ["Toggle", "Click"], "screen_bounds": [202, 42, 30, 30], "_pixel_box": [202, 42, 30, 30]},
+            # Chrome identical-slot stacked hidden icons (IoU = 1.0)
+            {"ref_id": "@s:ch1", "role": "button", "name": "安装应用", "actions": ["Click"], "screen_bounds": [900, 12, 32, 32], "_pixel_box": [900, 12, 32, 32]},
+            {"ref_id": "@s:ch2", "role": "button", "name": "添加书签", "actions": ["Click"], "screen_bounds": [900, 12, 32, 32], "_pixel_box": [900, 12, 32, 32]},
+            # Scroll-clipped bottom-row same-name duplicate (Paint '心形' 33x11 outer + 30x9 inner -> IoU = 0.744)
+            {"ref_id": "@s:clip_opt", "role": "option", "name": "心形", "actions": ["Select"], "screen_bounds": [400, 379, 33, 11], "_pixel_box": [400, 379, 33, 11]},
+            {"ref_id": "@s:clip_sw", "role": "switch", "name": "心形", "actions": ["Toggle", "Click"], "screen_bounds": [402, 381, 30, 9], "_pixel_box": [402, 381, 30, 9]},
+        ]
+        deduped, dropped = gui_assist.deduplicate_uia_elements(raw, 1440, 900)
+        refs = {it["ref_id"]: it for it in deduped}
+        self.assertNotIn("@s:g1", refs)
+        self.assertNotIn("@s:sb_wrap", refs)
+        self.assertIn("@s:sb_main", refs)
+        self.assertIn("@s:sb_more", refs)
+        # Primary unnamed SplitButton child must inherit parent name '选择'!
+        self.assertEqual(refs["@s:sb_main"]["name"], "选择")
+        self.assertEqual(refs["@s:sb_more"]["name"], "更多选项")
+        # True-IoU duplicate must keep higher-priority 'switch' leaf
+        self.assertIn("@s:sw1", refs)
+        self.assertNotIn("@s:opt1", refs)
+        # Scroll-clipped identical-name Heart duplicate (IoU=0.744) MUST merge to 1 actionable switch!
+        self.assertIn("@s:clip_sw", refs)
+        self.assertNotIn("@s:clip_opt", refs)
+        # Stacked identical-slot Chrome buttons collapse to 1
+        self.assertEqual(sum(1 for r in ("@s:ch1", "@s:ch2") if r in refs), 1)
+        self.assertEqual(dropped, 5)
+
+    def test_render_space_collision_driven_clustering_and_zoom_uncluster(self):
+        bw, bh = 20.0, 15.0
+
+        def _make_item(idx: int, x: float, y: float, w: float, h: float, scale: float = 1.0) -> dict:
+            return {
+                "id": str(idx),
+                "screen_bounds": [int(round(x)), int(round(y)), int(round(w)), int(round(h))],
+                "_pixel_box": [x * scale, y * scale, w * scale, h * scale],
+            }
+
+        # 1) Single-row toolbar (6 compact 28x28 icons with 2px gap): top/bottom clear -> MUST NOT cluster!
+        row_items = [_make_item(i + 1, 100 + i * 30, 80, 28, 28) for i in range(6)]
+        norm_r, cl_r = gui_assist.detect_dense_clusters_render_space(row_items, 1440, 900, bw, bh)
+        self.assertEqual(cl_r, [])
+        self.assertEqual(len(norm_r), 6)
+
+        # 2) 2x3 Paint Tools block (6 compact 32x32 icons): row 1 top clear, row 2 bottom clear -> MUST NOT cluster!
+        tools_2x3 = [
+            _make_item(r * 3 + c + 1, 200 + c * 36, 100 + r * 36, 32, 32)
+            for r in range(2) for c in range(3)
+        ]
+        norm_t, cl_t = gui_assist.detect_dense_clusters_render_space(tools_2x3, 1440, 900, bw, bh)
+        self.assertEqual(cl_t, [])
+        self.assertEqual(len(norm_t), 6)
+
+        # 3) 3x7 Paint Shapes matrix (21 tightly packed 24x24 render icons, 0px gap): row 2 trapped -> 1 cluster D1!
+        shapes_3x7 = [
+            _make_item(r * 7 + c + 1, 500 + c * 33, 280 + r * 33, 33, 33, scale=0.72)
+            for r in range(3) for c in range(7)
+        ]
+        norm_s, cl_s = gui_assist.detect_dense_clusters_render_space(shapes_3x7, 1440, 900, bw, bh)
+        self.assertEqual(len(cl_s), 1)
+        self.assertEqual(cl_s[0]["id"], "D1")
+        self.assertEqual(cl_s[0]["count"], 21)
+        self.assertEqual(norm_s, [])
+        zp = cl_s[0]["zoom_params"]
+        self.assertEqual(zp["center"], cl_s[0]["center"])
+        self.assertGreaterEqual(zp["crop_width"], 240)
+        self.assertGreaterEqual(zp["crop_height"], 180)
+        self.assertEqual(zp["zoom"], 2.5)
+
+        # 4) Zoom-in self-unclustering: same 3x7 matrix rendered at 2.5x zoom (82x82px each) -> 0 clusters!
+        shapes_zoomed = [
+            _make_item(r * 7 + c + 1, 500 + c * 33, 280 + r * 33, 33, 33, scale=2.5)
+            for r in range(3) for c in range(7)
+        ]
+        norm_z, cl_z = gui_assist.detect_dense_clusters_render_space(shapes_zoomed, 2000, 1500, bw, bh)
+        self.assertEqual(cl_z, [])
+        self.assertEqual(len(norm_z), 21)
+
+        # 5) Rule B: 4K-shrunk ultra-cramped horizontal strip (8 icons, 10px center spacing < 0.55*bw) -> 1 cluster!
+        cramped_strip = [_make_item(i + 1, 100 + i * 10, 80, 10, 16) for i in range(8)]
+        norm_c, cl_c = gui_assist.detect_dense_clusters_render_space(cramped_strip, 1440, 900, bw, bh)
+        self.assertEqual(len(cl_c), 1)
+        self.assertEqual(cl_c[0]["count"], 8)
+        self.assertEqual(norm_c, [])
+
+        # 6) Min-icon-aware zoom recommendation: 20x20 tiny icons in a 3x5 grid should auto-boost zoom >= 3.5x
+        tiny_grid = [
+            _make_item(r * 5 + c + 1, 400 + c * 20, 200 + r * 20, 20, 20, scale=0.8)
+            for r in range(3) for c in range(5)
+        ]
+        _nt, cl_tiny = gui_assist.detect_dense_clusters_render_space(tiny_grid, 1440, 900, bw, bh)
+        self.assertEqual(len(cl_tiny), 1)
+        self.assertGreaterEqual(cl_tiny[0]["zoom_params"]["zoom"], 3.5)
+
+        # 7) Zoomed 2.5x 3x7 shapes (75x75px render tiles) must auto-uncluster with 0 omitted badges (3.2*bdw corner fit!)
+        from PIL import Image
+        z_canvas = Image.new("RGB", (725, 450), (24, 28, 34))
+        z_items = [
+            {
+                "ref_id": f"@s:z{r}_{c}",
+                "role": "switch",
+                "name": f"Sh{r}_{c}",
+                "actions": ["Click"],
+                "screen_bounds": [928 + c * 33, 282 + r * 33, 30, 30],
+                "_pixel_box": [80.0 + c * 82.5, 90.0 + r * 82.5, 75.0, 75.0],
+            }
+            for r in range(3) for c in range(7)
+        ]
+        _zim, z_cls, z_omit = gui_assist._draw_smart_annotations(z_canvas, z_items, [], gui_assist._load_font(11))
+        self.assertEqual(z_cls, [])
+        self.assertEqual(z_omit, [], f"Expected 0 omitted badges on 75x75px zoomed tiles, got {z_omit}")
+
+    def test_smart_annotations_zero_occlusion_orphan_and_mode_b_annotate_e2e(self):
+        from unittest import mock
+        from PIL import Image
+
+        font = gui_assist._load_font(11)
+        canvas = Image.new("RGB", (900, 600), (28, 32, 40))
+
+        # Mix: 2 normal toolbar buttons + 3x5 dense cluster + 1 isolated orphan cramped on all 4 sides by large panels
+        uia_items = [
+            {"ref_id": "@s:b1", "role": "button", "name": "Save", "actions": ["Click"], "screen_bounds": [40, 40, 40, 36], "_pixel_box": [40.0, 40.0, 40.0, 36.0]},
+            {"ref_id": "@s:b2", "role": "button", "name": "Redo", "actions": ["Click"], "screen_bounds": [100, 40, 40, 36], "_pixel_box": [100.0, 40.0, 40.0, 36.0]},
+            # 3x5 dense icon grid
+            *[
+                {
+                    "ref_id": f"@s:d{r}_{c}",
+                    "role": "switch",
+                    "name": f"Shape{r}_{c}",
+                    "actions": ["Click"],
+                    "screen_bounds": [300 + c * 24, 120 + r * 24, 24, 24],
+                    "_pixel_box": [float(300 + c * 24), float(120 + r * 24), 24.0, 24.0],
+                }
+                for r in range(3) for c in range(5)
+            ],
+            # 4 large panels tightly enclosing a tiny 20x20 orphan icon at (700, 300)
+            {"ref_id": "@s:p_top", "role": "button", "name": "TopPanel", "actions": ["Click"], "screen_bounds": [640, 230, 140, 68], "_pixel_box": [640.0, 230.0, 140.0, 68.0]},
+            {"ref_id": "@s:p_bot", "role": "button", "name": "BotPanel", "actions": ["Click"], "screen_bounds": [640, 322, 140, 68], "_pixel_box": [640.0, 322.0, 140.0, 68.0]},
+            {"ref_id": "@s:p_lft", "role": "button", "name": "LftPanel", "actions": ["Click"], "screen_bounds": [618, 298, 80, 24], "_pixel_box": [618.0, 298.0, 80.0, 24.0]},
+            {"ref_id": "@s:p_rgt", "role": "button", "name": "RgtPanel", "actions": ["Click"], "screen_bounds": [722, 298, 80, 24], "_pixel_box": [722.0, 298.0, 80.0, 24.0]},
+            {"ref_id": "@s:orphan", "role": "button", "name": "OrphanTiny", "actions": ["Click"], "screen_bounds": [700, 300, 20, 20], "_pixel_box": [700.0, 300.0, 20.0, 20.0]},
+        ]
+        # Paint bright magenta pixel inside the orphan icon center to verify ZERO badge occlusion!
+        canvas.putpixel((710, 310), (255, 0, 255))
+
+        out_im, clusters, omitted = gui_assist._draw_smart_annotations(canvas, uia_items, [], font)
+        self.assertEqual(len(clusters), 1)
+        self.assertEqual(clusters[0]["id"], "D1")
+        self.assertEqual(clusters[0]["count"], 15)
+        orphan = next(it for it in uia_items if it["ref_id"] == "@s:orphan")
+        self.assertTrue(orphan.get("label_omitted"))
+        self.assertFalse(orphan.get("label_drawn"))
+        self.assertIn(orphan["id"], omitted)
+        # Orphan icon center pixel MUST remain completely untouched magenta (0% occlusion!)
+        self.assertEqual(out_im.getpixel((710, 310)), (255, 0, 255))
+
+        # Mode B end-to-end check on mcp_server.gui_annotate default args (grid=True, grid_lines=False)
+        fake_win = {"id": "w-99999", "pid": 999, "title": "MockPaint", "app_name": "mspaint.exe", "bounds": {"x": 0, "y": 0, "width": 800, "height": 500}}
+        fake_snap = {
+            "ok": True,
+            "data": {
+                "snapshot_id": "snap-r25",
+                "tree": {
+                    "role": "window",
+                    "children": [
+                        {"ref_id": "@snap-r25:e1", "role": "button", "name": "Save", "available_actions": ["Click"], "bounds": {"x": 40, "y": 40, "width": 44, "height": 36}},
+                        *[
+                            {"ref_id": f"@snap-r25:d{r}_{c}", "role": "switch", "name": f"S{r}{c}", "available_actions": ["Click"], "bounds": {"x": 200 + c * 24, "y": 120 + r * 24, "width": 24, "height": 24}}
+                            for r in range(3) for c in range(5)
+                        ],
+                    ],
+                },
+            },
+        }
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "_window", return_value=fake_win), \
+            mock.patch.object(gui_assist, "resolve_window", return_value=fake_win), \
+            mock.patch.object(gui_assist, "_fast_capture_foreground_window", return_value=(Image.new("RGB", (800, 500), (24, 28, 34)), 0.0, 0.0, 800.0, 500.0, None)), \
+            mock.patch.object(gui_assist, "run_agent_desktop", return_value=fake_snap):
+            res_items = mcp_server.gui_annotate(window_id="w-99999")
+            self.assertEqual(len(res_items), 2)
+            meta = json.loads(res_items[0].text)
+            self.assertTrue(meta["ok"])
+            # Mode B: external margin ruler ON by default, grid_lines OFF by default!
+            self.assertIn("ruler", meta)
+            self.assertEqual(meta["ruler"]["style"], "external_margin")
+            self.assertFalse(meta["ruler"]["occludes_content"])
+            self.assertFalse(meta["ruler"]["grid_lines"])
+            self.assertEqual(len(meta["dense_clusters"]), 1)
+            self.assertEqual(meta["dense_clusters"][0]["id"], "D1")
+            self.assertEqual(meta["dense_clusters"][0]["count"], 15)
+
+
+# ---------------------------------------------------------------------------
+# Group 12: v2.4.0-r3 Stateful Sandboxed gui_script + gui_batch Tolerance & $prev
+# ---------------------------------------------------------------------------
+class TestGroup12V24R3StatefulScriptAndBatchTolerance(unittest.TestCase):
+    def setUp(self):
+        gui_script.clear_all_sessions()
+        gui_overlay.resume(force=True)
+
+    def tearDown(self):
+        gui_script.clear_all_sessions()
+        gui_overlay.resume(force=True)
+        try:
+            gui_overlay.release_lease(force=True)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _parse_mcp_json(res_list) -> dict:
+        return json.loads(res_list[0].text)
+
+    def test_script_stateful_persistence_vars_reset_and_session_isolation(self):
+        # Turn 1: assign variables, print stdout, return expression
+        r1 = self._parse_mcp_json(
+            mcp_server.gui_script(
+                code='count = 5\nitems = ["alpha", "beta"]\nprint("hello from turn 1")\nreturn {"count": count}',
+                session_id="sess-r3-a",
+            )
+        )
+        self.assertTrue(r1["ok"], r1)
+        self.assertEqual(r1["result"], {"count": 5})
+        self.assertIn("hello from turn 1", r1.get("stdout", ""))
+        self.assertIn("count", r1["vars"])
+        self.assertIn("items", r1["vars"])
+        self.assertEqual(r1["action_count"], 0)
+
+        # Turn 2: variables persist + final standalone expression captured
+        r2 = self._parse_mcp_json(
+            mcp_server.gui_script(
+                code='count += 7\nitems.append("gamma")\n{"count": count, "n": len(items)}',
+                session_id="sess-r3-a",
+            )
+        )
+        self.assertTrue(r2["ok"], r2)
+        self.assertEqual(r2["result"], {"count": 12, "n": 3})
+
+        # inspect_vars=True inspects summaries without code execution
+        rv = self._parse_mcp_json(mcp_server.gui_script(inspect_vars=True, session_id="sess-r3-a"))
+        self.assertTrue(rv["ok"])
+        self.assertEqual(rv["var_count"], 2)
+        self.assertEqual(rv["vars"]["count"], "12")
+        self.assertEqual(rv["vars"]["items"], "list(3)")
+
+        # Session isolation: sess-r3-b cannot see sess-r3-a's variables
+        rb = self._parse_mcp_json(mcp_server.gui_script(inspect_vars=True, session_id="sess-r3-b"))
+        self.assertTrue(rb["ok"])
+        self.assertEqual(rb["var_count"], 0)
+
+        # reset=True clears sess-r3-a namespace
+        rr = self._parse_mcp_json(mcp_server.gui_script(reset=True, session_id="sess-r3-a"))
+        self.assertTrue(rr["ok"])
+        self.assertTrue(rr["reset"])
+        self.assertEqual(rr["vars"], {})
+
+        # Accessing old var after reset fails cleanly with runtime error
+        r_after = self._parse_mcp_json(mcp_server.gui_script(code="return count", session_id="sess-r3-a"))
+        self.assertFalse(r_after["ok"])
+        self.assertEqual(r_after["error_code"], "SCRIPT_RUNTIME_ERROR")
+
+    def test_script_branching_pagination_coord_math_and_local_filtering(self):
+        from unittest import mock
+
+        state = {"popup_open": True, "page": 0, "clicks": [], "scrolls": 0}
+        pages = [
+            "Order #101 status=DONE amount=20\nOrder #102 status=PENDING amount=45",
+            "Order #103 status=PENDING amount=120\nOrder #104 status=DONE amount=15",
+            "Order #105 status=PENDING amount=80\nTargetButton READY",
+        ]
+
+        def fake_ocr_find(query, **kwargs):
+            if query == "暂不更新" and state["popup_open"]:
+                return {"ok": True, "matches": [{"text": "暂不更新", "screen_center": [500, 300], "screen_bounds": [460, 285, 80, 30]}]}
+            if query == "TargetButton" and state["page"] >= 2:
+                return {"ok": True, "matches": [{"text": "TargetButton", "screen_center": [600, 420], "screen_bounds": [550, 405, 100, 30]}]}
+            return {"ok": True, "matches": []}
+
+        def fake_mouse_click(x, y, **kwargs):
+            state["clicks"].append((x, y))
+            if (x, y) == (500, 300):
+                state["popup_open"] = False
+            return {"ok": True, "x": x, "y": y}
+
+        def fake_extract_text(**kwargs):
+            return {"ok": True, "text": pages[min(state["page"], len(pages) - 1)]}
+
+        def fake_scroll(direction, amount=3, **kwargs):
+            state["scrolls"] += 1
+            state["page"] = min(len(pages) - 1, state["page"] + 1)
+            return {"ok": True}
+
+        code = """
+import re
+from collections import Counter
+
+# Branch 1: dismiss unpredictable popup if present
+popup = gui.ocr_one("暂不更新", window_id="w-1001")
+popup_closed = False
+if popup:
+    gui.mouse_click(popup.x, popup.y)
+    popup_closed = True
+
+# Loop: collect paginated lines locally, filter only PENDING orders, stop when TargetButton appears
+pending = []
+clicked_offset = None
+for _ in range(5):
+    txt = gui.extract_text(window_id="w-1001").text
+    for m in re.finditer(r"Order #(\\d+) status=(\\w+) amount=(\\d+)", txt):
+        if m.group(2) == "PENDING":
+            pending.append({"id": int(m.group(1)), "amount": int(m.group(3))})
+    btn = gui.ocr_one("TargetButton", window_id="w-1001")
+    if btn:
+        # Coordinate arithmetic via ergonomic dot access
+        gui.mouse_click(btn.x + 80, btn.y - 10)
+        clicked_offset = [btn.x + 80, btn.y - 10]
+        break
+    gui.scroll("down", amount=4, window_id="w-1001")
+
+return {
+    "popup_closed": popup_closed,
+    "pending_count": len(pending),
+    "pending_total": sum(p["amount"] for p in pending),
+    "clicked_offset": clicked_offset,
+}
+"""
+        with mock.patch.object(mcp_server, "gui_ocr_find", side_effect=fake_ocr_find), \
+            mock.patch.object(mcp_server, "gui_mouse_click", side_effect=fake_mouse_click), \
+            mock.patch.object(mcp_server, "gui_extract_text", side_effect=fake_extract_text), \
+            mock.patch.object(mcp_server, "gui_scroll", side_effect=fake_scroll):
+            res = self._parse_mcp_json(
+                mcp_server.gui_script(code=code, session_id="sess-r3-flow", restore_focus=False)
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(
+                res["result"],
+                {
+                    "popup_closed": True,
+                    "pending_count": 3,
+                    "pending_total": 245,
+                    "clicked_offset": [680, 410],
+                },
+            )
+            self.assertEqual(state["clicks"], [(500, 300), (680, 410)])
+            self.assertEqual(state["scrolls"], 2)
+            self.assertGreaterEqual(res["action_count"], 8)
+            self.assertEqual(res["mutating_count"], 4)  # 2 mouse_clicks + 2 scrolls
+
+        # Regression for real live/small-model findings:
+        # 1) agent-desktop find(first=True) returns singular `data["match"]` & omits bounds -> lazy `.x/.y` via gui_get + _record_refs!
+        # 2) gui.click(x, y) ergonomic numeric coordinate overload + 1-arg type() + NameError in try/except!
+        clicks_xy = []
+        fake_find_first = {
+            "ok": True,
+            "data": {"match": {"ref_id": "@s_first:e1", "name": "五角星", "role": "switch"}, "snapshot_id": "s_first"},
+        }
+        fake_get_bounds = {
+            "ok": True,
+            "data": {"property": "bounds", "ref": "@s_first:e1", "value": {"x": 996.0, "y": 348.0, "width": 30.0, "height": 30.0}},
+        }
+        # Verify _record_refs caches singular data["match"]
+        mcp_server._record_refs(fake_find_first, "w-777", 1234, fake_find_first["data"], window_id="w-777")
+        self.assertIn("@s_first:e1", mcp_server.observed_refs)
+
+        with mock.patch.object(mcp_server, "gui_find", return_value=fake_find_first), \
+            mock.patch.object(mcp_server, "gui_get", return_value=fake_get_bounds), \
+            mock.patch.object(mcp_server, "gui_mouse_click", side_effect=lambda x, y, **kw: clicks_xy.append((x, y)) or {"ok": True}), \
+            mock.patch.object(mcp_server, "gui_smart_input", side_effect=lambda text, window_id=None, ref=None, **kw: {"ok": True, "got": [text, window_id, ref]}), \
+            mock.patch.object(mcp_server, "gui_scroll", side_effect=lambda direction="down", amount=3, window_id=None, **kw: {"ok": True, "got": [direction, amount, window_id]}), \
+            mock.patch.object(mcp_server, "gui_ocr_find", side_effect=lambda query, window_id=None, **kw: {"ok": True, "matches": [{"text": query, "window_id": window_id, "screen_center": [10, 20]}]}):
+            r_erg = self._parse_mcp_json(
+                mcp_server.gui_script(
+                    code="""
+try:
+    missing_var_xyz
+except NameError:
+    fallback_ok = True
+btn = gui.find_one(window_id="w-777", name="五角星")
+gui.click(btn.x + 10, btn.y - 5)
+in1 = gui.input(btn, "hello")
+in2 = gui.input("w-777", name="五角星", value="world")
+sc1 = gui.scroll("w-777", direction="down", amount=5)
+sc2 = gui.scroll("w-777", "up", 2)
+oc1 = gui.ocr_one("w-777", "自动备份")
+gui.click(oc1)
+return {
+    "t": str(type(btn)),
+    "xy": [btn["x"], btn["y"]],
+    "fallback": fallback_ok,
+    "in1": in1.got,
+    "in2": in2.got,
+    "sc1": sc1.got,
+    "sc2": sc2.got,
+    "oc1": [oc1["text"], oc1["id"], oc1["x"], oc1["y"]],
+}
+""",
+                    session_id="sess-r3-erg",
+                    restore_focus=False,
+                )
+            )
+        self.assertTrue(r_erg["ok"], r_erg)
+        self.assertEqual(r_erg["result"]["xy"], [1011, 363])
+        self.assertTrue(r_erg["result"]["fallback"])
+        self.assertEqual(r_erg["result"]["in1"], ["hello", None, "@s_first:e1"])
+        self.assertEqual(r_erg["result"]["in2"], ["world", "w-777", "@s_first:e1"])
+        self.assertEqual(r_erg["result"]["sc1"], ["down", 5, "w-777"])
+        self.assertEqual(r_erg["result"]["sc2"], ["up", 2, "w-777"])
+        self.assertEqual(r_erg["result"]["oc1"], ["自动备份", "w-777", 10, 20])
+        self.assertEqual(clicks_xy, [(1021, 358), (10, 20)])
+
+        # Self-documenting errors: missing GuiResult attr lists available keys; TypeError on GuiFacade shows signature
+        with mock.patch.object(mcp_server, "gui_extract_text", return_value={"ok": True, "text": "abc", "char_count": 3}):
+            r_attr = self._parse_mcp_json(
+                mcp_server.gui_script(
+                    code='r = gui.extract_text("w-777")\nreturn r.content',
+                    session_id="sess-r3-errhint",
+                    restore_focus=False,
+                )
+            )
+            self.assertFalse(r_attr["ok"])
+            self.assertIn("available keys:", r_attr["error"])
+            self.assertIn("text", r_attr["error"])
+
+        r_sig = self._parse_mcp_json(
+            mcp_server.gui_script(
+                code='gui.interact("w-777", action="hover")',
+                session_id="sess-r3-errhint",
+                restore_focus=False,
+            )
+        )
+        self.assertFalse(r_sig["ok"])
+        self.assertIn("Signature: gui.interact(", r_sig["error"])
+
+    def test_script_sandbox_blocks_dangerous_builtins_imports_and_escapes(self):
+        blocked_cases = [
+            "import os\nreturn os.getcwd()",
+            "import subprocess\nreturn subprocess.check_output(['whoami'])",
+            "from pathlib import Path\nreturn str(Path('.'))",
+            "import ctypes",
+            'open("evil.txt", "w")',
+            'eval("1 + 1")',
+            'exec("a = 1")',
+            'type("Evil", (), {})',
+            "return ().__class__.__bases__[0].__subclasses__()",
+            'return "{0.__class__}".format(1)',
+            "g = (x for x in [1])\nreturn g.gi_frame.f_globals",
+            "class Evil:\n    pass",
+            "return len(range(10**9))",
+            "return 2 ** 1000000",
+        ]
+        for bad_code in blocked_cases:
+            res = self._parse_mcp_json(
+                mcp_server.gui_script(code=bad_code, session_id="sess-r3-sec", reset=True)
+            )
+            self.assertFalse(res["ok"], f"Sandbox FAILED to block: {bad_code!r}")
+            self.assertEqual(
+                res["error_code"],
+                "SCRIPT_SECURITY_VIOLATION",
+                f"Expected SCRIPT_SECURITY_VIOLATION for {bad_code!r}, got {res}",
+            )
+
+        # Allowed pure-compute stdlib modules work cleanly
+        ok_code = """
+import re, json, math, time, datetime, collections, itertools
+d = json.loads('{"vals": [3, 4]}')
+c = collections.Counter(["a", "b", "a"])
+dt = datetime.date(2026, 12, 8).isoformat()
+pairs = list(itertools.combinations([1, 2, 3], 2))
+return {
+    "hypot": math.hypot(*d["vals"]),
+    "a_cnt": c["a"],
+    "dt": dt,
+    "pairs": len(pairs),
+    "re_ok": bool(re.match(r"^\\d{4}-", dt)),
+    "t_ok": time.monotonic() > 0,
+}
+"""
+        ok_res = self._parse_mcp_json(mcp_server.gui_script(code=ok_code, session_id="sess-r3-sec", reset=True))
+        self.assertTrue(ok_res["ok"], ok_res)
+        self.assertEqual(ok_res["result"]["hypot"], 5.0)
+        self.assertEqual(ok_res["result"]["a_cnt"], 2)
+        self.assertEqual(ok_res["result"]["pairs"], 3)
+        self.assertTrue(ok_res["result"]["re_ok"])
+        self.assertTrue(ok_res["result"]["t_ok"])
+
+    def test_script_timeout_action_limit_and_sub_10ms_esc_interrupt(self):
+        from unittest import mock
+
+        # 1. Hard timeout on infinite pure-Python loop (even wrapped in bare `except:`!)
+        t0 = time.perf_counter()
+        r_tmo = self._parse_mcp_json(
+            mcp_server.gui_script(
+                code="i = 0\ntry:\n    while True:\n        i += 1\nexcept:\n    pass\nreturn i",
+                timeout_s=0.10,
+                session_id="sess-r3-guard",
+            )
+        )
+        dt_tmo_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertFalse(r_tmo["ok"])
+        self.assertEqual(r_tmo["error_code"], "SCRIPT_TIMEOUT")
+        self.assertLess(dt_tmo_ms, 600.0, f"Timeout took too long: {dt_tmo_ms:.1f}ms")
+
+        # 2. Max GUI action limit prevents runaway action loops
+        calls = {"n": 0}
+
+        def fake_list_windows(**kwargs):
+            calls["n"] += 1
+            return {"ok": True, "windows": []}
+
+        with mock.patch.object(mcp_server, "gui_list_windows", side_effect=fake_list_windows):
+            r_lim = self._parse_mcp_json(
+                mcp_server.gui_script(
+                    code="for _ in range(10):\n    gui.list_windows()",
+                    max_actions=3,
+                    session_id="sess-r3-guard",
+                )
+            )
+        self.assertFalse(r_lim["ok"])
+        self.assertEqual(r_lim["error_code"], "SCRIPT_ACTION_LIMIT")
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(r_lim["action_count"], 3)
+
+        # 3. Simulated physical Esc interrupts running script in < 10ms (and bare `except:` cannot swallow it!)
+        esc_fired_at = {"t": 0.0}
+        started = threading.Event()
+
+        def _fire_esc():
+            started.wait(timeout=2.0)
+            time.sleep(0.03)
+            esc_fired_at["t"] = time.perf_counter()
+            gui_overlay.trigger_cancel("esc", release_inputs=False)
+
+        def fake_mark_started(**kwargs):
+            started.set()
+            return {"ok": True, "windows": []}
+
+        th = threading.Thread(target=_fire_esc, daemon=True)
+        th.start()
+        try:
+            with mock.patch.object(mcp_server, "gui_list_windows", side_effect=fake_mark_started):
+                r_esc = self._parse_mcp_json(
+                    mcp_server.gui_script(
+                        code="gui.list_windows()\ntry:\n    while True:\n        x = 1\nexcept:\n    pass",
+                        timeout_s=5.0,
+                        session_id="sess-r3-esc",
+                    )
+                )
+            abort_latency_ms = (time.perf_counter() - esc_fired_at["t"]) * 1000.0
+            th.join(timeout=1.0)
+            self.assertFalse(r_esc["ok"])
+            self.assertEqual(r_esc["error_code"], "USER_CANCELLED_ESC")
+            self.assertTrue(r_esc.get("user_interrupted"))
+            self.assertTrue(r_esc.get("do_not_retry"))
+            self.assertLess(abort_latency_ms, 10.0, f"Esc abort latency {abort_latency_ms:.2f}ms >= 10ms")
+        finally:
+            gui_overlay.resume(force=True)
+
+    def test_script_lazy_lease_readonly_nonblocking_and_redacted_audit(self):
+        from unittest import mock
+
+        # Session A holds exclusive Desktop Lease
+        holder = gui_overlay.operation(
+            "holder-op", mutating=True, show_hud=False, task="Holder Task", session_id="sess-r3-holder"
+        )
+        holder.__enter__()
+        try:
+            # Read-only gui_script from Session B must NOT block or return DESKTOP_BUSY
+            with mock.patch.object(mcp_server, "gui_list_windows", return_value={"ok": True, "windows": [{"id": "w-1"}]}):
+                t0 = time.perf_counter()
+                r_ro = self._parse_mcp_json(
+                    mcp_server.gui_script(
+                        code="ws = gui.windows()\nreturn len(ws)",
+                        session_id="sess-r3-reader",
+                        lease_wait_ms=80,
+                    )
+                )
+                dt_ro = (time.perf_counter() - t0) * 1000.0
+            self.assertTrue(r_ro["ok"], r_ro)
+            self.assertEqual(r_ro["result"], 1)
+            self.assertEqual(r_ro["mutating_count"], 0)
+            self.assertLess(dt_ro, 500.0)
+
+            # Mutating gui_script from Session B respects Desktop Lease -> DESKTOP_BUSY
+            with mock.patch.object(mcp_server, "gui_press", return_value={"ok": True}):
+                r_mut = self._parse_mcp_json(
+                    mcp_server.gui_script(
+                        code='gui.press("a")',
+                        session_id="sess-r3-writer",
+                        lease_wait_ms=60,
+                    )
+                )
+            self.assertFalse(r_mut["ok"])
+            self.assertEqual(r_mut["error_code"], "DESKTOP_BUSY")
+            self.assertTrue(r_mut.get("desktop_busy"))
+            self.assertEqual(r_mut.get("holder_session_id"), "sess-r3-holder")
+        finally:
+            holder.__exit__(None, None, None)
+            gui_overlay.release_lease(session_id="sess-r3-holder", force=True)
+
+        # Redacted audit log: raw code & typed secrets MUST NEVER leak into audit.jsonl
+        with tempfile.TemporaryDirectory(prefix="wgui-r3-audit-") as tmp:
+            old_home = os.environ.get("AGENT_DESKTOP_HOME")
+            os.environ["AGENT_DESKTOP_HOME"] = tmp
+            try:
+                secret = "TOP_SECRET_API_KEY_987654321"
+                with mock.patch.object(mcp_server, "gui_smart_input", return_value={"ok": True}):
+                    r_aud = self._parse_mcp_json(
+                        mcp_server.gui_script(
+                            code=f'gui.input("{secret}")\nreturn "{secret}"',
+                            task="Audit Test",
+                            session_id="sess-r3-audit",
+                            restore_focus=False,
+                        )
+                    )
+                self.assertTrue(r_aud["ok"], r_aud)
+                recent = gui_audit.read_recent(limit=5)
+                self.assertTrue(recent["ok"])
+                self.assertGreaterEqual(recent["count"], 1)
+                entry = recent["entries"][-1]
+                self.assertEqual(entry["tool"], "gui_script")
+                self.assertEqual(entry["task"], "Audit Test")
+                self.assertIn("actions=1", entry.get("summary", ""))
+                self.assertIn("mutating=1", entry.get("summary", ""))
+                self.assertIn("code_len=", entry.get("summary", ""))
+                raw_log = (Path(tmp) / "audit.jsonl").read_text(encoding="utf-8")
+                self.assertNotIn(secret, raw_log)
+            finally:
+                if old_home is None:
+                    os.environ.pop("AGENT_DESKTOP_HOME", None)
+                else:
+                    os.environ["AGENT_DESKTOP_HOME"] = old_home
+
+    def test_batch_on_error_continue_and_prev_coordinate_refs(self):
+        from unittest import mock
+
+        recorded = {"clicks": [], "drags": [], "uia_clicks": []}
+
+        def fake_ocr_find(query, **kwargs):
+            if query == "不存在的弹窗":
+                return {"ok": True, "matches": []}
+            if query == "保存":
+                return {"ok": True, "matches": [{"text": "保存", "screen_center": [400, 250], "screen_bounds": [380, 240, 40, 20]}]}
+            return {"ok": True, "matches": []}
+
+        def fake_mouse_click(x, y, **kwargs):
+            recorded["clicks"].append((x, y))
+            return {"ok": True, "x": x, "y": y}
+
+        def fake_drag(from_x=None, from_y=None, to_x=None, to_y=None, **kwargs):
+            recorded["drags"].append((from_x, from_y, to_x, to_y))
+            return {"ok": True}
+
+        def fake_find(**kwargs):
+            return {
+                "ok": True,
+                "data": {
+                    "matches": [
+                        {
+                            "ref_id": "@s1:e9",
+                            "name": "Submit",
+                            "role": "button",
+                            "bounds": {"x": 100, "y": 200, "width": 60, "height": 40},
+                        }
+                    ]
+                },
+            }
+
+        def fake_click(ref, **kwargs):
+            recorded["uia_clicks"].append(ref)
+            return {"ok": True, "ref": ref}
+
+        steps = [
+            # Optional popup dismissal returns ok=False -> ignored & batch continues!
+            {"action": "ocr_click", "query": "不存在的弹窗", "on_error": "continue"},
+            # Find anchor coordinate (400, 250)
+            {"action": "ocr_find", "query": "保存"},
+            # Optional failing step raising ValueError must NOT wipe prev_xy!
+            {"action": "unsupported_optional_op_xyz", "on_error": "continue"},
+            # Click $prev.x + 80, $prev.y - 20 -> (480, 230)
+            {"action": "mouse_click", "x": "$prev.x + 80", "y": "$prev.y - 20"},
+            # Click at="$prev" + offset_x/offset_y -> (495, 225)
+            {"action": "mouse_click", "at": "$prev", "offset_x": 15, "offset_y": -5},
+            # Drag with ergonomic `at: "$prev"` + `to: {"x": ..., "y": ...}` -> (495, 225) to (595, 225)
+            {"action": "drag", "at": "$prev", "to": {"x": "$prev.x + 100", "y": "$prev.y"}},
+            # UIA find WITHOUT bounds (real agent-desktop shape) -> lazy bounds resolution on `$prev.x`!
+            {"action": "find", "name": "Submit"},
+            # Click ref="$prev" -> "@s1:e9"
+            {"action": "click", "ref": "$prev"},
+            # Click $prev.x + 10, $prev.y -> lazily resolves bounds center (130, 220) -> (140, 220)
+            {"action": "mouse_click", "x": "$prev.x + 10", "y": "$prev.y"},
+        ]
+
+        def fake_find_no_bounds(**kwargs):
+            return {
+                "ok": True,
+                "data": {
+                    "matches": [
+                        {
+                            "ref_id": "@s1:e9",
+                            "name": "Submit",
+                            "role": "button",
+                        }
+                    ]
+                },
+            }
+
+        def fake_get_submit_bounds(ref, property="text", **kwargs):
+            if ref == "@s1:e9" and property == "bounds":
+                return {"ok": True, "data": {"property": "bounds", "value": {"x": 100, "y": 200, "width": 60, "height": 40}}}
+            return {"ok": False}
+
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "gui_ocr_find", side_effect=fake_ocr_find), \
+            mock.patch.object(mcp_server, "gui_mouse_click", side_effect=fake_mouse_click), \
+            mock.patch.object(mcp_server, "gui_drag", side_effect=fake_drag), \
+            mock.patch.object(mcp_server, "gui_find", side_effect=fake_find_no_bounds), \
+            mock.patch.object(mcp_server, "gui_get", side_effect=fake_get_submit_bounds), \
+            mock.patch.object(mcp_server, "gui_click", side_effect=fake_click):
+            res = self._parse_mcp_json(
+                mcp_server.gui_batch(steps=steps, stop_on_error=True, restore_focus=False, session_id="sess-r3-batch")
+            )
+
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["completed"], len(steps))
+        self.assertEqual(res["ignored_errors"], 2)
+        self.assertFalse(res["results"][0]["ok"])
+        self.assertTrue(res["results"][0]["continued_on_error"])
+        self.assertFalse(res["results"][2]["ok"])
+        self.assertTrue(res["results"][2]["continued_on_error"])
+        self.assertEqual(recorded["clicks"], [(480, 230), (495, 225), (140, 220)])
+        self.assertEqual(recorded["drags"], [(495, 225, 595, 225)])
+        self.assertEqual(recorded["uia_clicks"], ["@s1:e9"])
+
+        # Using $prev without any prior coordinate fails cleanly
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None):
+            r_noprev = self._parse_mcp_json(
+                mcp_server.gui_batch(
+                    steps=[{"action": "mouse_click", "x": "$prev.x + 10", "y": "$prev.y"}],
+                    restore_focus=False,
+                    session_id="sess-r3-batch",
+                )
+            )
+        self.assertFalse(r_noprev["ok"])
+        self.assertIn("no previous step", r_noprev["results"][0]["error"])
+
+
+# ---------------------------------------------------------------------------
+# Group 13: v2.4.0-r4 Native Windows Office Background Structured Channel
+# ---------------------------------------------------------------------------
+class TestGroup13V24R4NativeOfficeChannel(unittest.TestCase):
+    def setUp(self):
+        gui_script.clear_all_sessions()
+        gui_overlay.resume(force=True)
+
+    def tearDown(self):
+        gui_script.clear_all_sessions()
+        gui_overlay.resume(force=True)
+        try:
+            gui_overlay.release_lease(force=True)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _parse_mcp_json(res_list) -> dict:
+        return json.loads(res_list[0].text)
+
+    def test_office_param_validation_and_normalization(self):
+        # Unknown action
+        r_bad = win_office.execute("excel_drop_database", {})
+        self.assertFalse(r_bad["ok"])
+        self.assertEqual(r_bad["error_code"], "INVALID_PARAMS")
+
+        # Excel validation (strict required params & non-empty style check)
+        self.assertEqual(win_office.execute("excel_write", {})["error_code"], "INVALID_PARAMS")
+        self.assertEqual(win_office.execute("excel_write", {"values": [[1]]})["error_code"], "INVALID_PARAMS")  # missing range
+        self.assertEqual(win_office.execute("excel_write", {"range": "A1", "values": []})["error_code"], "INVALID_PARAMS")
+        self.assertEqual(win_office.execute("excel_format", {})["error_code"], "INVALID_PARAMS")
+        self.assertEqual(win_office.execute("excel_format", {"range": "A1:D1"})["error_code"], "INVALID_PARAMS")  # missing style options!
+        self.assertEqual(
+            win_office.execute("excel_format", {"range": "A1:D1", "options": {"autofit": False}})["error_code"],
+            "INVALID_PARAMS",
+        )
+        self.assertEqual(
+            win_office.execute("excel_format", {"range": "A1:D1", "options": {"background_color": "#1E3A8A"}})["error_code"],
+            "INVALID_PARAMS",  # unknown option typo rejected cleanly!
+        )
+        self.assertEqual(
+            win_office.execute("excel_format", {"range": "A1:B2", "bg_color": "not-hex"})["error_code"],
+            "INVALID_PARAMS",
+        )
+        self.assertEqual(
+            win_office.execute("excel_format", {"range": "A1:B2", "font_size": 0})["error_code"],
+            "INVALID_PARAMS",
+        )
+
+        # Word validation
+        self.assertEqual(win_office.execute("word_replace", {})["error_code"], "INVALID_PARAMS")
+        self.assertEqual(win_office.execute("word_replace", {"find_text": "2025"})["error_code"], "INVALID_PARAMS")  # missing replace_text!
+        self.assertEqual(win_office.execute("word_insert", {})["error_code"], "INVALID_PARAMS")
+        self.assertEqual(
+            win_office.execute("word_insert", {"text": "hi", "position": "middle"})["error_code"],
+            "INVALID_PARAMS",
+        )
+        self.assertEqual(
+            win_office.execute("word_insert", {"text": "hi", "position": "after_text"})["error_code"],
+            "INVALID_PARAMS",
+        )
+
+        # PowerPoint validation
+        self.assertEqual(win_office.execute("ppt_read", {"slide_index": 0})["error_code"], "INVALID_PARAMS")
+        self.assertEqual(win_office.execute("ppt_write", {"text": "hi"})["error_code"], "INVALID_PARAMS")  # missing slide_index!
+        self.assertEqual(win_office.execute("ppt_write", {"slide_index": 1})["error_code"], "INVALID_PARAMS")
+        self.assertEqual(
+            win_office.execute("ppt_write", {"slide_index": 1, "find_text": "old"})["error_code"],
+            "INVALID_PARAMS",  # missing replace_text!
+        )
+        self.assertEqual(
+            win_office.execute("ppt_write", {"slide_index": 1, "target": "footer", "text": "x"})["error_code"],
+            "INVALID_PARAMS",
+        )
+        self.assertEqual(win_office.execute("ppt_add_slide", {})["error_code"], "INVALID_PARAMS")  # missing content/layout!
+
+        # Normalization: hex color gets leading '#', relative paths become absolute, unified `name` maps to suite key, options flatten
+        act, cleaned = win_office.validate_office_request(
+            "excel_format",
+            {
+                "name": "Budget",
+                "range": "A1:D1",
+                "options": {"bg_color": "1E3A8A", "font_color": "#FFF"},
+                "file_path": "demo.xlsx",
+                "save_as": "out.xlsx",
+                "sheet": None,
+            },
+        )
+        self.assertEqual(act, "excel_format")
+        self.assertEqual(cleaned["workbook"], "Budget")
+        self.assertEqual(cleaned["bg_color"], "#1E3A8A")
+        self.assertEqual(cleaned["font_color"], "#FFF")
+        self.assertTrue(os.path.isabs(cleaned["file_path"]))
+        self.assertTrue(os.path.isabs(cleaned["save_as"]))
+        self.assertNotIn("sheet", cleaned)
+
+        # Compact 13-parameter gui_office schema (no save/keep_open/44-param bloat!)
+        import inspect
+        office_params = inspect.signature(mcp_server.gui_office).parameters
+        self.assertEqual(len(office_params), 13, f"Expected compact 13-param gui_office, got {list(office_params)}")
+        self.assertNotIn("save", office_params)
+        self.assertNotIn("keep_open", office_params)
+        _, cleaned_w = win_office.validate_office_request("excel_write", {"range": "D2:D4", "values": '["=B2*C2", "=B3*C3"]'})
+        self.assertEqual(cleaned_w["values"], ["=B2*C2", "=B3*C3"])
+        # Top-level `values` on word_insert maps cleanly to `table_data`; top-level `text` on ppt_add_slide maps to `body`
+        _, cleaned_wi = win_office.validate_office_request("word_insert", {"name": "Doc1", "values": [["A", "B"], ["1", "2"]]})
+        self.assertEqual(cleaned_wi["document"], "Doc1")
+        self.assertEqual(cleaned_wi["table_data"], [["A", "B"], ["1", "2"]])
+        _, cleaned_pa = win_office.validate_office_request("ppt_add_slide", {"name": "Deck1", "text": "Slide Body"})
+        self.assertEqual(cleaned_pa["presentation"], "Deck1")
+        self.assertEqual(cleaned_pa["body"], "Slide Body")
+
+        # ppt_write accepts intuitive `title`/`body`/`notes` aliases when `text` omitted
+        _, cleaned_p = win_office.validate_office_request("ppt_write", {"slide_index": 1, "options": {"target": "title", "body": "New Title"}})
+        self.assertEqual(cleaned_p["text"], "New Title")
+        self.assertEqual(cleaned_p["target"], "title")
+
+    def test_office_mock_rpc_excel_word_ppt_degradation_and_elevated_fallback(self):
+        from unittest import mock
+
+        seen_calls: list[tuple[str, dict]] = []
+
+        def fake_call_office(op, params=None, timeout=20.0):
+            p = dict(params or {})
+            seen_calls.append((op, p))
+            act = p.get("action")
+            if act == "excel_read":
+                return {
+                    "ok": True,
+                    "workbook": "Q4.xlsx",
+                    "sheet": "Summary",
+                    "address": "A1:C3",
+                    "rows": 3,
+                    "cols": 3,
+                    "values": [["Item", "Qty", "Total"], ["Pen", 10, 50], ["Book", 2, 40]],
+                    "formulas": [["Item", "Qty", "Total"], ["Pen", 10, "=B2*5"], ["Book", 2, "=B3*20"]],
+                }
+            if act == "excel_write":
+                return {"ok": True, "workbook": "Q4.xlsx", "sheet": "Summary", "written_range": "A4:C4", "rows_written": 1, "cols_written": 3, "saved": False}
+            if act == "word_replace":
+                return {"ok": True, "document": "Report.docx", "replaced_count": 3, "saved": False}
+            if act == "ppt_add_slide":
+                return {"ok": True, "presentation": "Deck.pptx", "slide_index": 4, "slide_count": 4, "saved": False}
+            if act == "status":
+                return {
+                    "ok": True,
+                    "available": True,
+                    "running": True,
+                    "wps_mode": True,
+                    "wps_note": "WPS Office COM ProgID detected.",
+                    "installed": {"excel": "Ket.Application", "word": "KWps.Application", "powerpoint": None},
+                    "excel": [{"name": "Book1", "saved": False, "active_sheet": "Sheet1", "sheets": ["Sheet1"]}],
+                    "word": [],
+                    "powerpoint": [],
+                    "protected_view": [{"app": "excel", "caption": "Download.xlsx", "source": "Download.xlsx"}],
+                }
+            if act == "word_read":
+                return {"ok": False, "protected_view": True, "error_code": "OFFICE_PROTECTED_VIEW", "error": "Protected View"}
+            if act == "excel_format":
+                return {"ok": False, "error_code": "OFFICE_BUSY_EDITING", "error": "Excel busy editing"}
+            if act == "excel_save":
+                return {"ok": False, "error_code": "OFFICE_UNSAVED_NEEDS_SAVE_AS", "error": "Pass save_as"}
+            if act == "ppt_read":
+                return {"ok": False, "running": False, "error_code": "OFFICE_NOT_RUNNING", "error": "PowerPoint not running"}
+            return {"ok": False, "office_available": False, "error_code": "OFFICE_NOT_INSTALLED", "error": "Not installed"}
+
+        with mock.patch.object(ps_worker, "call_office", side_effect=fake_call_office), \
+            mock.patch.object(desktop_scope, "is_elevated", return_value=False):
+            r_ex = mcp_server.gui_office(action="excel_read", name="Q4", sheet="Summary", range="A1:C3", options={"include_formulas": True})
+            self.assertTrue(r_ex["ok"])
+            self.assertEqual(r_ex["values"][1][2], 50)
+            self.assertEqual(r_ex["formulas"][1][2], "=B2*5")
+
+            r_wr = mcp_server.gui_office(action="excel_write", name="Q4", range="A4", values=[["Total", "=SUM(B2:B3)", "=SUM(C2:C3)"]])
+            self.assertTrue(r_wr["ok"])
+            self.assertEqual(r_wr["written_range"], "A4:C4")
+
+            r_wd = mcp_server.gui_office(action="word_replace", name="Report", options={"find_text": "2025", "replace_text": "2026"})
+            self.assertTrue(r_wd["ok"])
+            self.assertEqual(r_wd["replaced_count"], 3)
+
+            r_pp = mcp_server.gui_office(action="ppt_add_slide", name="Deck", options={"title": "Summary", "body": "Key metrics", "notes": "Speak clearly"})
+            self.assertTrue(r_pp["ok"])
+            self.assertEqual(r_pp["slide_count"], 4)
+
+            # WPS & Protected View / Busy Editing / Unsaved degradation codes
+            r_st = mcp_server.gui_office(action="status")
+            self.assertTrue(r_st["ok"] and r_st["wps_mode"])
+            self.assertIn("wps_note", r_st)
+            self.assertEqual(len(r_st["protected_view"]), 1)
+
+            self.assertEqual(mcp_server.gui_office(action="word_read")["error_code"], "OFFICE_PROTECTED_VIEW")
+            self.assertEqual(mcp_server.gui_office(action="excel_format", range="A1", options={"bold": True})["error_code"], "OFFICE_BUSY_EDITING")
+            self.assertEqual(mcp_server.gui_office(action="excel_save")["error_code"], "OFFICE_UNSAVED_NEEDS_SAVE_AS")
+
+        # Elevated fallback: Medium-Integrity worker sees OFFICE_NOT_RUNNING, elevated warm worker attaches to Admin PowerPoint!
+        with mock.patch.object(desktop_scope, "is_elevated", return_value=True), \
+            mock.patch.object(ps_worker, "call_office", return_value={"ok": False, "running": False, "error_code": "OFFICE_NOT_RUNNING"}), \
+            mock.patch.object(ps_worker, "status", return_value={"alive": True}), \
+            mock.patch.object(ps_worker, "call", return_value={"ok": True, "presentation": "AdminDeck.pptx", "slide_count": 2, "slides": []}) as m_elev:
+            r_elev = win_office.execute("ppt_read", {})
+            self.assertTrue(r_elev["ok"])
+            self.assertEqual(r_elev["presentation"], "AdminDeck.pptx")
+            self.assertEqual(r_elev.get("integrity_note"), "attached_elevated_office")
+            m_elev.assert_called_once()
+
+    def test_office_facade_in_gui_script_zero_lease_esc_guard_and_audit_redaction(self):
+        from unittest import mock
+
+        audit_entries: list[dict] = []
+
+        def fake_record_action(**kwargs):
+            audit_entries.append(dict(kwargs))
+            return kwargs
+
+        def fake_call_office(op, params=None, timeout=20.0):
+            p = dict(params or {})
+            act = p.get("action")
+            if act == "excel_read":
+                return {"ok": True, "workbook": "Sales.xlsx", "sheet": "Q1", "values": [["SKU", "Rev"], ["A1", 100], ["B2", 250]]}
+            if act == "word_insert":
+                return {"ok": True, "document": "Brief.docx", "inserted": "paragraph", "paragraph_count": 5, "saved": False}
+            if act == "ppt_write":
+                return {"ok": True, "presentation": "Pitch.pptx", "slide_index": 1, "updated": "title", "saved": False}
+            return {"ok": True, "action": act}
+
+        code = """
+ex = gui.office.excel_read(workbook="Sales.xlsx", sheet="Q1")
+total = sum(row[1] for row in ex.values[1:])
+w = gui.office.word_insert(document="Brief.docx", text=f"TOP_SECRET_REVENUE_{total}", style="Heading 2")
+p = gui.office.ppt_write(presentation="Pitch.pptx", slide_index=1, target="title", text=f"CONFIDENTIAL_TITLE_{total}")
+return {"total": total, "word_ok": w.ok, "ppt_updated": p.updated}
+"""
+        with mock.patch.object(ps_worker, "call_office", side_effect=fake_call_office), \
+            mock.patch.object(gui_audit, "record_action", side_effect=fake_record_action):
+            res = self._parse_mcp_json(
+                mcp_server.gui_script(code=code, session_id="sess-r4-office", restore_focus=False)
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["result"], {"total": 350, "word_ok": True, "ppt_updated": "title"})
+            # Background Office COM must NOT acquire exclusive mouse lease (`mutating_count == 0`)!
+            self.assertEqual(res["action_count"], 3)
+            self.assertEqual(res["mutating_count"], 0)
+            self.assertTrue(gui_overlay.status()["lease"]["available"])
+
+            # Redacted audit log must record gui_office writes WITHOUT leaking raw secret text!
+            office_audits = [e for e in audit_entries if e.get("tool") == "gui_office"]
+            self.assertEqual(len(office_audits), 2)
+            for entry in office_audits:
+                s = str(entry.get("summary") or "")
+                self.assertNotIn("TOP_SECRET_REVENUE", s)
+                self.assertNotIn("CONFIDENTIAL_TITLE", s)
+                self.assertIn("text_len=", s)
+
+            # Self-documenting TypeError signature hint on OfficeFacade
+            bad_sig = self._parse_mcp_json(
+                mcp_server.gui_script(code="gui.office.excel_format()", session_id="sess-r4-office")
+            )
+            self.assertFalse(bad_sig["ok"])
+            self.assertIn("Signature: gui.office.excel_format(", bad_sig["error"])
+
+        # Direct audit redaction check for values/find_text/replace_text/file_path
+        red = gui_audit.redact_summary(
+            "gui_office",
+            {
+                "action": "excel_write",
+                "workbook": "Budget.xlsx",
+                "range": "A1:B2",
+                "values": [["SalarySecret", 999999]],
+                "find_text": "Password123",
+                "replace_text": "NewSecret456",
+                "file_path": r"C:\PrivateFolder\Confidential\Budget.xlsx",
+                "save_as": r"C:\PrivateFolder\Confidential\Budget_v2.xlsx",
+            },
+        )
+        self.assertNotIn("SalarySecret", red)
+        self.assertNotIn("Password123", red)
+        self.assertNotIn("NewSecret456", red)
+        self.assertNotIn("PrivateFolder", red)
+        self.assertIn("values_rows=1", red)
+        self.assertIn("file_path=Budget.xlsx", red)
+        self.assertIn("save_as=Budget_v2.xlsx", red)
+
+        # Physical Esc cancellation must block gui_office immediately
+        gui_overlay.trigger_cancel("esc", release_inputs=False)
+        blocked = mcp_server.gui_office(action="status")
+        self.assertFalse(blocked["ok"])
+        self.assertTrue(blocked.get("user_interrupted"))
+        gui_overlay.resume(force=True)
+
+    def test_global_overview_office_channel_fast_idle_and_live_open(self):
+        from unittest import mock
+
+        # 1) No Office window open -> channels["office"] completes in <50ms WITHOUT calling ps_worker.call_office!
+        idle_wins = [{"id": "w-101", "app": "notepad.exe", "title": "Untitled - Notepad", "pid": 101, "minimized": False}]
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "_list_live_windows", return_value=(True, idle_wins, None)), \
+            mock.patch.object(desktop_scope, "foreground_window", return_value=101), \
+            mock.patch.object(desktop_scope, "normalize_top_level_hwnd", return_value=101), \
+            mock.patch.object(ps_worker, "call_office") as m_office:
+            t0 = time.perf_counter()
+            ov_idle = mcp_server.gui_list_windows(include_context=True, include_cdp=False)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertTrue(ov_idle["ok"])
+            m_office.assert_not_called()
+            self.assertLess(dt_ms, 150.0)
+            off = ov_idle["channels"]["office"]
+            self.assertFalse(off["running"])
+            self.assertEqual(off["excel"], [])
+            self.assertEqual(off["word"], [])
+            self.assertEqual(off["powerpoint"], [])
+
+        # 2) Excel & Word open -> channels["office"] returns compact open workbook/doc overview
+        office_wins = [
+            {"id": "w-201", "app": "EXCEL.EXE", "title": "Book1 - Excel", "pid": 201, "minimized": False},
+            {"id": "w-202", "app": "WINWORD.EXE", "title": "Plan.docx - Word", "pid": 202, "minimized": False},
+        ]
+        fake_status = {
+            "ok": True,
+            "available": True,
+            "running": True,
+            "wps_mode": False,
+            "installed": {"excel": "Excel.Application", "word": "Word.Application", "powerpoint": "PowerPoint.Application"},
+            "excel": [{"name": "Book1", "full_path": "Book1", "saved": False, "active_sheet": "Sheet1", "sheets": ["Sheet1", "Q4"]}],
+            "word": [{"name": "Plan.docx", "full_path": r"C:\Docs\Plan.docx", "saved": True, "paragraph_count": 42, "table_count": 2}],
+            "powerpoint": [],
+            "protected_view": [],
+        }
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "_list_live_windows", return_value=(True, office_wins, None)), \
+            mock.patch.object(desktop_scope, "foreground_window", return_value=201), \
+            mock.patch.object(desktop_scope, "normalize_top_level_hwnd", return_value=201), \
+            mock.patch.object(ps_worker, "call_office", return_value=fake_status) as m_office_live:
+            ov_live = mcp_server.gui_list_windows(include_context=True, include_cdp=False)
+            self.assertTrue(ov_live["ok"])
+            m_office_live.assert_called_once()
+            off_live = ov_live["channels"]["office"]
+            self.assertTrue(off_live["running"])
+            self.assertEqual(off_live["excel"][0]["name"], "Book1")
+            self.assertEqual(off_live["excel"][0]["saved"], False)
+            self.assertEqual(off_live["word"][0]["name"], "Plan.docx")
+            self.assertEqual(off_live["word"][0]["paragraph_count"], 42)
+
+    def test_office_only_worker_loopback_auth_handshake_and_ping(self):
+        """Verify `win_worker.ps1 -OfficeOnly -ConnectPort -AuthFile` token handshake & ping RPC."""
+        import secrets
+
+        token = secrets.token_urlsafe(24)
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = int(srv.getsockname()[1])
+        srv.listen(1)
+        srv.settimeout(12.0)
+
+        proc = None
+        conn = None
+        with tempfile.TemporaryDirectory(prefix="wgui-office-auth-") as tmp:
+            auth_file = Path(tmp) / "tok.txt"
+            auth_file.write_text(token, encoding="ascii")
+            try:
+                proc = subprocess.Popen(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        str(SCRIPTS_DIR / "win_worker.ps1"),
+                        "-OfficeOnly",
+                        "-ConnectPort",
+                        str(port),
+                        "-AuthFile",
+                        str(auth_file),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                conn, addr = srv.accept()
+                self.assertEqual(addr[0], "127.0.0.1")
+                conn.settimeout(10.0)
+                f = conn.makefile("rwb", buffering=0)
+
+                hello_raw = f.readline().decode("utf-8").strip()
+                hello = json.loads(hello_raw)
+                self.assertTrue(hello.get("ready"))
+                self.assertTrue(hello.get("office_only"))
+                self.assertEqual(hello.get("auth"), token)
+                # Worker must delete single-use auth file right after reading!
+                self.assertFalse(auth_file.exists())
+
+                # Ping RPC
+                f.write((json.dumps({"id": 1, "op": "ping", "params": {}}) + "\n").encode("utf-8"))
+                pong = json.loads(f.readline().decode("utf-8").strip())
+                self.assertEqual(pong["id"], 1)
+                self.assertTrue(pong["result"]["ok"])
+                self.assertTrue(pong["result"]["office_only"])
+
+                # Office status RPC (works even on CI runners without Office installed!)
+                f.write((json.dumps({"id": 2, "op": "office", "params": {"action": "status"}}) + "\n").encode("utf-8"))
+                st = json.loads(f.readline().decode("utf-8").strip())
+                self.assertEqual(st["id"], 2)
+                self.assertTrue(st["result"]["ok"])
+                self.assertIn("installed", st["result"])
+                self.assertIn("excel", st["result"])
+                self.assertIn("word", st["result"])
+                self.assertIn("powerpoint", st["result"])
+            finally:
+                try:
+                    srv.close()
+                except Exception:
+                    pass
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
+
+
+# ---------------------------------------------------------------------------
+# Group 14: v2.5.0-r6 Optional MV3 Browser Extension, uvx Packaging & Multi-Client Setup
+# ---------------------------------------------------------------------------
+class TestGroup14V25R6BrowserExtensionAndPackaging(unittest.TestCase):
+    def setUp(self):
+        browser_ext_bridge.reset()
+
+    def tearDown(self):
+        browser_ext_bridge.reset()
+
+    @staticmethod
+    def _asgi_request(
+        app,
+        method: str,
+        path: str,
+        *,
+        headers: dict[str, str] | None = None,
+        body: bytes = b"",
+        client_host: str = "127.0.0.1",
+        query_string: bytes = b"",
+    ) -> tuple[int, dict[str, str], bytes]:
+        import anyio
+
+        async def _run():
+            raw_headers = [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in (headers or {}).items()]
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": method.upper(),
+                "scheme": "http",
+                "path": path,
+                "raw_path": path.encode("ascii"),
+                "query_string": query_string,
+                "headers": raw_headers,
+                "client": (client_host, 54321),
+                "server": ("127.0.0.1", 18765),
+            }
+            sent_body = False
+
+            async def receive():
+                nonlocal sent_body
+                if not sent_body:
+                    sent_body = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return {"type": "http.disconnect"}
+
+            status_code = 0
+            resp_headers: dict[str, str] = {}
+            chunks: list[bytes] = []
+
+            async def send(msg):
+                nonlocal status_code
+                if msg["type"] == "http.response.start":
+                    status_code = int(msg["status"])
+                    for k, v in msg.get("headers", []):
+                        resp_headers[k.decode("latin-1").lower()] = v.decode("latin-1")
+                elif msg["type"] == "http.response.body":
+                    chunks.append(msg.get("body", b""))
+
+            await app(scope, receive, send)
+            return status_code, resp_headers, b"".join(chunks)
+
+        return anyio.run(_run)
+
+    def test_extension_manifest_assets_and_url_redaction(self):
+        ext_dir = PLUGIN_ROOT / "extensions" / "browser-bridge"
+        for fname in ("manifest.json", "background.js", "popup.html", "popup.js", "README.md"):
+            self.assertTrue((ext_dir / fname).is_file(), f"Missing extension asset: {fname}")
+
+        manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest.get("manifest_version"), 3)
+        self.assertEqual(manifest.get("version"), "2.5.0")
+        self.assertIn("http://127.0.0.1/*", manifest.get("host_permissions", []))
+        self.assertEqual(manifest.get("background", {}).get("service_worker"), "background.js")
+
+        # Heartbeat strips query-string secrets from reported tab URLs
+        browser_ext_bridge.handle_poll(
+            client_info={
+                "browser": "Chrome",
+                "extension_version": "2.5.0",
+                "tabs": [
+                    {
+                        "id": "tab-1",
+                        "title": "Secret Page",
+                        "url": "https://example.com/app?token=supersecret&api_key=123",
+                        "active": True,
+                    }
+                ],
+            },
+            wait_ms=0,
+        )
+        st = browser_ext_bridge.quick_status()
+        self.assertTrue(st["connected"])
+        self.assertEqual(st["tab_count"], 1)
+        self.assertEqual(st["tabs"][0]["url"], "https://example.com/app")
+        self.assertNotIn("supersecret", json.dumps(st))
+
+    def test_extension_http_asgi_auth_origin_and_cors(self):
+        token = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0"
+        app = mcp_server._build_http_app(token)
+        ext_origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
+
+        # 1. Non-loopback client rejected with 403
+        st, _, _ = self._asgi_request(
+            app, "GET", "/ext/status",
+            headers={"Authorization": f"Bearer {token}"},
+            client_host="192.168.1.42",
+        )
+        self.assertEqual(st, 403)
+
+        # 2. Web origin rejected with 403 on both /ext/status and OPTIONS preflight
+        st, _, _ = self._asgi_request(
+            app, "GET", "/ext/status",
+            headers={"Authorization": f"Bearer {token}", "Origin": "https://evil.example"},
+        )
+        self.assertEqual(st, 403)
+        st, _, _ = self._asgi_request(
+            app, "OPTIONS", "/ext/poll",
+            headers={"Origin": "https://evil.example"},
+        )
+        self.assertEqual(st, 403)
+
+        # 3. /mcp rejects EVEN chrome-extension:// origins (strictly zero-Origin on /mcp)
+        st, _, _ = self._asgi_request(
+            app, "POST", "/mcp",
+            headers={"Authorization": f"Bearer {token}", "Origin": ext_origin},
+        )
+        self.assertEqual(st, 403)
+
+        # 4. Extension origin without Bearer token -> 401
+        st, hdrs, _ = self._asgi_request(
+            app, "GET", "/ext/status",
+            headers={"Origin": ext_origin},
+        )
+        self.assertEqual(st, 401)
+        self.assertEqual(hdrs.get("access-control-allow-origin"), ext_origin)
+
+        # 5. Extension origin OPTIONS preflight -> 204 + exact CORS headers
+        st, hdrs, _ = self._asgi_request(
+            app, "OPTIONS", "/ext/poll",
+            headers={"Origin": ext_origin},
+        )
+        self.assertEqual(st, 204)
+        self.assertEqual(hdrs.get("access-control-allow-origin"), ext_origin)
+
+        # 6. Extension origin with valid Bearer token -> 200 + JSON status
+        st, hdrs, body = self._asgi_request(
+            app, "GET", "/ext/status",
+            headers={"Authorization": f"Bearer {token}", "Origin": ext_origin},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("access-control-allow-origin"), ext_origin)
+        data = json.loads(body.decode("utf-8"))
+        self.assertFalse(data["connected"])
+
+    def test_extension_asgi_roundtrip_global_overview_and_fallback(self):
+        from unittest import mock
+
+        token = "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2H1g0"
+        app = mcp_server._build_http_app(token)
+        ext_origin = "chrome-extension://testbridgeextensionid00000000000"
+        auth_hdrs = {"Authorization": f"Bearer {token}", "Origin": ext_origin, "Content-Type": "application/json"}
+
+        # Idle fallback (<1ms) when extension is disconnected & no CDP port is open
+        with mock.patch.object(cdp_bridge, "discover", return_value={"ok": False, "cdp_available": False, "endpoints": [], "tabs": []}):
+            t0 = time.perf_counter()
+            idle = mcp_server.gui_browser_cdp(action="discover")
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertFalse(idle.get("ok"))
+            self.assertFalse(idle.get("cdp_available"))
+            self.assertLess(elapsed_ms, 50.0)
+
+        # Simulate connected extension via real ASGI /ext/poll + /ext/reply
+        poller_ready = threading.Event()
+        poller_errors: list[str] = []
+
+        def _poller():
+            try:
+                # First short poll registers client_info + tabs immediately
+                init_body = json.dumps({
+                    "wait_ms": 0,
+                    "client_info": {
+                        "client_id": "test-ext-1",
+                        "browser": "Edge",
+                        "extension_version": "2.5.0",
+                        "tabs": [
+                            {"id": "42", "title": "Dashboard", "url": "https://intranet.local/dash?secret=abc", "active": True},
+                        ],
+                    },
+                }).encode("utf-8")
+                st0, _, _ = self._asgi_request(app, "POST", "/ext/poll", headers=auth_hdrs, body=init_body)
+                if st0 != 200:
+                    poller_errors.append(f"init poll status={st0}")
+                    return
+                poller_ready.set()
+
+                # Long-poll waits for command from gui_browser_cdp
+                st1, _, b1 = self._asgi_request(
+                    app, "POST", "/ext/poll",
+                    headers=auth_hdrs,
+                    body=json.dumps({"wait_ms": 5000}).encode("utf-8"),
+                )
+                if st1 != 200:
+                    poller_errors.append(f"cmd poll status={st1}")
+                    return
+                cmd = json.loads(b1.decode("utf-8")).get("command")
+                if not cmd:
+                    poller_errors.append("no command received")
+                    return
+                reply_payload = {
+                    "id": cmd["id"],
+                    "result": {
+                        "ok": True,
+                        "action": cmd["action"],
+                        "selector": cmd.get("params", {}).get("selector"),
+                        "text": "Hello From Background Tab!",
+                        "tab_id": "42",
+                    },
+                }
+                st2, _, _ = self._asgi_request(
+                    app, "POST", "/ext/reply",
+                    headers=auth_hdrs,
+                    body=json.dumps(reply_payload).encode("utf-8"),
+                )
+                if st2 != 200:
+                    poller_errors.append(f"reply status={st2}")
+            except Exception as exc:
+                poller_errors.append(f"{type(exc).__name__}: {exc}")
+
+        th = threading.Thread(target=_poller, daemon=True)
+        th.start()
+        self.assertTrue(poller_ready.wait(timeout=5.0), "Extension poller did not register")
+
+        # Global overview surfaces connected extension in <1ms without calling CDP probe
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "_list_live_windows", return_value=(True, [], None)), \
+            mock.patch.object(desktop_scope, "foreground_window", return_value=0), \
+            mock.patch.object(win_office, "quick_overview", return_value={"open": False, "excel": [], "word": [], "powerpoint": []}), \
+            mock.patch.object(cdp_bridge, "discover", side_effect=AssertionError("Should NOT probe CDP when extension is connected")):
+            ov = mcp_server.gui_list_windows(include_context=True, include_cdp=True)
+            self.assertTrue(ov["ok"])
+            ext_ch = ov["channels"]["browser_extension"]
+            cdp_ch = ov["channels"]["browser_cdp"]
+            self.assertTrue(ext_ch["connected"])
+            self.assertEqual(ext_ch["browser"], "Edge")
+            self.assertTrue(cdp_ch["available"])
+            self.assertEqual(cdp_ch["bridge"], "extension")
+            self.assertEqual(cdp_ch["tabs"][0]["url"], "https://intranet.local/dash")
+
+        # gui_browser_cdp transparently routes get_text through the live extension
+        res = mcp_server.gui_browser_cdp(action="get_text", selector="#main")
+        th.join(timeout=5.0)
+        self.assertEqual(poller_errors, [], f"Poller errors: {poller_errors}")
+        self.assertTrue(res.get("ok"), res)
+        self.assertEqual(res.get("bridge"), "extension")
+        self.assertEqual(res.get("text"), "Hello From Background Tab!")
+        self.assertEqual(res.get("selector"), "#main")
+
+        # Explicit port=9222 bypasses extension and calls CDP directly
+        with mock.patch.object(cdp_bridge, "discover", return_value={"ok": True, "cdp_available": True, "endpoints": [{"port": 9222}], "tabs": []}) as m_cdp:
+            r_port = mcp_server.gui_browser_cdp(action="discover", port=9222)
+            self.assertTrue(r_port.get("ok"))
+            m_cdp.assert_called_once_with(port=9222)
+
+        # /ext/disconnect drops connection immediately and restores fallback
+        st_disc, _, b_disc = self._asgi_request(app, "POST", "/ext/disconnect", headers=auth_hdrs)
+        self.assertEqual(st_disc, 200)
+        self.assertFalse(json.loads(b_disc.decode("utf-8"))["connected"])
+        self.assertFalse(browser_ext_bridge.is_connected())
+
+    def test_extension_doctor_field_present(self):
+        from unittest import mock
+
+        browser_ext_bridge.handle_poll(
+            client_info={"browser": "Chrome", "extension_version": "2.5.0", "tabs": []},
+            wait_ms=0,
+        )
+        with mock.patch.object(mcp_server, "_helper", return_value={"ok": True, "displays": [], "ocr_languages": []}), \
+            mock.patch.object(mcp_server, "_driver", return_value={"ok": True, "data": {"windows": []}}), \
+            mock.patch.object(win_office, "installed_office_suites", return_value={"excel": False, "word": False, "powerpoint": False}):
+            doc = mcp_server.gui_doctor()
+            self.assertIn("BrowserExtension", doc)
+            self.assertTrue(doc["BrowserExtension"]["connected"])
+            self.assertEqual(doc["BrowserExtension"]["browser"], "Chrome")
+
+    def test_pyproject_and_cli_package_bootstrap_metadata(self):
+        pyproject_path = PLUGIN_ROOT / "pyproject.toml"
+        self.assertTrue(pyproject_path.is_file(), "Missing pyproject.toml")
+        raw_toml = pyproject_path.read_text(encoding="utf-8")
+        try:
+            import tomllib  # Python 3.11+
+            meta = tomllib.loads(raw_toml)
+            self.assertEqual(meta["project"]["name"], "windows-gui-mcp")
+            self.assertEqual(meta["project"]["version"], "2.5.0")
+            deps = [d.lower() for d in meta["project"]["dependencies"]]
+            self.assertEqual(len(deps), 2, f"Must keep minimal 2 deps (mcp + Pillow), got {deps}")
+            self.assertTrue(any("mcp" in d for d in deps))
+            self.assertTrue(any("pillow" in d for d in deps))
+            self.assertEqual(meta["project"]["scripts"]["windows-gui-mcp"], "windows_gui_mcp.cli:main")
+            pkgs = meta["tool"]["setuptools"]["packages"]
+            for req_pkg in ("windows_gui_mcp", "windows_gui_mcp._runtime", "windows_gui_mcp._assets", "windows_gui_mcp._ext"):
+                self.assertIn(req_pkg, pkgs)
+        except ModuleNotFoundError:
+            self.assertIn('name = "windows-gui-mcp"', raw_toml)
+            self.assertIn('version = "2.5.0"', raw_toml)
+
+        # CLI --version works out of the box via `python -m windows_gui_mcp`
+        proc = subprocess.run(
+            [sys.executable, "-X", "utf8", "-m", "windows_gui_mcp", "--version"],
+            cwd=str(PLUGIN_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "windows-gui-mcp 2.5.0")
+
+        # Validate CLI helper resolution & SHA-256 constants
+        if str(PLUGIN_ROOT) not in sys.path:
+            sys.path.insert(0, str(PLUGIN_ROOT))
+        from windows_gui_mcp import cli as pkg_cli
+
+        self.assertEqual(pkg_cli.resolve_scripts_dir().resolve(), SCRIPTS_DIR.resolve())
+        for arch in ("AMD64", "ARM64"):
+            sha = pkg_cli.AGENT_DESKTOP_CHECKSUMS[arch]["sha256"]
+            self.assertRegex(sha, r"^[0-9A-F]{64}$")
+
+        # Verify gui_assist._resolve_agent_desktop_exe honors %LOCALAPPDATA%\windows-gui-mcp\bin\agent-desktop.exe
+        with tempfile.TemporaryDirectory(prefix="wgui-localapp-") as tmp:
+            fake_bin = Path(tmp) / "windows-gui-mcp" / "bin"
+            fake_bin.mkdir(parents=True)
+            fake_exe = fake_bin / "agent-desktop.exe"
+            fake_exe.write_bytes(b"MZ")
+            from unittest import mock
+
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": tmp, "AGENT_DESKTOP_EXE": "", "PLUGIN_DATA": ""}, clear=False), \
+                mock.patch.object(gui_assist, "SKILL_DIR", Path(tmp) / "nonexistent_skill"):
+                resolved = gui_assist._resolve_agent_desktop_exe()
+                self.assertEqual(resolved.resolve(), fake_exe.resolve())
+
+    def test_setup_ps1_multiclient_dryrun_backup_upsert_and_uninstall(self):
+        setup_ps1 = PLUGIN_ROOT / "scripts" / "setup.ps1"
+        self.assertTrue(setup_ps1.is_file())
+
+        with tempfile.TemporaryDirectory(prefix="wgui-clients-test-") as tmp:
+            fake_home = Path(tmp)
+            # Pre-seed all 5 supported MCP clients with existing user configs to test non-destructive merge & backup
+            json_targets = [
+                fake_home / ".gemini" / "config" / "mcp_config.json",
+                fake_home / "AppData" / "Roaming" / "Claude" / "claude_desktop_config.json",
+                fake_home / ".cursor" / "mcp.json",
+                fake_home / ".codeium" / "windsurf" / "mcp_config.json",
+            ]
+            for jp in json_targets:
+                jp.parent.mkdir(parents=True, exist_ok=True)
+                jp.write_text(json.dumps({"mcpServers": {"existing-server": {"command": "echo"}}}, indent=2), encoding="utf-8")
+
+            codex_toml = fake_home / ".codex" / "config.toml"
+            codex_toml.parent.mkdir(parents=True, exist_ok=True)
+            codex_toml.write_text(
+                'model = "o3"\n\n[mcp_servers.other-tool]\ncommand = "npx"\nargs = ["other"]\n',
+                encoding="utf-8",
+            )
+            skill_targets = [
+                fake_home / ".gemini" / "config" / "skills" / "windows-gui" / "SKILL.md",
+                fake_home / ".claude" / "skills" / "windows-gui" / "SKILL.md",
+                fake_home / ".cursor" / "skills" / "windows-gui" / "SKILL.md",
+                fake_home / ".codeium" / "windsurf" / "skills" / "windows-gui" / "SKILL.md",
+                fake_home / ".codex" / "skills" / "windows-gui" / "SKILL.md",
+            ]
+            src_skill = (PLUGIN_ROOT / "skills" / "windows-gui" / "SKILL.md").read_text(encoding="utf-8")
+
+            # 1. Dry-run must NOT mutate any file or create backups
+            p_dry = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", str(setup_ps1),
+                    "-DryRun", "-AllClients", "-SkipPip", "-StdioOnly", "-UseUvx",
+                    "-ClientConfigRoot", str(fake_home),
+                ],
+                capture_output=True, text=True, timeout=25,
+            )
+            self.assertEqual(p_dry.returncode, 0, p_dry.stdout + p_dry.stderr)
+            self.assertIn("[DRY-RUN]", p_dry.stdout)
+            self.assertEqual(list(fake_home.rglob("*.bak.*")), [])
+            for jp in json_targets:
+                self.assertNotIn("windows-gui", jp.read_text(encoding="utf-8"))
+            self.assertNotIn("windows-gui", codex_toml.read_text(encoding="utf-8"))
+            for sp in skill_targets:
+                self.assertFalse(sp.exists(), f"Dry-run must not write SKILL.md: {sp}")
+
+            # 1b. Comma-separated -Clients via powershell -File works cleanly too
+            p_comma = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", str(setup_ps1),
+                    "-ClientsOnly", "-Clients", "antigravity,codex", "-DryRun",
+                    "-ClientConfigRoot", str(fake_home),
+                ],
+                capture_output=True, text=True, timeout=25,
+            )
+            self.assertEqual(p_comma.returncode, 0, p_comma.stdout + p_comma.stderr)
+            self.assertIn("Processing 2 MCP client(s)", p_comma.stdout)
+            self.assertIn("[Antigravity]", p_comma.stdout)
+            self.assertIn("[Codex]", p_comma.stdout)
+
+            # 2. Isolated real write (-ClientsOnly -UseUvx) backs up originals & merges cleanly into all 5 clients
+            p_write = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", str(setup_ps1),
+                    "-ClientsOnly", "-AllClients", "-StdioOnly", "-UseUvx",
+                    "-ClientConfigRoot", str(fake_home),
+                ],
+                capture_output=True, text=True, timeout=25,
+            )
+            self.assertEqual(p_write.returncode, 0, p_write.stdout + p_write.stderr)
+            self.assertGreaterEqual(len(list(fake_home.rglob("*.bak.*"))), 5)
+
+            for jp in json_targets:
+                cfg = json.loads(jp.read_text(encoding="utf-8"))
+                self.assertIn("existing-server", cfg["mcpServers"])
+                self.assertIn("windows-gui", cfg["mcpServers"])
+                self.assertEqual(cfg["mcpServers"]["windows-gui"]["command"], "uvx")
+                self.assertEqual(cfg["mcpServers"]["windows-gui"]["args"], ["windows-gui-mcp"])
+
+            toml_txt = codex_toml.read_text(encoding="utf-8")
+            self.assertIn("[mcp_servers.other-tool]", toml_txt)
+            self.assertIn("[mcp_servers.windows-gui]", toml_txt)
+            self.assertIn('command = "uvx"', toml_txt)
+            for sp in skill_targets:
+                self.assertTrue(sp.is_file(), f"Missing installed SKILL.md: {sp}")
+                self.assertEqual(sp.read_text(encoding="utf-8"), src_skill)
+            try:
+                import tomllib
+                parsed_toml = tomllib.loads(toml_txt)
+                self.assertEqual(parsed_toml["mcp_servers"]["windows-gui"]["command"], "uvx")
+                self.assertEqual(parsed_toml["mcp_servers"]["other-tool"]["command"], "npx")
+            except ModuleNotFoundError:
+                pass
+
+            # 3. Isolated uninstall removes ONLY windows-gui and preserves existing servers (never touches live daemon!)
+            p_rm = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", str(setup_ps1),
+                    "-Uninstall", "-ClientsOnly", "-AllClients",
+                    "-ClientConfigRoot", str(fake_home),
+                ],
+                capture_output=True, text=True, timeout=25,
+            )
+            self.assertEqual(p_rm.returncode, 0, p_rm.stdout + p_rm.stderr)
+            for jp in json_targets:
+                cfg = json.loads(jp.read_text(encoding="utf-8"))
+                self.assertIn("existing-server", cfg["mcpServers"])
+                self.assertNotIn("windows-gui", cfg["mcpServers"])
+            toml_after = codex_toml.read_text(encoding="utf-8")
+            self.assertIn("[mcp_servers.other-tool]", toml_after)
+            self.assertNotIn("windows-gui", toml_after)
+            for sp in skill_targets:
+                self.assertFalse(sp.exists(), f"Uninstall should remove SKILL.md: {sp}")
+
+    def test_background_toast_pill_render_sliding_cooldown_and_triggers(self):
+        from unittest import mock
+
+        orig_hud = bool(gui_overlay.status().get("hud_enabled", True))
+        gui_overlay.configure(hud_enabled=True)
+        gui_overlay.resume(force=True)
+        gui_overlay.reset_background_toast_cooldown()
+        try:
+            # 1. Pill renders cleanly in both zh and en for Chrome & Excel with cyan dot
+            for lbl in ("browser|Chrome", "browser|Edge", "office|Excel", "office|Word", "office|PowerPoint"):
+                for lang in ("zh", "en"):
+                    img = gui_overlay.render_pill_image("bg_toast", lbl, scale=1.0, lang=lang)
+                    self.assertEqual(img.mode, "RGBA")
+                    self.assertGreater(img.width, 180)
+                    self.assertGreater(img.height, 40)
+
+            # 2. Sliding cooldown & default eased timing (0.25s fade-in + 3.25s hold + 0.8s fade-out = 4.30s)
+            r1 = gui_overlay.notify_background_action("Chrome", kind="browser", cooldown_s=30.0)
+            self.assertTrue(r1["shown"], r1)
+            self.assertEqual(r1["fade_in_ms"], 250)
+            self.assertEqual(r1["hold_ms"], 3250)
+            self.assertEqual(r1["fade_out_ms"], 800)
+            self.assertEqual(r1["duration_ms"], 4300)
+            r2 = gui_overlay.notify_background_action("Chrome", kind="browser", cooldown_s=30.0)
+            self.assertFalse(r2["shown"], r2)
+            self.assertEqual(r2["reason"], "cooldown_active")
+            r3 = gui_overlay.notify_background_action("Excel", kind="office", duration_ms=1200, cooldown_s=30.0)
+            self.assertTrue(r3["shown"], r3)
+            # Desktop Lease stays completely free (no physical mouse lock)
+            self.assertTrue(gui_overlay.status()["lease"]["available"])
+
+            # 3. gui_office triggers toast ONLY for open-window writes (not reads, not closed silent file_path)
+            gui_overlay.reset_background_toast_cooldown()
+            toasts: list[tuple[str, str]] = []
+            orig_notify = gui_overlay.notify_background_action
+
+            def _spy_notify(app_name, *, kind="browser", **kw):
+                toasts.append((kind, app_name))
+                return orig_notify(app_name, kind=kind, **kw)
+
+            with mock.patch.object(win_office, "execute", return_value={"ok": True}), \
+                mock.patch.object(gui_overlay, "notify_background_action", side_effect=_spy_notify):
+                # Read-only -> no toast
+                mcp_server.gui_office(action="excel_read")
+                self.assertEqual(toasts, [])
+                # Closed disk file write (visible=False) -> no toast
+                mcp_server.gui_office(action="excel_write", file_path=r"C:\tmp\silent.xlsx", range="A1", values=[[1]], visible=False)
+                self.assertEqual(toasts, [])
+                # Open desktop window write (file_path=None) -> fires calm office toast
+                mcp_server.gui_office(action="excel_write", range="A1", values=[[2]])
+                self.assertEqual(toasts, [("office", "Excel")])
+
+            # 4. gui_browser_cdp: read-only no toast; mutating extension fires once without locking Desktop Lease
+            gui_overlay.reset_background_toast_cooldown()
+            toasts.clear()
+            browser_ext_bridge.handle_poll(
+                client_info={"browser": "Chrome", "extension_version": "2.5.0", "tabs": []},
+                wait_ms=0,
+            )
+            with mock.patch.object(browser_ext_bridge, "call", return_value={"ok": True, "bridge": "extension", "extension_connected": True}), \
+                mock.patch.object(gui_overlay, "notify_background_action", side_effect=_spy_notify):
+                mcp_server.gui_browser_cdp(action="get_text")
+                self.assertEqual(toasts, [])
+                mcp_server.gui_browser_cdp(action="fill", selector="#q", text="hi")
+                mcp_server.gui_browser_cdp(action="click", selector="#go")
+                # Spy sees both calls, underlying manager suppressed the 2nd via sliding cooldown
+                self.assertEqual(toasts, [("browser", "Chrome"), ("browser", "Chrome")])
+                self.assertTrue(gui_overlay.status()["lease"]["available"])
+
+            # 5. Manual pause / Esc still blocks mutating gui_browser_cdp
+            gui_overlay.trigger_cancel("manual_pause", release_inputs=False)
+            blocked = mcp_server.gui_browser_cdp(action="click", selector="#go")
+            self.assertFalse(blocked.get("ok"))
+            self.assertTrue(blocked.get("user_interrupted"))
+        finally:
+            gui_overlay.resume(force=True)
+            gui_overlay.reset_background_toast_cooldown()
+            gui_overlay.configure(hud_enabled=orig_hud)
 
 
 if __name__ == "__main__":

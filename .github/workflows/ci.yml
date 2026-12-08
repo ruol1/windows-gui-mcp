@@ -31,17 +31,30 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
-      - name: Validate plugin manifest & repo hygiene
+      - name: Validate plugin manifest, package metadata & repo hygiene
         shell: pwsh
         run: |
-          python -X utf8 -c "import json, pathlib; d = json.loads(pathlib.Path('plugin.json').read_text('utf-8')); assert d['name'] == 'windows-gui' and d['version']; print('plugin.json OK:', d['version'])"
+          python -X utf8 -c "import json, pathlib; d = json.loads(pathlib.Path('plugin.json').read_text('utf-8')); assert d['name'] == 'windows-gui' and d['version'] == '2.5.0'; print('plugin.json OK:', d['version'])"
+          python -X utf8 -m windows_gui_mcp --version
           $bad = git ls-files | Where-Object { $_ -match '\.(exe|log)$' -or $_ -match 'http_token\.txt$' }
           if ($bad) {
             Write-Error "Unexpected binary or secret tracked in git: $($bad -join ', ')"
             exit 1
           }
 
-      - name: Run 40-test automated regression suite
+      - name: Smoke-test multi-client setup dry-run
+        shell: pwsh
+        run: |
+          $tmpHome = Join-Path ([System.IO.Path]::GetTempPath()) ("wgui-ci-setup-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path (Join-Path $tmpHome ".cursor") | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $tmpHome ".codex") | Out-Null
+          try {
+            powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -DryRun -AllClients -SkipPip -StdioOnly -ClientConfigRoot $tmpHome
+          } finally {
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpHome
+          }
+
+      - name: Run automated regression suite
         shell: pwsh
         env:
           CI: "true"

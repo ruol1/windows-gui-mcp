@@ -3,23 +3,24 @@ name: windows-gui
 license: MIT
 compatibility: Windows 10/11 (x64), Python 3.10+, mcp and Pillow
 description: >-
-  Use the windows-gui MCP server (27 tools) to inspect and operate any Windows
-  desktop app (including elevated admin apps in HTTP daemon mode), menus,
-  taskbar, system tray, notifications, OS controls (volume, brightness, virtual
-  desktops, keep-awake, processes, monitors), rich clipboard (text/image/files/
-  HTML/RTF), and optional local Chrome/Edge CDP ports. Features a capture-
-  excluded macro-task HUD and click ripple (WDA_EXCLUDEFROMCAPTURE), smooth
-  cursor glide, auto focus restore, system tray control, redacted audit log,
-  hardware Esc/double-Esc/mouse-override emergency stop (gui_control), warm
-  WinRT OCR/UIA/OS worker (6-45x faster), GDI BitBlt screenshots with 4-edge
-  ruler, Win32 SendInput keyboard/mouse, pure-PIL icon matching, pixel/cursor/
-  caret probing, visual/OCR waits, 8-snapshot LRU caching, and gui_batch macros.
+  Use the windows-gui MCP server (29 tools) to inspect and operate any Windows
+  desktop app (including elevated admin apps), menus, taskbar, system tray,
+  notifications, OS controls (volume, brightness, virtual desktops, keep-awake,
+  processes, monitors), rich clipboard (text/image/files/HTML/RTF), native
+  Office COM background channel (Excel/Word/PowerPoint without focus stealing
+  or clipboard touch), and optional local Chrome/Edge extension or CDP bridge.
+  Features capture-excluded HUD & click ripple, smooth cursor glide, auto focus
+  restore, tray control, redacted audit log, hardware Esc/mouse-override stop
+  (gui_control), warm WinRT OCR/UIA/OS/Office COM workers, GDI BitBlt
+  screenshots with external zero-occlusion margin ruler & center-point zoom,
+  Win32 SendInput, pure-PIL template matching, pixel/cursor/caret probing,
+  smart waits, 8-snapshot LRU, gui_batch macros, and sandboxed gui_script.
 ---
 
 # Windows desktop tools
 
 Prefer the plugin's MCP tools. The enabled plugin exposes `windows-gui_desktop`
-(**27 tools**). Begin a desktop task with `gui_doctor` when unsure of desktop
+(**29 tools**). Begin a desktop task with `gui_doctor` when unsure of desktop
 state; proceed when it reports `WinSta0`, `Default`, `SnapshotOK: true`, and
 `Passed: true` (and check `IsElevated: true` when operating administrator
 windows like Task Manager or installers).
@@ -70,13 +71,18 @@ windows like Task Manager or installers).
     (`restore_focus=True`)** are enabled by default (automatically suppressed on
     `Esc` takeover or standalone `launch`/`focus`, preserved across `gui_recover`
     hot-reloads, and overridable via `gui_batch(restore_focus=False)`).
-  - Use `gui_control(action="configure", ...)` to live-update and persist
-    `cancel_mode` (`"esc"` | `"double_esc"` | `"off"`), `mouse_override`
-    (`mouse_override_px`), `smooth_cursor`, `restore_focus`, `hud_enabled`,
-    `border_enabled`, `click_ripple`, `session_watchdog_s`, or
-    `orphan_listener_timeout_s` (default `1800 s`), and
-    `gui_control(action="audit_log", limit=30)` to inspect the privacy-redacted
-    local action log (`<state_dir>/audit.jsonl`).
+  - **Multi-Session Desktop Lease & Per-Session Focus Isolation (`session_id`, `lease_wait_ms`)**:
+    - Read-only tools (`gui_list_windows`, `gui_screenshot`, `gui_extract_text`, `gui_inspect_point`, `gui_find`, `gui_snapshot`, `gui_get`) run concurrently without blocking behind active mutating tasks.
+    - Mutating tools acquire an exclusive FIFO Desktop Lease per `session_id` (auto-inferred from HTTP session headers or passed explicitly as `session_id` on `gui_batch` / `gui_control` / mutating calls). If another session holds the desktop, callers politely wait up to `lease_wait_ms` (default `4000 ms`) or receive structured `error_code: "DESKTOP_BUSY"` (`retryable: true`, identifying the holder session & task) without colliding.
+    - Calling `suspend_task` immediately releases the Desktop Lease so other sessions can work during long gaps while preserving this session's dual-slot archive independently; ending a task while another session is queued hands off focus cleanly without flickering back to the editor; physical `Esc` immediately stops the holder and blocks queued waiters.
+    - Use `gui_control(action="configure", ...)` to live-update and persist
+      `cancel_mode` (`"esc"` | `"double_esc"` | `"off"`), `mouse_override`
+      (`mouse_override_px`), `smooth_cursor`, `restore_focus`, `hud_enabled`,
+      `border_enabled`, `click_ripple`, `session_watchdog_s`,
+      `orphan_listener_timeout_s` (default `1800 s`), `lease_wait_ms` (default `4000 ms`),
+      or `lease_ttl_s` (default `35.0 s`), `gui_control(action="release_lease")` to release
+      an idle lease explicitly, and `gui_control(action="audit_log", limit=30)` to inspect
+      the privacy-redacted local action log (`<state_dir>/audit.jsonl`).
   - In persistent HTTP daemon mode, a minimal pure-Win32 **system tray icon**
     shows live service status and lets the user toggle AI control, switch Esc /
     mouse-override modes, open the audit log, or exit the background daemon.
@@ -99,22 +105,33 @@ windows like Task Manager or installers).
 
 ## Core workflows
 
-1. **Discover, launch & lay out windows**:
-   - `gui_list_windows(app=...)`: omit `app` to list all visible windows, or pass
-     a case-insensitive EN/ZH substring (`"chrome"`, `"谷歌浏览器"`, `"微信"`,
-     `"weixin"`, `"notepad"`, `"explorer"`).
+1. **Global state overview, launch & lay out windows**:
+   - `gui_list_windows(app=..., include_context=True, include_cdp=True, session_id=...)`:
+     1-call opening overview returning live visible windows plus `foreground_window`,
+     `desktop` (elevation/transport), `lease` (holder & wait queue), `session`/`sessions`
+     (per-session pause & dual-slot return state), fast-probed `channels.browser_extension`
+     and `channels.browser_cdp` tabs (<=80ms even when closed), and `channels.office`
+     (native Excel/Word/PowerPoint COM status, <1ms when no Office window is open; lists
+     live open workbooks/docs/decks when open). Pass `app` for a case-insensitive EN/ZH substring
+     filter, or `include_context=False` for minimal window-only polling.
    - `gui_window_action`:
      - `launch(app=..., url=..., args=..., as_admin=False, wait_ms=8000)` — tracks full descendant process trees (for PyInstaller/launcher bootstrappers), supports `wait_ms` up to `30000` with one-time +4 s cold-start patience when live child processes spawn, and fails fast if the target is unknown.
      - Lifecycle & focus: `focus` (fast Win32 `AttachThreadInput` first — works cleanly even over elevated/fullscreen games), `restore`, `minimize`, `maximize`, `move(x, y)`, `resize(width, height)`, `close`.
      - Layout & multi-monitor: `snap_left`, `snap_right`, `center`, `move_to_monitor(monitor_index=...)`, `set_topmost(topmost=True|False)` (DWM border-compensated).
-2. **Observe UI (fast visuals, read-only text, icon matching & pixel probes)**:
-   - **Fast clean screenshot**: prefer `gui_screenshot(window_id=..., screen=..., monitor_index=0, max_width=1440, grid=False, region=..., zoom=1.0..3.0, quality=85)`.
-     - Both `screen=True` (`win32_gdi`) and foreground `window_id=...` (`win32_gdi_window`) capture directly via Win32 GDI `BitBlt` (~20–85 ms, including Qt/Fluent/Chromium popups painted over the foreground window!).
-     - `grid=True` draws a non-intrusive 4-edge full-screen physical coordinate ruler + faint translucent gridlines.
+2. **Observe UI (fast visuals, center-point zoom-and-refine, read-only text & pixel probes)**:
+   - **Fast clean screenshot & external zero-occlusion ruler**: prefer `gui_screenshot(window_id=..., screen=..., monitor_index=0, max_width=1440, grid=False, grid_lines=True, region=..., zoom=1.0..4.0, quality=85)`.
+     - Both `screen=True` (`win32_gdi`) and foreground `window_id=...` (`win32_gdi_window`) capture directly via Win32 GDI `BitBlt` (~10–85 ms, including Qt/Fluent/Chromium popups painted over the foreground window!).
+     - `grid=True` frames the image inside a Photoshop/Figma-style **external dark margin ruler** along all 4 outer edges (**0 UI pixels occluded by coordinate labels or tick marks**), with optional ultra-faint ~11% internal hairlines (pass `grid_lines=False` for 100% untouched interior pixels).
+   - **Unfamiliar tiny / unlabeled icons — ALWAYS use Center-Point Zoom-and-Refine first**:
+     - Call **`gui_screenshot(center=[x, y])`** (defaults to `400×260` crop @ `2.0×` zoom with edge clamping, ~10–30 ms GDI BitBlt, and external zero-occlusion ruler; pass `crop_width=320, crop_height=220, zoom=2.5` or `D1.zoom_params` for tighter zoom) to read exact 1:1 physical screen coordinates directly off the frame and click with `gui_mouse_click`.
+     - **Do NOT crop ad-hoc temporary icon templates** just to click an unfamiliar button once.
+   - **Zero-occlusion adaptive `gui_annotate` (UIA + OCR + `D1/D2` dense clusters + Mode B outer ruler)**:
+     - Automatically deduplicates overlapping UIA wrappers (true `IoU >= 0.75`, plus `>= 0.60` for scroll-clipped identical-name wrapper+leaf pairs, while preserving SplitButton sub-buttons), draws high-contrast 2px 4-corner L-brackets + strictly non-overlapping outer badges (omitting isolated cramped badges rather than occluding icons), groups congested 2D icon grids into clean dashed `D1/D2` clusters with min-icon-aware `dense_clusters[*].zoom_params`, and frames the image with the external zero-occlusion margin ruler by default (`grid=True, grid_lines=False`).
+     - **Action priority rule**: whenever the target control already has a clear standalone badge number on the annotated image, click it directly via its `ref` / badge ID rather than estimating full-screen coordinates. For targets inside a `D1/D2` dense cluster in a UIA-capable app, pass the cluster's `bounds` and `zoom` to `gui_annotate(window_id=..., region=..., zoom=...)` to auto-uncluster every icon into crisp zero-occlusion corner badges (or read the fine outer ruler directly for any tiny omitted icon); for custom/zero-UIA apps (WeChat, games, Canvas), zoom with `gui_screenshot(center=[x, y])` and click by external ruler coordinates.
    - **Read-only text & links (no clipboard touch)**:
      `gui_extract_text(window_id=..., include_links=True, include_chrome=False, scroll_pages=1..10, ocr_fallback=True)` uses the warm persistent worker for native UIA `TextPattern` + document tree first (auto-waking Chromium/Edge/Electron a11y), with Document-cropped dedup WinRT OCR fallback and multi-page overlap stitching.
-   - **Pure-visual icon/template matching**:
-     `gui_find_image(template_path=..., window_id=..., screen=..., monitor_index=0, region=..., threshold=0.82, scales=[0.75, 1.0, 1.25], click=False, button="left", modifiers=...)` locates unlabeled toolbar icons (e.g. `≡`, gear, close) using coarse-to-fine NCC (supports PNG alpha masks) with zero third-party deps beyond Pillow.
+   - **Optional template matching (downgraded — specialized use only)**:
+     `gui_find_image(template_path=..., window_id=..., screen=..., monitor_index=0, region=..., threshold=0.82, scales=[0.75, 1.0, 1.25], click=False, button="left", modifiers=...)` is retained specifically for **user-supplied template images** or **high-frequency repetitive / game automation loops** (supports PNG alpha masks & multi-scale NCC with zero deps beyond Pillow). For one-off unfamiliar icons, use `gui_screenshot(center=[x, y])` instead.
    - **Pixel / cursor / caret probe**:
      `gui_inspect_point(x=..., y=..., sample_radius=2, include_caret=True, move_to=False)` returns exact RGB/HEX, neighborhood color stats, Win32 cursor shape (`arrow`, `hand`, `ibeam`, `wait`, `resize_*`), active text caret rect, and window/class under the point.
    - **Interactive refs (8-snapshot LRU)** & **OCR**:
@@ -137,10 +154,21 @@ windows like Task Manager or installers).
      - Shell surfaces (localized ZH/EN Win11): `open_surface` (`start-menu`, `taskbar`, `system-tray`, `system-tray-overflow`, `action-center`, `quick-settings`).
      - Headless WinRT notifications: `list_notifications`, `dismiss_notification`, `dismiss_all_notifications`, `notification_action`.
      - Native OS controls: `get_volume` / `set_volume(level, mute)`, `get_brightness` / `set_brightness(level)`, `switch_desktop(direction="left"|"right"|"new"|"close"|"overview")`, `keep_awake(enabled, keep_display)`, `list_processes(name, limit)`, `list_monitors`.
-   - `gui_batch`: chains 1–25 steps in one turn with automatic `last_window_id` & `last_interacted_window_id` tracking, native `ocr_click` / `wait_ocr_click` steps (`query`, `timeout_ms`, `offset_x`/`offset_y`, `ensure_active`), `screenshot_after=True` + `screenshot_scope="auto"|"window"|"screen"` (cropped window ruler by default), `keep_session` / `suspend_task` (`handoff_mode`) / `end_task`, merged single-backup clipboard across multiple `smart_input` steps, direct `name`/`role`/`native_id` auto-locators, and flattened `clipboard_*` / `open_surface` / `window_action` / `find_image` / `inspect_point` / OS control actions.
-6. **Optional Chrome/Edge CDP hybrid bridge (`gui_browser_cdp`)**:
-   - When Chrome/Edge/Electron is started with `--remote-debugging-port=9222` (loopback-only, zero external deps), call `gui_browser_cdp` for `discover`, `list_tabs`, `new_tab`, `activate_tab`, `close_tab`, `navigate`, `query_selector` (auto-pierces open Shadow DOM), `click`, `fill`, `get_text`, `eval_js`, `network_entries`, and `console_logs` without screenshots or focus stealing.
-   - If no CDP port is open, it returns `cdp_available: false` immediately so you seamlessly fall back to UIA/OCR tools.
+   - `gui_batch`: chains 1–25 declarative steps in one turn with automatic `last_window_id` & `last_interacted_window_id` tracking, per-step **`on_error: "continue"`** (e.g. dismissing optional popups without aborting the batch), **`$prev` coordinate & ref chaining** (`"$prev.x + 80"`, `"$prev.y - 20"`, `"at": "$prev"` + `offset_x`/`offset_y`, `"ref": "$prev"`), native `ocr_click` / `wait_ocr_click` steps (`query`, `timeout_ms`, `offset_x`/`offset_y`, `ensure_active`), `screenshot_after=True` + `screenshot_scope="auto"|"window"|"screen"` (cropped window ruler by default), `keep_session` / `suspend_task` (`handoff_mode`) / `end_task`, merged single-backup clipboard across multiple `smart_input` steps, direct `name`/`role`/`native_id` auto-locators, and flattened `clipboard_*` / `open_surface` / `window_action` / `find_image` / `inspect_point` / OS control actions.
+   - **Stateful sandboxed Code-Mode (`gui_script`)**: prefer `gui_script` whenever a workflow needs **`if/else` branching** (handling unpredictable popups), **`for`/`while` loops** (scrolling/paginating until an item appears or collecting multi-page lists), **coordinate arithmetic** (`btn.x + 80`), or **local filtering** so only compact JSON is returned via top-level `return ...`.
+     - Variables persist automatically across turns per `session_id` (`reset=True` clears namespace; `inspect_vars=True` with empty `code=""` inspects saved variable summaries).
+     - Runs in a restricted Python sandbox (safe builtins + `re`/`json`/`math`/`time`/`datetime`/`collections`/`itertools`; blocks `os`/`subprocess`/`open`/`eval`/`exec`/underscore escapes) with hard `timeout_s` (default `30s`) and `max_actions` (default `60`) loop guards, <10ms physical `Esc` abort, lazy Desktop Lease acquisition on first mutating `gui.*` call, and redacted `audit.jsonl` logging.
+6. **Native Windows Office background structured channel (`gui_office` / `gui.office.*`)**:
+   - Prefer `gui_office` (or `gui.office.*` inside `gui_script`) over screenshots/keyboard macros whenever reading, editing, formatting, or summarizing **Excel**, **Word**, or **PowerPoint** documents.
+   - Connects directly via Windows Office COM to already-open (including **unsaved!**) workbooks/documents/presentations (leaves edits unsaved in the live window until explicit `*_save` or `save_as`) OR opens a closed `file_path` silently in the background (auto-saves before closing on writes) — **zero focus stealing, zero clipboard touch, zero third-party packages**, and does not acquire/block the exclusive mouse Desktop Lease.
+   - Even when the MCP HTTP daemon runs elevated, routes COM through a persistent Medium-Integrity helper so it attaches transparently to normal user Office windows, with structured degradation (`OFFICE_NOT_INSTALLED`, `OFFICE_PROTECTED_VIEW`, `OFFICE_BUSY_EDITING`, `OFFICE_UNSAVED_NEEDS_SAVE_AS`, WPS COM note) and strict COM cleanup (no zombie processes).
+   - **Excel**: `excel_list`, `excel_read` (`range` or `UsedRange`, `include_formulas`), `excel_write` (bulk 2D values & `=SUM(...)` formulas, `create_sheet`), `excel_format` (`bold`/`italic`/`font_size`/`font_color`/`bg_color` `#RRGGBB`/`number_format`/`autofit`), `excel_save`.
+   - **Word**: `word_list`, `word_read` (structured paragraphs + tables), `word_replace` (`find_text`, `replace_text`, `match_case`, `replace_all`), `word_insert` (`text` or 2D `table_data` at `start`/`end`/`after_text`/`before_text`, `style`), `word_save`.
+   - **PowerPoint**: `ppt_list`, `ppt_read` (all slides or 1-based `slide_index`, title/shapes/notes), `ppt_write` (`target='title'|'body'|'notes'`, `shape_index`, `shape_name`, or `find_text`/`replace_text`), `ppt_add_slide` (`title`, `body`, `notes`, `layout`, 1-based `position`), `ppt_save`.
+7. **Optional Chrome/Edge hybrid bridge (`gui_browser_cdp` — Extension → CDP → UIA/OCR)**:
+   - **Zero-restart MV3 extension (optional)**: if the user loads the optional unpacked extension from `extensions/browser-bridge/` and connects it with the local HTTP Bearer token, `gui_browser_cdp` automatically routes through the live extension (`bridge: "extension"`) with **no browser restart or `--remote-debugging-port` required** — unlocking background tab listing, Shadow-DOM-piercing `query_selector`, `click`, `fill`, `get_text`, `eval_js`, `network_entries`, `navigate`, and tab management.
+   - **Direct CDP fallback**: when the extension is absent/disconnected (or when `port` is specified explicitly) and Chrome/Edge/Electron exposes a loopback `--remote-debugging-port=9222`, `gui_browser_cdp` connects via pure-stdlib RFC 6455 WebSocket (`bridge: "cdp"`) for all actions including `console_logs`.
+   - If neither the extension nor a CDP port is active, `gui_browser_cdp` returns `cdp_available: false` immediately (<1 ms / <=80 ms) so you seamlessly fall back to UIA/OCR tools.
 
 ## App-specific playbooks & speed pitfalls
 
@@ -149,7 +177,7 @@ Apply these verified shortcuts to avoid trial-and-error delays:
 - **Popup overlays / dropdowns / menus (Qt, Chromium, Electron)**:
   - Search dropdowns, autocomplete menus, and context menus often render in a **separate top-level popup HWND**. Single-window capture (`window_id=...`) will NOT see them! Always inspect or OCR popups with **`screen=True` + `region=[x, y, w, h]`** (~7–20 ms via Win32 GDI) once the window is foreground.
 - **WeChat 4.x (`Weixin.exe`, Qt 5.15 — zero UIA tree)**:
-  - **Never waste calls on `gui_snapshot` / `gui_find`** (WeChat 4.x exposes `0` UIA children even with `force_electron_a11y=True`). Use `gui_ocr_find` / `gui_screenshot(screen=True, region=...)` / `gui_find_image` directly.
+  - **Never waste calls on `gui_snapshot` / `gui_find`** (WeChat 4.x exposes `0` UIA children even with `force_electron_a11y=True`). Use `gui_ocr_find` or `gui_screenshot(center=[x, y])` / `gui_screenshot(screen=True, region=...)` directly.
   - **Fast & safe message send (~4 s, zero mis-sends)**:
     1. Restore & focus `Weixin.exe` (`gui_window_action`).
     2. **Always verify the active chat header first** via `gui_ocr_find(screen=True, region=<right-pane top bar>, query="<target>")`. Never type or send before confirming the header!
@@ -170,23 +198,23 @@ Apply these verified shortcuts to avoid trial-and-error delays:
 - **Tier 2 — In-session recovery via `gui_recover`**: kills stuck helpers, recycles the persistent PowerShell worker, cleans stale `%TEMP%\agy_windows_gui` files, clears ref caches, hardens state dir DACL, hot-reloads all helper modules, verifies `WinSta0\Default`, and restores/focuses or relaunches the target app.
 - **Tier 3 — Host / OS-level diagnosis**: unlock/dismiss UAC on `locked_or_secure_desktop`; restart `AntigravityWindowsGuiMcp` Scheduled Task if HTTP daemon disconnects or `mcp_server.py` was upgraded.
 
-## Tool reference (27 tools)
+## Tool reference (29 tools)
 
 | Tool | Purpose |
 | --- | --- |
-| `gui_doctor` | Desktop session, `IsElevated`, transport, DPI, driver, OCR, `SnapshotOK`, `PowerShellWorker`, & `SafetyOverlay` health |
+| `gui_doctor` | Desktop session, `IsElevated`, transport, DPI, driver, OCR, `SnapshotOK`, `PowerShellWorker`, `OfficeWorker`/`OfficeSuites`, `BrowserExtension`, & `SafetyOverlay` health |
 | `gui_control` | Status, `start_task`/`suspend_task`/`end_task`/`set_task` dual-slot session & focus return, `audit_log`, pause/resume, persisted config, & `test_hud` |
-| `gui_recover` | Kill stuck helpers, recycle PS worker, clean temp files, harden DACL, hot-reload modules (preserves user pause & dual-slot focus session), restore/relaunch |
-| `gui_list_windows` | List visible windows (optional case-insensitive EN/ZH `app` filter) |
+| `gui_recover` | Kill stuck helpers, recycle PS/Office workers, clean temp files, harden DACL, hot-reload modules (preserves user pause & dual-slot focus session), restore/relaunch |
+| `gui_list_windows` | 1-call global overview: visible windows (optional EN/ZH `app` filter), foreground window, lease, session focus state, `channels.browser_cdp`, & `channels.office` |
 | `gui_window_action` | `launch` (Registry/Start Menu/Store UWP/URI + child-process tree), fast Win32 `focus`, `restore`, `minimize`, `maximize`, `move`, `resize`, `close`, layout & `set_topmost` |
-| `gui_screenshot` | Fast clean JPEG (Win32 GDI `BitBlt` for `screen=True` & foreground `window_id`, blank-GPU `PrintWindow` fallback), `monitor_index`, `max_width`, `region`, `zoom`, 4-edge `grid` |
+| `gui_screenshot` | Fast clean JPEG (Win32 GDI `BitBlt`), one-call `center=[x, y]` zoom-and-refine (`crop_width`/`crop_height`/`zoom`), external zero-occlusion 4-edge `grid` (`grid_lines=True|False`), `region`, `monitor_index`, `max_width` |
 | `gui_extract_text` | Read-only UIA `TextPattern` text & links via warm worker + Chromium a11y wake + Document-cropped dedup OCR |
 | `gui_snapshot` | UIA tree for windows or `menu`/`sheet`/`taskbar`/`system-tray`; filters `0×0` ghosts |
 | `gui_find` | Targeted UIA search (`timeout_ms=12000`, `limit`, `first`; per-window 8-snapshot LRU, never wipes prior refs) |
 | `gui_get` | Read one UIA property (`text`, `value`, `title`, `bounds`, `role`, `states`) |
-| `gui_annotate` | Marked JPEG + UIA/OCR map (`monitor_index`, `max_width`, `draw_boxes`, `include_elements`, `uia_error`) |
+| `gui_annotate` | Zero-occlusion adaptive UIA/OCR map (true-IoU dedup + SplitButton protection, L-brackets, collision-free badges, `D1/D2` `dense_clusters` + `zoom_params`, Mode B external margin ruler `grid=True, grid_lines=False`) |
 | `gui_ocr_find` | Warm dual-pass CJK/EN OCR search (`monitor_index`, `region`) with fuzzy fallback + optional click |
-| `gui_find_image` | Pure-PIL multi-scale NCC icon/template matcher (alpha-mask aware) with optional modifier click |
+| `gui_find_image` | Optional pure-PIL multi-scale NCC matcher for user-provided templates or repetitive/game loops (for unfamiliar one-off icons, prefer `gui_screenshot(center=[x, y])`) |
 | `gui_inspect_point` | Pixel RGB/HEX + neighborhood color, Win32 cursor shape, active caret bounds, & window/class under point |
 | `gui_click`, `gui_check` | Headless semantic click / toggle on ref (with transparent `STALE_REF` refresh) |
 | `gui_interact` | `hover` (ref or xy), `select`, `expand`, `collapse`, `scroll_to`, `clear` |
@@ -197,6 +225,8 @@ Apply these verified shortcuts to avoid trial-and-error delays:
 | `gui_wait` | Smart waits: `ms`, `title_changed`, `title_contains`, `dialog_appear`, `element_appear`/`gone`, `ocr_appear`/`gone`, `visual_changed`/`stable`, `text`, `menu` |
 | `gui_smart_input` | `auto` (UIA→lossless paste), `uia`, `paste`, or `unicode_type` (zero clipboard touch) across ref/xy/active focus |
 | `gui_clipboard` | `get`, `get_text`/`set_text`, `get_image`/`set_image`, `set_files`, `get_html`/`set_html`, `get_rtf`/`set_rtf`, `clear` |
-| `gui_batch` | 1–25 steps with `ocr_click`/`wait_ocr_click`, `keep_session`/`suspend_task`/`end_task`, `screenshot_after` + `screenshot_scope`, merged clipboard & flat actions |
+| `gui_batch` | 1–25 declarative steps with `on_error='continue'`, `$prev` coordinate/ref chaining, `ocr_click`/`wait_ocr_click`, `keep_session`/`suspend_task`/`end_task`, `screenshot_after` + `screenshot_scope`, merged clipboard & flat actions |
+| `gui_script` | Stateful sandboxed Python orchestration (branching, loops, coord math, local filtering, cross-turn variable persistence, `gui.office.*`, <10ms `Esc` abort) |
+| `gui_office` | Native Windows Office background COM channel for Excel/Word/PowerPoint (open unsaved docs or `file_path`, read/write/format/replace/insert/slides, zero focus steal or clipboard touch) |
 | `gui_system` | Localized shell surfaces, headless WinRT notifications, volume, brightness, virtual desktops, keep-awake, processes, monitors |
-| `gui_browser_cdp` | Optional loopback Chrome/Edge CDP bridge (tabs, navigate, CSS/Shadow-DOM query/click/fill, text, JS, network, console) |
+| `gui_browser_cdp` | Optional loopback Chrome/Edge hybrid bridge (zero-restart MV3 extension → CDP fallback: tabs, navigate, CSS/Shadow-DOM query/click/fill, text, JS, network, console) |

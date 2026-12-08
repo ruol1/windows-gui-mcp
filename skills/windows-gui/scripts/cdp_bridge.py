@@ -19,6 +19,7 @@ import base64
 import hashlib
 import json
 import os
+import select
 import socket
 import struct
 import time
@@ -305,13 +306,85 @@ def _unavailable_response(ports_tried: list[int], detail: str | None = None) -> 
     return out
 
 
-def discover(port: int | None = None, ports: list[int] | None = None, timeout: float = 0.6) -> dict[str, Any]:
+def fast_probe_open_ports(ports: list[int], timeout: float = 0.08) -> list[int]:
+    """
+    Parallel non-blocking TCP connect probe on 127.0.0.1 so closed CDP ports fail in <= 80ms
+    total instead of waiting sequentially on Windows SYN retries (~1.8s for 3 closed ports).
+    """
+    socks: dict[socket.socket, int] = {}
+    open_ports: list[int] = []
+    try:
+        for p in ports:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.setblocking(False)
+                err = s.connect_ex(("127.0.0.1", int(p)))
+                if err == 0:
+                    open_ports.append(int(p))
+                    s.close()
+                else:
+                    socks[s] = int(p)
+            except OSError:
+                continue
+        if socks:
+            deadline = time.monotonic() + max(0.01, float(timeout))
+            while socks:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                try:
+                    _, writable, errored = select.select([], list(socks.keys()), list(socks.keys()), rem)
+                except (OSError, ValueError):
+                    break
+                if not writable and not errored:
+                    break
+                for s in writable:
+                    port_num = socks.pop(s, None)
+                    try:
+                        so_err = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                        if so_err == 0 and port_num is not None:
+                            open_ports.append(port_num)
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            s.close()
+                        except OSError:
+                            pass
+                for s in errored:
+                    socks.pop(s, None)
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+    finally:
+        for s in list(socks.keys()):
+            try:
+                s.close()
+            except OSError:
+                pass
+    # Preserve candidate ordering
+    order = {int(p): idx for idx, p in enumerate(ports)}
+    return sorted(set(open_ports), key=lambda p: order.get(p, 999))
+
+
+def discover(
+    port: int | None = None,
+    ports: list[int] | None = None,
+    timeout: float = 0.6,
+    fast_probe: bool = True,
+) -> dict[str, Any]:
     """Probe loopback CDP ports and return browser metadata + open page tabs."""
     candidates = [_validate_port(port)] if port is not None else [
         _validate_port(p) for p in (ports or list(DEFAULT_CDP_PORTS))
     ]
+    probe_list = (
+        fast_probe_open_ports(candidates, timeout=min(0.10, float(timeout)))
+        if fast_probe
+        else candidates
+    )
     endpoints = []
-    for p in candidates:
+    for p in probe_list:
         try:
             ver = _http_json(p, "/json/version", timeout=timeout)
             if not isinstance(ver, dict):

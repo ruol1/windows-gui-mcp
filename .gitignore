@@ -9,9 +9,12 @@ state/
 # Downloaded third-party binary (fetched & SHA-256 verified by scripts/setup.ps1)
 skills/windows-gui/bin/agent-desktop.exe
 
-# Python caches & virtualenvs
+# Python caches, packaging builds & virtualenvs
 __pycache__/
 *.py[cod]
+build/
+dist/
+*.egg-info/
 .venv/
 venv/
 skills/windows-gui/scripts/mcp_deps/

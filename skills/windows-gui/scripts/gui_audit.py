@@ -45,7 +45,10 @@ def redact_summary(tool: str, args: dict[str, Any]) -> str:
     parts: list[str] = []
     if not isinstance(args, dict):
         return ""
-    for key in ("action", "key", "button", "direction", "mode", "app", "surface", "role", "name", "selector"):
+    for key in (
+        "action", "key", "button", "direction", "mode", "app", "surface", "role", "name", "selector",
+        "workbook", "sheet", "range", "document", "presentation", "slide_index", "position", "target",
+    ):
         val = args.get(key)
         if val is not None and val != "":
             s = str(val).strip()
@@ -60,11 +63,24 @@ def redact_summary(tool: str, args: dict[str, Any]) -> str:
         parts.append(f"steps={len(args['steps'])}")
     if isinstance(args.get("path"), list):
         parts.append(f"waypoints={len(args['path'])}")
-    # Redact potentially sensitive payload values -> log length only
-    for secret_k in ("text", "html", "rtf", "value", "expression"):
+    for path_k in ("file_path", "save_as"):
+        pv = args.get(path_k)
+        if isinstance(pv, str) and pv.strip():
+            parts.append(f"{path_k}={os.path.basename(pv.strip())[:48]}")
+    # Redact potentially sensitive payload values -> log length/row-count only
+    for secret_k in (
+        "text", "html", "rtf", "value", "expression", "code",
+        "find_text", "replace_text", "anchor_text", "title", "body", "notes",
+    ):
         val = args.get(secret_k)
         if isinstance(val, str) and val:
             parts.append(f"{secret_k}_len={len(val)}")
+    for mat_k in ("values", "table_data"):
+        mv = args.get(mat_k)
+        if isinstance(mv, list):
+            parts.append(f"{mat_k}_rows={len(mv)}")
+        elif mv is not None:
+            parts.append(f"{mat_k}=scalar")
     if args.get("url"):
         u = str(args["url"])
         # Strip query params to avoid logging tokens in URLs
@@ -80,6 +96,7 @@ def redact_summary(tool: str, args: dict[str, Any]) -> str:
 def record_action(
     *,
     tool: str,
+    session_id: str | None = None,
     task: str | None = None,
     window_id: str | None = None,
     window_title: str | None = None,
@@ -94,6 +111,8 @@ def record_action(
         "tool": str(tool),
         "ok": bool(ok),
     }
+    if session_id:
+        entry["session_id"] = str(session_id)[:64]
     if task:
         entry["task"] = str(task)[:80]
     if app_name:

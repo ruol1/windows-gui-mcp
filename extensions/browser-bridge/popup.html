@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Windows GUI MCP Bridge</title>
+  <style>
+    body {
+      width: 310px;
+      margin: 0;
+      padding: 14px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #111827;
+      color: #F3F4F6;
+      font-size: 13px;
+    }
+    .hdr { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+    .title { font-weight: 600; font-size: 14px; }
+    .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; background: #6B7280; }
+    .dot.on { background: #10B981; }
+    .dot.err { background: #EF4444; }
+    label { display: block; font-size: 11px; color: #9CA3AF; margin: 8px 0 3px; }
+    input[type="text"], input[type="password"] {
+      width: 100%; box-sizing: border-box; padding: 6px 8px;
+      border-radius: 6px; border: 1px solid #374151; background: #1F2937; color: #F9FAFB;
+      font-family: ui-monospace, Consolas, monospace; font-size: 12px;
+    }
+    .row { display: flex; align-items: center; justify-content: space-between; margin-top: 10px; gap: 8px; }
+    button {
+      flex: 1; padding: 7px 10px; border: 0; border-radius: 6px; cursor: pointer;
+      font-weight: 600; font-size: 12px; color: #FFF; background: #2563EB;
+    }
+    button.sec { background: #374151; }
+    .msg { margin-top: 8px; font-size: 11px; color: #93C5FD; min-height: 15px; word-break: break-all; }
+  </style>
+</head>
+<body>
+  <div class="hdr">
+    <span class="title"><span id="dot" class="dot"></span>Windows GUI Bridge</span>
+    <label style="margin:0; display:flex; align-items:center; gap:5px; color:#E5E7EB;">
+      <input id="enabled" type="checkbox" /> Enable
+    </label>
+  </div>
+  <label for="baseUrl">Local MCP Daemon URL (127.0.0.1 only)</label>
+  <input id="baseUrl" type="text" placeholder="http://127.0.0.1:18765" />
+  <label for="token">Bearer Token (from http_token.txt)</label>
+  <input id="token" type="password" placeholder="Paste 48-char token..." />
+  <div class="row">
+    <button id="saveBtn">Save &amp; Connect</button>
+    <button id="testBtn" class="sec">Test</button>
+  </div>
+  <div id="msg" class="msg"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "windows-gui",
   "displayName": "Windows GUI Automation",
-  "version": "2.3.0",
+  "version": "2.5.0",
   "author": {
     "name": "Ye Qiu",
     "url": "https://github.com/ruol1"
@@ -17,15 +17,16 @@
     "automation",
     "ui-automation",
     "ocr",
+    "office",
     "win32",
     "computer-use",
     "mcp"
   ],
   "logo": "assets/logo.png",
-  "description": "Operate any Windows desktop app (27 MCP tools) with UIA, warm WinRT OCR, pure-PIL icon matching, single-turn macros, Esc takeover, and invisible HUD.",
+  "description": "Operate any Windows desktop app (29 MCP tools): UIA, warm WinRT OCR, external zero-occlusion rulers, sandboxed gui_script, native Office COM, optional Chrome/Edge bridge, Esc takeover & invisible HUD.",
   "suggestedPrompts": [
-    "List currently open Windows apps and inspect the UI elements of a target window",
-    "Capture a coordinate-ruled screenshot or use OCR and icon matching to operate a desktop app",
-    "Run a single-turn batch macro to input text, arrange windows, or adjust system volume and brightness"
+    "List currently open Windows apps, live Office docs, and browser channels in one global overview",
+    "Read or update an open Excel workbook, Word document, or PowerPoint deck silently in the background",
+    "Use center-point zoom screenshots or a sandboxed gui_script workflow to automate a multi-step desktop task"
   ]
 }

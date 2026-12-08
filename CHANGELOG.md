@@ -4,6 +4,38 @@ All notable bug fixes, capability expansions, performance upgrades, and verifica
 
 ---
 
+## [2.5.0] — 2026-12-09
+
+Major multi-round capability & ergonomics release expanding `windows-gui_desktop` from **27 → 29 MCP tools** while preserving **zero heavy dependencies** (`mcp<2` + `Pillow` only; no GPU, OpenCV, NumPy, Playwright, Node, pywin32, or openpyxl):
+
+- **Multi-Session Desktop Lease & 1-Call Global Overview (`v2.4.0-r1`)** (`gui_overlay.py`, `mcp_server.py`):
+  - Exclusive FIFO Desktop Lease per `session_id` with polite `lease_wait_ms` queueing (default `4000 ms`), structured `DESKTOP_BUSY` (`retryable: true`) reporting, TTL auto-expiry, and immediate release on `suspend_task`.
+  - Concurrent non-blocking read-only tools via AnyIO threadpool dispatch (`_threadpool_mcp_tool`), per-session isolated dual-slot focus return archives with clean multi-session handoff (zero flicker back to the editor when another session is queued), and immediate global `Esc` preemption.
+  - Upgraded `gui_list_windows(include_context=True)` into a 1-call opening overview returning visible windows, `foreground_window`, `desktop`, `lease`, `session`/`sessions`, fast-probed `channels.browser_extension` / `channels.browser_cdp` (<=80 ms), and `channels.office` (<1 ms idle).
+- **External Zero-Occlusion Margin Ruler, Center-Point Zoom-and-Refine & Adaptive `D1/D2` `gui_annotate` (`v2.4.0-r2`)** (`gui_assist.py`, `vision_tools.py`, `mcp_server.py`):
+  - Replaced internal tick-label overlays with a Photoshop/Figma-style **external dark margin ruler** on all 4 outer edges (**0 UI pixels occluded**, 1:1 physical screen coordinates including negative multi-monitor coordinates, optional `grid_lines=False`).
+  - Added one-call **`gui_screenshot(center=[x, y])`** center-point zoom-and-refine (`400×260 @ 2.0×` default with edge clamping, ~10–30 ms GDI BitBlt) for reading exact coordinates of tiny/unlabeled icons without cropping ad-hoc templates.
+  - Upgraded `gui_annotate` with true-IoU deduplication (`>=0.75`, plus `>=0.60` for scroll-clipped identical-name wrappers while protecting SplitButton sub-buttons), high-contrast 2px 4-corner L-brackets, collision-free badges, output-space `D1/D2` dense cluster auto-grouping with min-icon-aware `zoom_params` (auto-unclustering cleanly when zoomed), and Mode B outer ruler by default.
+- **Stateful Sandboxed Code-Mode (`gui_script`, 28th tool) + `gui_batch` Tolerance (`v2.4.0-r3`)** (`gui_script.py`, `mcp_server.py`, `gui_audit.py`):
+  - Added stateful per-session sandboxed Python orchestration (`gui_script`) with persistent cross-turn variables (`reset=True`, `inspect_vars=True`), full `if/else` branching, `for`/`while` loops, coordinate arithmetic, local filtering, safe-stdlib-only sandbox (blocks `os`/`subprocess`/`open`/`eval`/`exec`/underscore escapes), `timeout_s` & `max_actions` guards, <10 ms `Esc` abort, lazy Desktop Lease acquisition, and redacted audit logging.
+  - Upgraded `gui_batch` with per-step `on_error="continue"` and `$prev` coordinate/ref chaining (`"$prev.x + 80"`, `"at": "$prev"` + offsets, `"ref": "$prev"`).
+- **Native Windows Office Background COM Channel (`gui_office`, 29th tool + `gui.office.*`) (`v2.4.0-r4`)** (`win_office.py`, `win_worker.ps1`, `ps_worker.py`, `gui_script.py`, `mcp_server.py`):
+  - Connects via native Windows Office COM to already-open (including unsaved) **Excel**, **Word**, and **PowerPoint** documents, or opens closed `file_path` files silently in the background (auto-saving before closing on writes) with **0 focus stealing, 0 clipboard touch, 0 third-party Office packages, and 0 Desktop Lease blocking**.
+  - Compact **13-parameter** schema (`action`, `file_path`, `name`, `sheet`, `range`, `values`, `text`, `slide_index`, `options`, `save_as`, `visible`, `timeout_s`, `session_id`) with strict per-action required-parameter & unknown-option validation, embedded C# `WindowsGuiExcelComHelper` (`en-US` LCID `1033`) to prevent PowerShell 5.1 DLR COM type-cache errors, automatic Medium-Integrity COM bridge when the MCP daemon runs elevated, deterministic COM/GC cleanup (0 zombie processes), and structured degradation (`OFFICE_NOT_INSTALLED`, `OFFICE_PROTECTED_VIEW`, `OFFICE_BUSY_EDITING`, `OFFICE_UNSAVED_NEEDS_SAVE_AS`).
+  - Dual small-model live Microsoft Office benchmark (`Qwen3.8-27B` & `DeepSeek-V4.1-Flash`): both achieved **6/6 (100%)** across real Excel, Word, and PowerPoint workflows.
+- **Optional Zero-Restart Chrome/Edge Manifest V3 Browser Extension (`v2.5.0`)** (`extensions/browser-bridge/`, `browser_ext_bridge.py`, `mcp_server.py`):
+  - Zero-build MV3 extension (`manifest.json`, `background.js`, `popup.html`, `popup.js`) communicating over strictly authenticated loopback `/ext/*` endpoints on the existing HTTP daemon (blocking non-`127.0.0.1` and web `Origin`s with `403`, missing/invalid Bearer token with `401`, echoing CORS headers only for `chrome-extension://` / `extension://`).
+  - Unlocks background tab listing, Shadow-DOM-piercing `query_selector`/`click`/`fill`/`get_text`/`network_entries`/`eval_js`, automatic background wake-up of Chrome Memory-Saver sleeping tabs (`tab.discarded`), and navigation on everyday Chrome/Edge **without restarting with `--remote-debugging-port`**. Transparently prioritizes `extension -> CDP -> UIA/OCR` with `<0.1 ms` fallback when absent or disconnected; reported in `gui_list_windows(include_context=True)` and `gui_doctor`.
+- **Calm One-Shot Background Toast Pill & Bilingual User Guides (`v2.5.0`)** (`gui_overlay.py`, `mcp_server.py`, `docs/USER_GUIDE.md`, `docs/USER_GUIDE_zh.md`):
+  - Added a dedicated non-intrusive cyan-dot background toast (`AI 正在后台操作 Chrome | 不影响当前使用` / `AI 正在后台编辑 Excel | 不影响当前使用`, `0.25 s` ease-out fade-in → `3.25 s` hold → `0.80 s` ease-in fade-out, no screen edge glow, no Esc/mouse hooks, no Desktop Lease lock, sliding 30 s per-app cooldown so multi-step workflows notify strictly once without flashing; silent closed Office files show 0 popups).
+  - Added full bilingual User Guides (`docs/USER_GUIDE.md`, `docs/USER_GUIDE_zh.md`) with rendered HUD pill legend (`docs/images/hud_pills_legend.png`).
+- **Out-of-the-Box Distribution (`uvx windows-gui-mcp` & Multi-Client `scripts/setup.ps1`) (`v2.5.0`)** (`pyproject.toml`, `windows_gui_mcp/`, `scripts/setup.ps1`, `gui_assist.py`):
+  - Added PEP 621 `pyproject.toml` and `windows-gui-mcp` CLI entry point (`uvx windows-gui-mcp` / `pip install windows-gui-mcp`) that auto-downloads and SHA-256 verifies `agent-desktop.exe` v1.3.1 into `%LOCALAPPDATA%\windows-gui-mcp\bin` on first launch and keeps state cleanly under `%LOCALAPPDATA%\windows-gui-mcp\state`.
+  - Upgraded `scripts/setup.ps1` with `-Clients`, `-AllClients`, `-ClientsOnly`, `-UseUvx`, `-DryRun`, `-Repair`, `-Uninstall`, `-SkipSkill`, and `-ClientConfigRoot` to auto-discover, timestamp-backup (`.bak.<timestamp>`), configure MCP servers AND sync `SKILL.md` across **Antigravity, Claude Desktop, Cursor, Windsurf, and Codex** (`config.toml`).
+  - *(Note: Local web dashboard / mobile remote monitoring was intentionally omitted in favor of the lightweight Win32 system tray icon, capture-excluded HUD, and redacted `audit.jsonl`.)*
+
+---
+
 ## [2.3.0] — 2026-12-07
 
 Production-hardened **Dual-Slot Smart Focus Return + Suspended Gap Tracking** and **5 real-world desktop workflow optimizations** distilled from multi-stage installer & game-automation stress runs (still zero new third-party dependencies beyond Pillow & Win32 `ctypes`; 27 MCP tools):

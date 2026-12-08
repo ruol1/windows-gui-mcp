@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "Windows GUI MCP Browser Bridge (Optional)",
+  "version": "2.5.0",
+  "description": "Optional zero-restart loopback bridge connecting everyday Chrome/Edge tabs to your local windows-gui MCP server.",
+  "permissions": [
+    "tabs",
+    "scripting",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Windows GUI MCP Bridge",
+    "default_popup": "popup.html"
+  }
+}

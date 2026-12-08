@@ -1,0 +1,70 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "windows-gui-mcp"
+version = "2.5.0"
+description = "Hybrid Windows desktop automation MCP server (29 tools): UIA, warm WinRT OCR, zero-occlusion external rulers, sandboxed gui_script, native Office COM, optional Chrome/Edge bridge."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+  { name = "Ye Qiu" },
+]
+keywords = [
+  "windows",
+  "gui",
+  "mcp",
+  "automation",
+  "desktop",
+  "ui-automation",
+  "ocr",
+  "office",
+  "computer-use",
+]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Environment :: Win32 (MS Windows)",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: Microsoft :: Windows :: Windows 10",
+  "Operating System :: Microsoft :: Windows :: Windows 11",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+  "mcp>=1.0.0,<2",
+  "Pillow>=10.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/ruol1/windows-gui-mcp"
+Repository = "https://github.com/ruol1/windows-gui-mcp"
+Issues = "https://github.com/ruol1/windows-gui-mcp/issues"
+
+[project.scripts]
+windows-gui-mcp = "windows_gui_mcp.cli:main"
+
+[tool.setuptools]
+include-package-data = true
+packages = [
+  "windows_gui_mcp",
+  "windows_gui_mcp._runtime",
+  "windows_gui_mcp._assets",
+  "windows_gui_mcp._ext",
+]
+
+[tool.setuptools.package-dir]
+windows_gui_mcp = "windows_gui_mcp"
+"windows_gui_mcp._runtime" = "skills/windows-gui/scripts"
+"windows_gui_mcp._assets" = "assets"
+"windows_gui_mcp._ext" = "extensions/browser-bridge"
+
+[tool.setuptools.package-data]
+"windows_gui_mcp._runtime" = ["*.py", "*.ps1"]
+"windows_gui_mcp._assets" = ["*.png", "*.ico"]
+"windows_gui_mcp._ext" = ["*.json", "*.js", "*.html", "*.md"]
