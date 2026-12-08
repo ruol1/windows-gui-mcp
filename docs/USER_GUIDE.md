@@ -2,54 +2,57 @@
 
 > **English** | [简体中文](USER_GUIDE_zh.md) · Back to [README](../README.md)
 
-A practical guide covering **Quick Start, Multi-Client Setup (`SKILL.md` sync), Optional Chrome/Edge Extension, Desktop HUD Pills / Tray / Emergency Stop, Core Workflows, Maintenance, and FAQ**.
+Reference documentation covering installation, multi-client setup, the optional Chrome/Edge browser extension, status overlays and interruption controls, core capabilities, local maintenance, and security boundaries.
 
 ---
 
-## Table of Contents
+## Contents
 
-1. [Quick Start (3 Install Paths)](#1-quick-start-3-install-paths)
-2. [Multi-Client Auto-Configuration & `SKILL.md` Sync](#2-multi-client-auto-configuration--skillmd-sync)
-3. [Optional Chrome / Edge Browser Extension (Zero-Restart)](#3-optional-chrome--edge-browser-extension-zero-restart)
-4. [HUD Pills, Screen Glow, System Tray & Emergency Stop](#4-hud-pills-screen-glow-system-tray--emergency-stop)
-5. [Core Workflows at a Glance](#5-core-workflows-at-a-glance)
-6. [Verification & Day-to-Day Maintenance](#6-verification--day-to-day-maintenance)
-7. [FAQ & Safety Boundaries](#7-faq--safety-boundaries)
+1. [Quick Start](#1-quick-start)
+2. [Multi-Client Configuration & `SKILL.md` Sync](#2-multi-client-configuration--skillmd-sync)
+3. [Optional Chrome / Edge Browser Extension](#3-optional-chrome--edge-browser-extension)
+4. [Status Pills, System Tray & Interruption Controls](#4-status-pills-system-tray--interruption-controls)
+5. [Core Capabilities](#5-core-capabilities)
+6. [Verification & Local Maintenance](#6-verification--local-maintenance)
+7. [Troubleshooting & Security Boundaries](#7-troubleshooting--security-boundaries)
 
 ---
 
-## 1. Quick Start (3 Install Paths)
+## 1. Quick Start
 
-### Prerequisites
+### Requirements
 - **OS**: Windows 10 / 11 (x64 or ARM64)
 - **Python**: 3.10+ on `PATH` (`python --version`)
-- **Minimal Dependencies**: only `mcp<2` and `Pillow` (zero GPU, OpenCV, NumPy, Playwright, Node, or third-party Office packages)
+- **Dependencies**: `mcp<2` and `Pillow` only (no GPU, OpenCV, NumPy, Playwright, Node, or third-party Office packages)
 
-### Choosing a Runtime Mode
+### Runtime Modes
 
-| Mode | Best For | Tray Icon & Auto-Start | Elevated Admin Windows | UAC Prompts |
+| Mode | Intended Use | Tray Icon & Logon Auto-Start | Elevated Windows | UAC Prompt |
 | :--- | :--- | :---: | :---: | :---: |
-| **Elevated Persistent Daemon (Default)** | Daily power users (Task Manager, installers, admin utilities) | Yes | Yes | 1 at install |
-| **Standard Persistent Daemon (`-Standard`)** | Everyday desktop/Office work without UAC elevation | Yes | Skipped | 0 |
-| **Stdio-Only (`-StdioOnly` / `uvx`)** | Quick single-client trials without a background daemon | No | Skipped | 0 |
+| **Elevated Persistent Daemon (Default)** | Full desktop control including Task Manager, installers, and elevated utilities | Yes | Yes | Once at install |
+| **Standard Persistent Daemon (`-Standard`)** | Standard desktop and Office automation without elevation | Yes | No | None |
+| **Stdio-Only (`-StdioOnly` / `uvx`)** | Per-client on-demand process without a background daemon | No | No | None |
 
-> Note: Even in **Elevated** mode, everyday apps launched by the AI (Chrome, Office, WeChat, UWP) are started via the desktop shell token at **Medium Integrity**, avoiding drag-and-drop or profile quirks.
+> In elevated mode, launching everyday applications (`gui_window_action(action="launch")`) and attaching to standard-integrity Office windows automatically drop privileges to `Medium Integrity` via the desktop shell token.
 
-### Option 1 — Clone + One-Command Setup (Recommended)
+### Option 1: Repository Clone + Setup Script (Recommended)
 
 ```powershell
 git clone https://github.com/ruol1/windows-gui-mcp.git "$env:USERPROFILE\windows-gui-mcp"
 cd "$env:USERPROFILE\windows-gui-mcp"
 
-# Installs deps, downloads & SHA-256 verifies agent-desktop.exe, registers daemon, and configures detected MCP clients
+# Install Python deps, download & SHA-256 verify agent-desktop.exe, register daemon, and configure detected MCP clients
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -AllClients
 ```
 
-Add `-Standard` (no UAC), `-StdioOnly` (no daemon), or `-DryRun` (preview changes without writing files).
+Common switches:
+- `-Standard`: register a non-elevated persistent daemon (no UAC prompt)
+- `-StdioOnly`: install dependencies and binary only, without a background daemon
+- `-DryRun`: print planned actions without modifying files
 
-### Option 2 — Zero-Setup `uvx` CLI
+### Option 2: Direct Execution via `uvx`
 
-Automatically downloads and SHA-256 verifies `agent-desktop.exe` into `%LOCALAPPDATA%\windows-gui-mcp\bin` on first run:
+Requires `uv` (`uvx`). On first launch, `agent-desktop.exe` v1.3.1 is downloaded and SHA-256 verified automatically into `%LOCALAPPDATA%\windows-gui-mcp\bin`:
 
 ```json
 {
@@ -68,7 +71,7 @@ Automatically downloads and SHA-256 verifies `agent-desktop.exe` into `%LOCALAPP
 }
 ```
 
-### Option 3 — Antigravity Plugin CLI
+### Option 3: Antigravity Plugin CLI
 
 ```powershell
 agy plugin install https://github.com/ruol1/windows-gui-mcp
@@ -78,11 +81,11 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 
 ---
 
-## 2. Multi-Client Auto-Configuration & `SKILL.md` Sync
+## 2. Multi-Client Configuration & `SKILL.md` Sync
 
-`scripts/setup.ps1` auto-discovers, timestamp-backups (`.bak.<timestamp>`), and non-destructively configures **5 MCP clients** alongside their `SKILL.md` playbook:
+`scripts/setup.ps1` discovers installed MCP clients, registers the server entry, and syncs `skills/windows-gui/SKILL.md`:
 
-| Client | MCP Config Path | Installed `SKILL.md` Path |
+| Client | MCP Configuration Path | `SKILL.md` Target Path |
 | :--- | :--- | :--- |
 | **Antigravity** | `%USERPROFILE%\.gemini\config\mcp_config.json` | `%USERPROFILE%\.gemini\config\skills\windows-gui\SKILL.md` |
 | **Codex** | `%USERPROFILE%\.codex\config.toml` | `%USERPROFILE%\.codex\skills\windows-gui\SKILL.md` |
@@ -90,95 +93,133 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 | **Cursor** | `%USERPROFILE%\.cursor\mcp.json` | `%USERPROFILE%\.cursor\skills\windows-gui\SKILL.md` |
 | **Windsurf** | `%USERPROFILE%\.codeium\windsurf\mcp_config.json` | `%USERPROFILE%\.codeium\windsurf\skills\windows-gui\SKILL.md` |
 
+### Common Commands
+
 ```powershell
-# Preview without touching files
+# Preview changes without modifying any files
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -AllClients -DryRun
 
-# Configure only Antigravity & Codex (use -ClientsOnly if daemon is already installed: 1s, zero UAC)
+# Update selected clients and SKILL.md only (skips pip, binary download, and daemon install)
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -ClientsOnly -Clients antigravity,codex
 
-# Health check & repair
+# Configure MCP entries without copying SKILL.md
+powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -ClientsOnly -AllClients -SkipSkill
+
+# Verify dependencies, binary presence, and run self-test
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Repair
 
-# Clean uninstall (removes daemon, client entries & SKILL.md while preserving all other MCP servers)
+# Full uninstall (removes daemon, windows-gui client entries, and synced SKILL.md copies)
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Uninstall -AllClients
+
+# Remove a single client entry while keeping the background daemon
+powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Uninstall -ClientsOnly -Clients antigravity
 ```
+
+> **Non-Destructive Updates**: Before modifying any existing config file, `setup.ps1` creates a timestamped backup (e.g., `config.toml.bak.20261209-012751`) and merges only the `windows-gui` entry, preserving all other configured MCP servers. If Antigravity already has the plugin installed under `plugins\windows-gui`, duplicate global `SKILL.md` creation is skipped automatically.
 
 ---
 
-## 3. Optional Chrome / Edge Browser Extension (Zero-Restart)
+## 3. Optional Chrome / Edge Browser Extension
 
-Everything works out of the box without any extension. Loading the optional zero-build Manifest V3 extension unlocks silent background tab control on your everyday logged-in Chrome/Edge **without restarting with `--remote-debugging-port`**:
+All core desktop features operate out of the box without any browser extension. Installing the bundled Manifest V3 extension enables background tab inspection and DOM interaction on everyday Chrome/Edge instances without restarting with `--remote-debugging-port`.
 
+### Setup
 1. Open `chrome://extensions` (or `edge://extensions`) and enable **Developer mode**.
 2. Click **Load unpacked** and select `<repo>\extensions\browser-bridge`.
-3. Copy your local 48-char Bearer token to the clipboard:
+3. Copy the daemon's 48-character Bearer token to the clipboard:
    ```powershell
    (Get-Content "<repo>\http_token.txt" -Raw).Trim() | Set-Clipboard
    ```
-4. Click the extension toolbar icon, check **Enable**, keep `http://127.0.0.1:18765`, paste the token into **Bearer Token**, and click **Save & Connect**.
+4. Open the extension popup:
+   - Check **`Enable`**;
+   - Keep `Local MCP Daemon URL` set to `http://127.0.0.1:18765`;
+   - Paste the token into **`Bearer Token`**;
+   - Click **`Save & Connect`**.
 
-**Status & Behavior:**
-- **Green `ON` badge**: connected to the local daemon (click **Test** to confirm live tab count).
-- **Red `!` badge**: local HTTP daemon not running or token mismatch.
-- **Uncheck `Enable`**: disconnects immediately; `gui_browser_cdp` transparently falls back to CDP / UIA / OCR in `<0.1 ms`.
-- **Memory-Saver sleeping tabs**: discarded background tabs are automatically reloaded and woken silently in the background before reading/clicking (0 focus steal).
-- **Security**: strictly loopback-only (`127.0.0.1`), Bearer-authenticated, rejects all web `Origin` headers with `403`, and strips URL query parameters in global overview responses.
+### Status & Runtime Behavior
+- **Green `ON` badge**: connected to the local HTTP daemon (use **`Test`** to confirm live status and tab count).
+- **Red `!` badge**: local daemon unreachable or Bearer token mismatch.
+- **Fallback**: disabling `Enable` or uninstalling the extension returns `gui_browser_cdp` to CDP / UIA / OCR fallback in `<0.1 ms`.
+- **Discarded Tab Auto-Wake**: tabs discarded by Chrome Memory Saver (`discarded: true`) are reloaded silently in the background before script injection without switching tabs or stealing focus.
+- **Loopback Isolation**: `/ext/*` endpoints accept only `127.0.0.1`, valid Bearer tokens, and `chrome-extension://` / `extension://` origins; web `Origin` headers receive `403`, and query strings are stripped in overview responses.
 
 ---
 
-## 4. HUD Pills, Screen Glow, System Tray & Emergency Stop
+## 4. Status Pills, System Tray & Interruption Controls
 
-All visual overlays use Win32 **`WDA_EXCLUDEFROMCAPTURE`** + click-through flags: **100% visible to your eyes, 100% invisible to screenshots, OCR, and template matching**.
+All overlay windows use Win32 `WDA_EXCLUDEFROMCAPTURE` and `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`: visible to the user, click-through, and completely invisible to `BitBlt` / `PrintWindow` captures, OCR, and template matching.
 
 ![HUD Status Pill Legend (Chinese & English)](images/hud_pills_legend.png)
 
-### Pill States Explained
+### 1. Status Pill Reference
 
-| Pill Style | When It Appears | Edge Glow / Mouse Lock | Timing & Auto-Dismiss |
+| Pill Appearance | Trigger | Edge Aura & Desktop Lease | Lifecycle |
 | :--- | :--- | :---: | :--- |
-| **Pearl dot · `AI Controlling \| <task> \| [Esc] Stop`** | Physical mouse/keyboard control or active window switching | Warm-gold edge aura + FIFO Desktop Lease + Esc hook | Hides ~2.2 s after one-shot ops; stays steady across multi-turn sessions until `end_task` |
-| **Cyan dot · `AI working in Chrome \| Hands-free`** | Background browser extension/CDP mutations (`Edge` for Edge) | None (no glow, no mouse lock, no focus steal) | **0.25 s fade-in → 3.25 s hold → 0.80 s fade-out**; sliding 30 s per-app cooldown shows strictly **once** per workflow |
-| **Cyan dot · `AI editing Excel / Word / PowerPoint \| Hands-free`** | Background COM edits on **already-open visible** Office windows | None (no glow, no mouse lock, no focus steal) | Same 4.3 s one-shot toast (silent edits on closed disk files show **0** popups) |
-| **Amber dot · `AI Control Off \| [Ctrl+Alt+R] Enable`** | Physical `Esc`, mouse takeover, or manual tray pause | Brief amber hint | Physical `Esc`/mouse resets after 6 s; manual pause stays locked until `Ctrl+Alt+R` or tray resume |
-| **Emerald dot · `AI Control On`** | Right after resuming AI control | Brief emerald hint | Fades out after ~1.5 s |
+| **Pearl dot · `AI Controlling \| <task> \| [Esc] Stop`** | Physical mouse, keyboard, or foreground window automation | Warm-gold edge aura + exclusive FIFO Desktop Lease + armed `Esc` hook | Fades ~2.2 s after one-shot calls; persists across multi-turn sessions until `end_task` |
+| **Cyan dot · `AI working in Chrome \| Hands-free`** | Background browser extension/CDP mutations (`Edge` for Edge) | None (no edge aura, no Desktop Lease, no keyboard hook) | `0.25 s` fade-in → `3.25 s` hold → `0.80 s` fade-out; sliding 30 s per-app cooldown notifies once per continuous workflow |
+| **Cyan dot · `AI editing Excel / Word / PowerPoint \| Hands-free`** | Native COM writes on **open visible** Office windows | None (no edge aura, no Desktop Lease, no keyboard hook) | Same 4.3 s one-shot toast (silent writes on closed disk files emit no popup) |
+| **Amber dot · `AI Control Off \| [Ctrl+Alt+R] Enable`** | Physical `Esc`, mouse override, or manual tray disable | Brief amber edge hint | Physical `Esc`/mouse resets after 6 s; manual pause persists until resumed |
+| **Emerald dot · `AI Control On`** | Control resumed via hotkey, tray, or `gui_control(action="resume")` | Brief emerald edge hint | Fades out after ~1.5 s |
 
-### Emergency Stop & System Tray
-- **Single `Esc` (default)** or **Double `Esc`** (600 ms window for heavy IME/Vim users): aborts active scripts, batches, drags, and waits in `<1 ms`, releases held modifier keys, and ignores AI-injected keys.
-- **Physical Mouse Takeover** (optional, toggle in tray): moving your physical mouse >180 px stops AI control immediately.
-- **System Tray Icon** (persistent daemon mode): color = ready, desaturated + amber dot = AI control disabled. Right-click to toggle control, switch `Esc` mode, open redacted `audit.jsonl`, or exit (relaunch anytime from **Start Menu → Windows GUI MCP**).
+### 2. Interruption & Takeover Controls
+- **Hardware `Esc` Interrupt**: low-level keyboard hook checks `LLKHF_INJECTED == 0` to ignore synthetic inputs, aborts active waits/batches/scripts/drags in `<1 ms`, and releases held modifier keys.
+- **Cancel Modes**: `esc` (single press, default), `double_esc` (600 ms window for IME/Vim workflows), or `off`, persisted via tray menu or `gui_control(action="configure")`.
+- **Mouse Override**: optional `mouse_override` aborts control if physical pointer travel exceeds the configured threshold (default 180 px).
+- **Cursor Motion**: physical clicks use a 200 ms ease-out glide + 200 ms interruptible hover settle + 30 fps click ripple by default.
 
----
-
-## 5. Core Workflows at a Glance
-
-- **Native Office Background COM (`gui_office`)**: Read, write, format, replace text, and add slides on open (even unsaved!) or closed Excel/Word/PowerPoint files with 0 focus steal and 0 clipboard touch.
-- **Stateful Sandboxed Python (`gui_script`)**: Run `if/else` popup branches, `for`/`while` pagination loops, coordinate math, and local data filtering in one turn with persistent cross-turn variables and `<10 ms` `Esc` abort.
-- **External Zero-Occlusion Ruler & Center Zoom (`gui_screenshot`, `gui_annotate`)**: 4-edge outer dark frame covers **0 UI pixels**; `center=[x, y]` zooms tiny unlabeled icons in ~15–30 ms; `gui_annotate` groups crowded 2D icon grids into `D1/D2` clusters that auto-uncluster on zoom.
-- **Multi-Session Desktop Lease & Dual-Slot Focus Return**: Read-only tools run concurrently; mutating sessions queue politely on a FIFO Desktop Lease; `suspend_task` yields during long external waits/logins and tracks real user window switches so focus returns politely without colliding with typing.
+### 3. System Tray (Persistent HTTP Mode)
+- **Icon States**: full color indicates active readiness; desaturated with an amber dot indicates AI control is manually disabled.
+- **Context Menu**: toggle AI control, toggle mouse override, select stop mode (`Single Esc` / `Double Esc` / `None`), open redacted `audit.jsonl`, or exit the daemon.
+- **Relaunch**: restart anytime via the **Windows GUI MCP** Start Menu shortcut.
 
 ---
 
-## 6. Verification & Day-to-Day Maintenance
+## 5. Core Capabilities
 
-### Quick 3-Step Verification
-1. Confirm the **Windows GUI MCP** tray icon is visible (persistent daemon mode).
-2. Confirm **`windows-gui`** is connected in your client (**29 tools**).
-3. Ask the AI: *"Use windows-gui to run a desktop health check and list open windows without moving my mouse."* Expect `Passed: true`, live display geometry, Office suites, and browser extension status.
-
-### Applying Code Changes Locally
-- **Helper modules (`gui_overlay.py`, `win_office.py`, `gui_script.py`, `win_worker.ps1`, etc.)**: Ask the AI to run `gui_recover` — hot-reloads in-place with **no daemon restart**.
-- **Main entrypoint (`mcp_server.py`)**: Right-click tray icon → **Exit Background Service** → relaunch **Windows GUI MCP** from Start Menu (or run `Stop-ScheduledTask -TaskName AntigravityWindowsGuiMcp; Start-ScheduledTask -TaskName AntigravityWindowsGuiMcp` in elevated PowerShell).
-- **Browser extension (`extensions/browser-bridge/`)**: Click the reload icon `↻` on the card in `chrome://extensions`.
-- **`SKILL.md` updates**: Run `powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -ClientsOnly -AllClients`.
+1. **Native Windows Office COM Channel (`gui_office` / `gui.office.*`)**
+   - Reads, writes, formats, replaces text, and manages slides on open (including unsaved) or closed Excel, Word, and PowerPoint files via native COM with zero third-party Office packages.
+   - Executes silently without focus stealing, clipboard modification, or Desktop Lease contention. Edits on open windows remain unsaved for review; silent writes on closed `file_path` files auto-save and release COM cleanly.
+2. **Stateful Sandboxed `gui_script` & Tolerant `gui_batch`**
+   - `gui_script` runs per-session persistent Python inside a restricted sandbox supporting conditionals, pagination loops, coordinate math, and local filtering with `timeout_s`, `max_actions`, and `<10 ms` `Esc` abort.
+   - `gui_batch` chains 1–25 declarative steps with `on_error="continue"`, `$prev` coordinate/ref chaining, and native `ocr_click` / `wait_ocr_click`.
+3. **External Zero-Occlusion Ruler & Zoom-and-Refine (`gui_screenshot` / `gui_annotate`)**
+   - `grid=True` places 4-edge coordinate scales outside the image frame (0 UI pixels occluded, exact 1:1 physical screen coordinates including negative multi-monitor offsets).
+   - `gui_screenshot(center=[x, y])` captures 2×–4× zoomed crops in ~15–30 ms via Win32 GDI `BitBlt`; `gui_annotate` applies true-IoU deduplication and adaptive `D1/D2` dense-cluster zooming.
+4. **Multi-Session Desktop Lease & Dual-Slot Focus Return**
+   - Read-only tools execute concurrently via worker threads; mutating calls queue FIFO per `session_id` and return structured `DESKTOP_BUSY` on wait timeout.
+   - `suspend_task` releases the lease during long external waits or manual sign-in, tracks physical user window switches without polling, and returns focus cleanly on `end_task` (respecting minimized windows and yielding if physical input occurred within 800 ms).
+5. **Cross-Stack Perception & OS Controls (`gui_system` / `gui_clipboard`)**
+   - Supports WinUI, UWP/Store, Tauri/WebView2, heavy Electron, self-drawn Qt (e.g., WeChat 4.x), and HTML5 `<canvas>`, plus Core Audio volume, WMI brightness, virtual desktops, keep-awake, headless WinRT notifications, and lossless multi-format clipboard (`text`, `PNG`/`CF_DIB`, files, `CF_HTML`, `CF_RTF`).
 
 ---
 
-## 7. FAQ & Safety Boundaries
+## 6. Verification & Local Maintenance
 
-- **Why doesn't `windows-gui` appear under Antigravity "Plugins" after running `setup.ps1 -Clients antigravity`?**
-  `setup.ps1` registers it as a **global MCP server + global Skill** (`~/.gemini/config/mcp_config.json` + `~/.gemini/config/skills/windows-gui/SKILL.md`), so check **Customizations → MCP Servers** and **Customizations → Skills** instead.
-- **`agent-desktop.exe` missing or flagged by antivirus?**
-  Re-fetch with SHA-256 verification via `.\scripts\setup.ps1 -ForceDownload`, and allowlist `skills\windows-gui\bin\agent-desktop.exe` (or `%LOCALAPPDATA%\windows-gui-mcp\bin\agent-desktop.exe`) if quarantined.
-- **Hard Human-in-the-Loop (HITL) Walls**: Bundled agent instructions strictly prohibit bypassing Windows UAC Secure Desktop prompts, CAPTCHAs, account login/2FA, or payment confirmations — pausing cleanly for human takeover.
-- **Privacy-Redacted Audit Log**: Right-click the tray icon → **View Action Audit Log** (`audit.jsonl`). Raw typed text, passwords, clipboard contents, and URL query strings are never stored.
+### Verification Checklist
+1. Confirm the **Windows GUI MCP** tray icon is active (persistent HTTP mode).
+2. Confirm **`windows-gui`** is connected in the MCP client with **29 tools** registered.
+3. Run `gui_doctor` or `gui_list_windows(include_context=True)` and confirm `Passed: true`, display metrics, detected Office suites, and `BrowserExtension` status.
+
+### Applying Local Code Changes
+
+| Modified Component | Required Action |
+| :--- | :--- |
+| Helper modules & PowerShell scripts (`gui_overlay.py`, `win_office.py`, `gui_script.py`, `gui_assist.py`, `win_worker.ps1`, etc.) | Call `gui_recover(reload_scope=True)` to hot-reload modules and recycle workers without restarting the daemon |
+| Server entrypoint (`mcp_server.py`) | Exit via tray menu and relaunch from Start Menu (or run `Stop-ScheduledTask -TaskName AntigravityWindowsGuiMcp; Start-ScheduledTask -TaskName AntigravityWindowsGuiMcp` in elevated PowerShell); refresh client MCP list if tool schemas changed |
+| Browser extension (`extensions/browser-bridge/`) | Click the reload icon on the extension card in `chrome://extensions` |
+| Playbook (`skills/windows-gui/SKILL.md`) | Run `powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -ClientsOnly -AllClients` |
+
+---
+
+## 7. Troubleshooting & Security Boundaries
+
+- **`windows-gui` is not listed under Antigravity "Plugins" after running `setup.ps1 -Clients antigravity`**
+  - `setup.ps1` registers a global MCP server (`~/.gemini/config/mcp_config.json`) and global skill (`~/.gemini/config/skills/windows-gui/SKILL.md`). Inspect **Customizations → MCP Servers** and **Skills** instead.
+- **`agent-desktop.exe` missing or quarantined**
+  - Re-download and SHA-256 verify via `.\scripts\setup.ps1 -ForceDownload`, and allowlist `skills\windows-gui\bin\agent-desktop.exe` or `%LOCALAPPDATA%\windows-gui-mcp\bin\agent-desktop.exe` if quarantined by antivirus software.
+- **Browser extension shows red `!` badge**
+  - Verify the persistent HTTP daemon is listening on `127.0.0.1:18765` and that the popup Bearer token matches `http_token.txt`.
+- **Security & HITL Boundaries**
+  - HTTP and extension endpoints bind strictly to `127.0.0.1` with a 48-character random Bearer token; state directories undergo 2-step NTFS DACL hardening.
+  - Bundled `SKILL.md` rules forbid bypassing Windows UAC Secure Desktop prompts, CAPTCHAs, 2FA/login flows, or payment confirmations.
+  - Mutating actions are logged to `<state_dir>/audit.jsonl` (1 MB rotation) with typed text, passwords, clipboard payloads, and URL query strings automatically redacted.

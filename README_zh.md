@@ -6,7 +6,7 @@
     多会话桌面租约 · 外置零遮挡标尺与中心点放大 · 有状态沙箱 <code>gui_script</code> · 原生 Office 后台 COM（Excel/Word/PPT）· 可选免重启 Chrome/Edge 轻扩展 · <code>uvx</code> 与多客户端一键配置
   </p>
   <p>
-    <a href="README.md">English</a> | <strong>简体中文</strong> · <a href="docs/USER_GUIDE_zh.md">完整使用指南</a> | <a href="docs/USER_GUIDE.md">User Guide</a>
+    <a href="README.md">English</a> | <strong>简体中文</strong> · <a href="docs/USER_GUIDE_zh.md">使用文档</a> | <a href="docs/USER_GUIDE.md">User Guide</a>
   </p>
   <p>
     <a href="https://github.com/ruol1/windows-gui-mcp/actions/workflows/ci.yml"><img src="https://github.com/ruol1/windows-gui-mcp/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
