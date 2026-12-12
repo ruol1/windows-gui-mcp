@@ -892,7 +892,7 @@ _READONLY_SYSTEM_ACTIONS = frozenset({
     "list_notifications", "get_volume", "get_brightness", "list_processes", "list_monitors",
 })
 _READONLY_CDP_ACTIONS = frozenset({
-    "discover", "list_tabs", "query_selector", "get_text", "network_entries", "console_logs",
+    "discover", "list_tabs", "query_selector", "get_text", "snapshot_form", "wait_for", "network_entries", "console_logs",
 })
 
 
@@ -1357,6 +1357,29 @@ class GuiFacade:
             raise ScriptDesktopBusyError(exc.payload) from None
         return self._post_call(res)
 
+    # --- Live HUD Task / Status Echo ---
+    def set_task(self, text: str) -> Any:
+        """Live-update the macro task title displayed on the top HUD pill without taking Desktop Lease."""
+        self._pre_call("set_task", mutating=False)
+        clean = str(text or "").strip()
+        try:
+            gui_overlay.set_task(clean, session_id=self._session_id)
+        except Exception:
+            pass
+        return self._post_call({"ok": True, "task": clean})
+
+    def status(self, text: str) -> Any:
+        """Live-update the sub-status / current step description on the HUD pill without taking Desktop Lease."""
+        self._pre_call("status", mutating=False)
+        clean = str(text or "").strip()
+        try:
+            gui_overlay.set_status(clean, session_id=self._session_id)
+        except Exception:
+            pass
+        return self._post_call({"ok": True, "status_text": clean})
+
+    set_status = status
+
     # --- Sleep / Wait ---
     def sleep(self, seconds: float) -> None:
         self._pre_call("sleep", mutating=False)
@@ -1794,6 +1817,7 @@ class GuiFacade:
         action: str = "press",
         repeat: int = 1,
         hold_ms: int = 0,
+        ensure_active: bool = True,
     ) -> Any:
         wid = _unwrap_window_id(window_id)
         return self._invoke(
@@ -1807,6 +1831,7 @@ class GuiFacade:
             action=action,
             repeat=repeat,
             hold_ms=hold_ms,
+            ensure_active=ensure_active,
             session_id=self._session_id,
         )
 
@@ -1964,9 +1989,74 @@ class GuiFacade:
         is_mut = str(action).strip().lower() not in _READONLY_SYSTEM_ACTIONS
         return self._invoke("system", f"system_{action}", _mutating=is_mut, action=action, **kwargs)
 
+    def handle_file_dialog(
+        self,
+        file_path: str | None = None,
+        *,
+        file_paths: list[str] | str | None = None,
+        window_id: Any = None,
+        timeout_ms: int = 5000,
+        confirm: bool = True,
+    ) -> Any:
+        wid = _unwrap_window_id(window_id)
+        return self._invoke(
+            "handle_file_dialog",
+            "handle_file_dialog",
+            _mutating=True,
+            _window_id=wid,
+            file_path=file_path,
+            file_paths=file_paths,
+            window_id=wid,
+            timeout_ms=timeout_ms,
+            confirm=confirm,
+        )
+
     def cdp(self, action: str, **kwargs) -> Any:
-        is_mut = str(action).strip().lower() not in _READONLY_CDP_ACTIONS
-        return self._invoke("cdp", f"cdp_{action}", _mutating=is_mut, action=action, **kwargs)
+        # Background browser extension/CDP actions do NOT steal mouse/focus or grab Desktop Lease.
+        # Only `activate_tab(..., focus_window=True)` foregrounds the browser window and escalates to foreground HUD.
+        act_low = str(action).strip().lower()
+        params = dict(kwargs)
+
+        # Forgiving parameter aliases so scripts don't waste a round-trip on intuitive arg names
+        for alias in ("js", "script", "code"):
+            if alias in params:
+                val = params.pop(alias)
+                params.setdefault("expression", val)
+        for alias in ("files", "file", "file_path", "paths"):
+            if alias in params:
+                val = params.pop(alias)
+                params.setdefault("file_paths", val)
+        for alias in ("sel", "css"):
+            if alias in params:
+                val = params.pop(alias)
+                params.setdefault("selector", val)
+        if act_low == "select_option":
+            for alias in ("option", "options", "value", "values"):
+                if alias in params:
+                    val = params.pop(alias)
+                    params.setdefault("option_text", val)
+        elif act_low == "set_date":
+            for alias in ("date", "dates", "value", "values"):
+                if alias in params:
+                    val = params.pop(alias)
+                    params.setdefault("text", val)
+        elif act_low == "navigate":
+            if "wait" in params:
+                val = params.pop("wait")
+                params.setdefault("wait_until", val)
+        elif act_low == "wake_tab":
+            for alias in ("ttl_ms", "ttl"):
+                if alias in params:
+                    t_val = params.pop(alias)
+                    if "timeout_ms" not in params and isinstance(t_val, (int, float)):
+                        params["timeout_ms"] = int(t_val * 1000) if (alias == "ttl" and t_val <= 60) else int(t_val)
+        if "timeout" in params:
+            t_raw = params.pop("timeout")
+            if "timeout_ms" not in params and isinstance(t_raw, (int, float)):
+                params["timeout_ms"] = int(t_raw * 1000) if t_raw <= 60 else int(t_raw)
+
+        needs_lease = act_low == "activate_tab" and bool(params.get("focus_window", False))
+        return self._invoke("cdp", f"cdp_{action}", _mutating=needs_lease, action=action, **params)
 
 
 # ---------------------------------------------------------------------------

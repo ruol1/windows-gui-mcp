@@ -1,4 +1,4 @@
-# Windows GUI MCP User Guide (v2.5.0)
+# Windows GUI MCP User Guide (v2.6.4)
 
 > **English** | [简体中文](USER_GUIDE_zh.md) · Back to [README](../README.md)
 
@@ -122,8 +122,8 @@ Without the extension, the AI can still operate browsers via screen recognition 
 
 **With this optional extension installed, you do not need to close or restart your logged-in Chrome or Edge:**
 - **Read web pages in the background**: list open tabs and read text or links from background tabs even when the browser is minimized or behind other windows.
-- **Click and fill forms silently**: open or close tabs, navigate to URLs, fill inputs, and click buttons in the background without bringing the browser forward or moving your mouse.
-- **Wake sleeping tabs automatically**: if Chrome's Memory Saver put an idle background tab to sleep, the extension reloads it silently in the background before reading it—without switching your active tab or window.
+- **Click, fill forms, and upload files silently**: open or close tabs, navigate to URLs, fill inputs, choose dropdowns or dates, upload local files, and click buttons in the background without bringing the browser forward or moving your mouse.
+- **Wake sleeping or hidden tabs automatically**: if Chrome's Memory Saver put an idle tab to sleep, or if an occluded background tab stops rendering behind another full-screen window, the extension can wake it silently in the background without switching your active window (Chrome may briefly display its built-in debugging bar while awake and removes it automatically once idle or finished).
 - **Easy to turn off**: disabling or removing the extension seamlessly falls back to standard desktop control with no errors.
 
 ### Setup Steps
@@ -157,7 +157,7 @@ All on-screen indicators (top pill, screen edge glow, and click ripples) are vis
 | Pill Style | When It Appears | Moves Mouse / Takes Focus | Duration |
 | :--- | :--- | :---: | :--- |
 | **White dot · `AI Controlling \| <task> \| [Esc] Stop`** | The AI is physically operating your mouse, keyboard, or switching windows | Yes (soft warm-gold edge glow) | Fades ~2 s after a single action; stays visible across multi-step tasks until finished |
-| **Blue dot · `AI working in Chrome \| Hands-free`** | The AI is opening, navigating, clicking, or filling pages in Chrome in the background (shows `Edge` for Edge) | No (no edge glow, mouse stays free) | Smoothly appears and fades out (~4 s total); shown once per continuous workflow without flashing |
+| **Blue dot · `Background · Chrome \| <task> \| Hands-free`** | The AI is opening, navigating, clicking, or filling pages in Chrome in the background (shows `Edge` for Edge) | No (no edge glow, mouse stays free) | Smoothly appears and fades out (~4 s total); shown once per continuous workflow without flashing |
 | **Blue dot · `AI editing Excel / Word / PowerPoint \| Hands-free`** | The AI is editing an **already-open** Office document in the background | No (no edge glow, mouse stays free) | Same 4 s one-time notice (silent edits on closed disk files show no popup) |
 | **Amber dot · `AI Control Off \| [Ctrl+Alt+R] Enable`** | You pressed `Esc`, moved the mouse to take over, or paused via the tray | Stopped | `Esc`/mouse takeover auto-resets after 6 s; manual tray pause stays off until re-enabled |
 | **Green dot · `AI Control On`** | AI control was just re-enabled | Ready | Fades out after ~1.5 s |

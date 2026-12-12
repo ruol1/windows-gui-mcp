@@ -34,7 +34,7 @@ jobs:
       - name: Validate plugin manifest, package metadata & repo hygiene
         shell: pwsh
         run: |
-          python -X utf8 -c "import json, pathlib; d = json.loads(pathlib.Path('plugin.json').read_text('utf-8')); assert d['name'] == 'windows-gui' and d['version'] == '2.5.0'; print('plugin.json OK:', d['version'])"
+          python -X utf8 -c "import json, pathlib; d = json.loads(pathlib.Path('plugin.json').read_text('utf-8')); assert d['name'] == 'windows-gui' and d['version'] == '2.6.4'; print('plugin.json OK:', d['version'])"
           python -X utf8 -m windows_gui_mcp --version
           $bad = git ls-files | Where-Object { $_ -match '\.(exe|log)$' -or $_ -match 'http_token\.txt$' }
           if ($bad) {

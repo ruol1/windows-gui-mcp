@@ -10,7 +10,7 @@
   </p>
   <p>
     <a href="https://github.com/ruol1/windows-gui-mcp/actions/workflows/ci.yml"><img src="https://github.com/ruol1/windows-gui-mcp/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-    <a href="https://github.com/ruol1/windows-gui-mcp/releases"><img src="https://img.shields.io/badge/version-2.5.0-2563EB?style=flat-square" alt="Version 2.5.0" /></a>
+    <a href="https://github.com/ruol1/windows-gui-mcp/releases"><img src="https://img.shields.io/badge/version-2.6.4-2563EB?style=flat-square" alt="Version 2.6.4" /></a>
     <img src="https://img.shields.io/badge/MCP%20Tools-29-059669?style=flat-square" alt="29 MCP Tools" />
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?style=flat-square" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/deps-Python%203.10%2B%20%7C%20Pillow%20%7C%20mcp%3C2-4F46E5?style=flat-square" alt="Minimal Dependencies" />
@@ -30,7 +30,7 @@ All **29 MCP tools** run with **zero GPU, zero OpenCV, zero NumPy, zero Playwrig
 
 ## Why `windows-gui`?
 
-| Dimension | Pure-VLM Computer Use | OmniParser + SoM | Playwright / Browserbase | Raw Desktop Drivers / RPA | **`windows-gui` v2.5 (29 Tools)** |
+| Dimension | Pure-VLM Computer Use | OmniParser + SoM | Playwright / Browserbase | Raw Desktop Drivers / RPA | **`windows-gui` v2.6.4 (29 Tools)** |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Control Scope** | Full desktop (pixel-only) | Full desktop | Browser tabs only | Full desktop (standard integrity) | **Full OS + Native Office COM + Optional Admin UIPI + Win11 Shell + Rich Clipboard + Opt. MV3 Extension / CDP** |
 | **Perception Routing** | 100% raw pixel guessing | Extra GPU YOLO + Caption models | DOM / CDP | UIA tree only (breaks on Qt/Canvas) | **Hybrid Routing**: Opt. MV3 Extension / stdlib CDP → Native Office COM → UIA/`TextPattern` → Warm Dual-Pass OCR → External Zero-Occlusion Ruler & `center` Zoom |
@@ -122,7 +122,9 @@ Run `.\scripts\setup.ps1 -AllClients` (or `-Clients claude,cursor,windsurf,codex
 
 ---
 
-## What's New in v2.4 – v2.5
+## What's New in v2.4 – v2.6.4
+
+- **Occluded Chrome Background Render Wake, SPA Primitives & Strict CSP Fallback (`v2.6.0 – v2.6.4`)**: Added `wake_tab`/`release_wake` powered by a unified per-tab `TabDebuggerManager` (wakes 100% occluded SPA tabs, restores `isTrusted` clicks, unthrottled timers, and background `beforeunload` dismissal with zero focus steal, sliding idle TTL, and instant `end_task` cleanup); full SPA primitives (`wait_for`, `click_text` with top-modal priority, React/Vue `fill`, `select_option`, AntD v3 background-safe `set_date` with `value_unchanged` verification & zero residual popups, silent `set_files`, `snapshot_form`, `<2 s` `PAGE_NAVIGATED` fast-fail, and automatic `chrome.debugger` CSP fallback); plus 3-segment background pills, 7-param slimmed `gui_script` (`gui.cdp`/`gui.set_task`), and heavy-Electron `gui_find` OCR fallback.
 
 - **Multi-Session Desktop Lease & 1-Call Global Overview (`v2.4.0-r1`)**: Read-only tools run concurrently without blocking; mutating calls queue politely on a FIFO per-session Desktop Lease (`DESKTOP_BUSY` on timeout, instant release on `suspend_task`, clean multi-session focus handoff without editor flicker). `gui_list_windows(include_context=True)` returns windows, lease/session state, browser extension/CDP channels, and open Office docs in one call.
 - **External Zero-Occlusion Margin Ruler, Center-Point Zoom & Adaptive `D1/D2` `gui_annotate` (`v2.4.0-r2`)**: Photoshop/Figma-style 4-edge external dark frame (**0 UI pixels covered**, exact 1:1 physical coordinates including negative multi-monitor coordinates), one-call `gui_screenshot(center=[x, y])` (`400×260 @ 2.0×` ~10–30 ms GDI), and true-IoU deduped `gui_annotate` with `D1/D2` dense cluster auto-unclustering.
@@ -171,7 +173,7 @@ Every capability in v2.0 has been stress-tested across a **zero-UIA / zero-text 
 
 ![v2.0 Adversarial Eval & 6-Framework Real Desktop App Matrix](docs/images/eval_matrix.png)
 
-Run the zero-dependency `unittest` regression suite anytime (**14 test groups, 70/70 tests pass in ~22s**, covering strict Antigravity plugin schema & `PLUGIN_DATA` compliance, multi-session Desktop Lease & global overview, external zero-occlusion margin ruler & adaptive `D1/D2` `gui_annotate`, stateful sandboxed `gui_script` + `gui_batch` `on_error`/`$prev`, native Office COM channel + 13-param strict validation, optional MV3 browser extension ASGI bridge & CORS/Token security, one-shot background toast pills, `pyproject.toml`/`uvx` packaging & multi-client `setup.ps1` dry-run/backup/uninstall, `WDA_EXCLUDEFROMCAPTURE` HUD, dual-slot focus return, physical `Esc`/`double_esc`/`mouse_override`, worker `taskkill` recovery, and a built-in mock RFC 6455 CDP server):
+Run the zero-dependency `unittest` regression suite anytime (**18 test groups, 87/87 tests pass**, covering strict Antigravity plugin schema & `PLUGIN_DATA` compliance, multi-session Desktop Lease & global overview, external zero-occlusion margin ruler & adaptive `D1/D2` `gui_annotate`, stateful 7-param sandboxed `gui_script` + `gui_batch` `on_error`/`$prev`, native Office COM channel + 13-param strict validation, optional MV3 browser extension ASGI bridge & CORS/Token security, SPA primitives / AntD v3 background date animation / strict CSP fallback / top-modal `click_text`, `TabDebuggerManager` & occluded-tab `wake_tab`/`release_wake`, 3-segment background toast pills, `pyproject.toml`/`uvx` packaging & multi-client `setup.ps1` dry-run/backup/uninstall, `WDA_EXCLUDEFROMCAPTURE` HUD, dual-slot focus return, physical `Esc`/`double_esc`/`mouse_override`, worker `taskkill` recovery, and a built-in mock RFC 6455 CDP server):
 
 ```powershell
 # Offline unit + integration + worker crash-recovery + mock RFC 6455 CDP tests

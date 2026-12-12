@@ -138,6 +138,12 @@ is_user_an_admin = _bind(shell32, "IsUserAnAdmin", wintypes.BOOL)
 is_iconic = _bind(user32, "IsIconic", wintypes.BOOL, wintypes.HWND)
 is_window = _bind(user32, "IsWindow", wintypes.BOOL, wintypes.HWND)
 is_window_visible = _bind(user32, "IsWindowVisible", wintypes.BOOL, wintypes.HWND)
+is_window_enabled = _bind(user32, "IsWindowEnabled", wintypes.BOOL, wintypes.HWND)
+get_last_active_popup = _bind(user32, "GetLastActivePopup", wintypes.HWND, wintypes.HWND)
+get_dlg_item = _bind(user32, "GetDlgItem", wintypes.HWND, wintypes.HWND, ctypes.c_int)
+find_window_ex = _bind(
+    user32, "FindWindowExW", wintypes.HWND, wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR
+)
 enum_windows = _bind(user32, "EnumWindows", wintypes.BOOL, WNDENUMPROC, wintypes.LPARAM)
 enum_child_windows = _bind(user32, "EnumChildWindows", wintypes.BOOL, wintypes.HWND, WNDENUMPROC, wintypes.LPARAM)
 get_window_text_len = _bind(user32, "GetWindowTextLengthW", ctypes.c_int, wintypes.HWND)
@@ -975,23 +981,55 @@ def chrome_render_bounds(window_id: str) -> list[int] | None:
     return best
 
 
+def _is_same_process_or_owned_popup(owner_hwnd: int, fg_hwnd: int) -> bool:
+    if not fg_hwnd or not owner_hwnd:
+        return False
+    if fg_hwnd == owner_hwnd:
+        return True
+    try:
+        if get_last_active_popup(owner_hwnd) == fg_hwnd:
+            return True
+        if get_window(fg_hwnd, 4) == owner_hwnd:  # GW_OWNER = 4
+            return True
+        owner_pids = _window_pids(owner_hwnd)
+        if owner_pids:
+            fg_pid = wintypes.DWORD()
+            window_thread(fg_hwnd, ctypes.byref(fg_pid))
+            if fg_pid.value and fg_pid.value in owner_pids:
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def force_focus_window(window_id: str) -> bool:
     """
     Robust Win32 foreground activation fallback when Windows ForegroundLockTimeout
-    blocks ordinary focus-window calls. Uses AttachThreadInput + SetForegroundWindow.
+    blocks ordinary focus-window calls. Uses AttachThreadInput + SetForegroundWindow,
+    and automatically targets an active owned modal popup (e.g. #32770 file dialog)
+    when the owner window is modally disabled.
     """
     hwnd = hwnd_from_id(window_id)
     if not is_window(hwnd):
         return False
-    if is_iconic(hwnd):
-        show_window(hwnd, 9)  # SW_RESTORE
-    if foreground_window() == hwnd:
+    focus_target = hwnd
+    try:
+        if not is_window_enabled(hwnd):
+            popup = get_last_active_popup(hwnd)
+            if popup and popup != hwnd and is_window(popup) and is_window_visible(popup):
+                focus_target = int(popup)
+    except Exception:
+        pass
+    if is_iconic(focus_target):
+        show_window(focus_target, 9)  # SW_RESTORE
+    fg_now = foreground_window()
+    if fg_now == focus_target or (focus_target != hwnd and fg_now == hwnd):
         return True
 
     cur_tid = current_thread_id()
     fg_hwnd = foreground_window()
     fg_tid = window_thread(fg_hwnd, None) if fg_hwnd else 0
-    tgt_tid = window_thread(hwnd, None)
+    tgt_tid = window_thread(focus_target, None)
     attached_fg = False
     attached_tgt = False
     try:
@@ -999,9 +1037,9 @@ def force_focus_window(window_id: str) -> bool:
             attached_fg = bool(attach_thread_input(cur_tid, fg_tid, True))
         if tgt_tid and tgt_tid != cur_tid and tgt_tid != fg_tid:
             attached_tgt = bool(attach_thread_input(cur_tid, tgt_tid, True))
-        bring_window_to_top(hwnd)
-        set_foreground_window(hwnd)
-        if foreground_window() != hwnd:
+        bring_window_to_top(focus_target)
+        set_foreground_window(focus_target)
+        if foreground_window() != focus_target:
             # Brief Alt virtual key tap releases Windows ForegroundLockTimeout cleanly
             keybd_event(0x12, 0, 0, 0)       # VK_MENU down
             keybd_event(0x12, 0, 0x0002, 0)  # VK_MENU up
@@ -1010,19 +1048,102 @@ def force_focus_window(window_id: str) -> bool:
                 _wi.mark_ai_input()
             except Exception:
                 pass
-            bring_window_to_top(hwnd)
-            set_foreground_window(hwnd)
+            bring_window_to_top(focus_target)
+            set_foreground_window(focus_target)
     finally:
         if attached_tgt:
             attach_thread_input(cur_tid, tgt_tid, False)
         if attached_fg:
             attach_thread_input(cur_tid, fg_tid, False)
-    return foreground_window() == hwnd
+    fg_after = foreground_window()
+    return fg_after == focus_target or _is_same_process_or_owned_popup(hwnd, fg_after)
 
 
-def require_foreground(window_id):
-    if foreground_window() != hwnd_from_id(window_id):
-        raise ValueError("Focus the selected window before sending physical input.")
+def require_foreground(window_id, *, allow_same_process_popup: bool = False):
+    hwnd = hwnd_from_id(window_id)
+    fg = foreground_window()
+    if fg == hwnd:
+        return
+    if allow_same_process_popup and _is_same_process_or_owned_popup(hwnd, fg):
+        return
+    raise ValueError("Focus the selected window before sending physical input.")
+
+
+def fill_file_dialog_win32(dlg_hwnd: int, text: str, confirm: bool = True) -> dict:
+    """
+    Fill a standard Windows #32770 File Open / Save dialog directly via Win32 control IDs:
+      - Control ID 1148 (ComboBoxEx32 -> ComboBox -> Edit) via WM_SETTEXT (UTF-16LE, zero clipboard touch)
+      - Control ID 1 (IDOK Open/Save button) via BM_CLICK / PostMessage
+    Returns `{"ok": True, "method": "win32_1148", ...}` or `{"ok": False, "error": ...}`.
+    """
+    WM_SETTEXT = 0x000C
+    BM_CLICK = 0x00F5
+    WM_COMMAND = 0x0111
+    SMTO_ABORTIFHUNG = 0x0002
+
+    if not is_window(dlg_hwnd):
+        return {"ok": False, "error": "File dialog handle is no longer valid."}
+
+    # Locate Edit control for filename (standard ID 1148 inside ComboBoxEx32 -> ComboBox -> Edit)
+    edit_hwnd = 0
+    c1148 = get_dlg_item(dlg_hwnd, 1148)
+    if c1148:
+        cls = _hwnd_class(c1148)
+        if cls.casefold() == "edit":
+            edit_hwnd = int(c1148)
+        else:
+            cb = find_window_ex(c1148, 0, "ComboBox", None) or c1148
+            ed = find_window_ex(cb, 0, "Edit", None)
+            if ed:
+                edit_hwnd = int(ed)
+    if not edit_hwnd:
+        # Fallback: scan child windows for an Edit inside ComboBoxEx32 / ComboBox
+        found_edits: list[int] = []
+
+        def _cb(child_hwnd, _lparam):
+            if is_window_visible(child_hwnd) and _hwnd_class(child_hwnd).casefold() == "edit":
+                found_edits.append(int(child_hwnd))
+            return True
+
+        enum_child_windows(dlg_hwnd, WNDENUMPROC(_cb), 0)
+        if found_edits:
+            edit_hwnd = found_edits[-1]
+
+    if not edit_hwnd:
+        return {"ok": False, "error": "Could not locate filename Edit control (ID 1148) inside #32770 dialog."}
+
+    buf = ctypes.create_unicode_buffer(str(text))
+    out = ctypes.c_size_t(0)
+    ok_set = send_message_timeout(
+        edit_hwnd,
+        WM_SETTEXT,
+        0,
+        ctypes.addressof(buf),
+        SMTO_ABORTIFHUNG,
+        2000,
+        ctypes.byref(out),
+    )
+    if not ok_set:
+        return {"ok": False, "error": "WM_SETTEXT failed on filename Edit control."}
+
+    ok_btn = int(get_dlg_item(dlg_hwnd, 1) or 0)
+    clicked_ok = False
+    if confirm:
+        if ok_btn and is_window(ok_btn):
+            post_message(ok_btn, BM_CLICK, 0, 0)
+            clicked_ok = True
+        else:
+            post_message(dlg_hwnd, WM_COMMAND, 1, 0)
+            clicked_ok = True
+
+    return {
+        "ok": True,
+        "method": "win32_1148",
+        "dialog_hwnd": int(dlg_hwnd),
+        "edit_hwnd": edit_hwnd,
+        "ok_button_hwnd": ok_btn,
+        "confirmed": clicked_ok,
+    }
 
 
 def _window_pids(hwnd: int) -> set[int]:

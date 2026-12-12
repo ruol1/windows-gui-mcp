@@ -37,6 +37,18 @@ _CLIENT_STATE: dict[str, Any] = {
 }
 
 
+def compact_tab_url(raw_url: str, max_len: int = 120) -> tuple[str, bool]:
+    """Strip query secrets and cap overly long SPA hash/signed URLs for compact overview payloads."""
+    s = str(raw_url or "")
+    had_query = "?" in s
+    base = s.split("?", 1)[0]
+    truncated = had_query
+    if len(base) > max_len:
+        base = base[:max_len]
+        truncated = True
+    return base, truncated
+
+
 def _sanitize_tabs(raw_tabs: Any) -> list[dict[str, Any]]:
     if not isinstance(raw_tabs, list):
         return []
@@ -45,16 +57,19 @@ def _sanitize_tabs(raw_tabs: Any) -> list[dict[str, Any]]:
         if not isinstance(t, dict):
             continue
         raw_url = str(t.get("url") or "")
-        clean_url = raw_url.split("?", 1)[0][:180]
-        out.append(
-            {
-                "id": str(t.get("id") or ""),
-                "title": str(t.get("title") or "")[:120],
-                "url": clean_url,
-                "active": bool(t.get("active", False)),
-                "window_id": t.get("window_id"),
-            }
-        )
+        clean_url, url_trunc = compact_tab_url(raw_url, max_len=120)
+        entry: dict[str, Any] = {
+            "id": str(t.get("id") or ""),
+            "title": str(t.get("title") or "")[:60],
+            "url": clean_url,
+        }
+        if url_trunc and len(raw_url) > 120:
+            entry["url_truncated"] = True
+        if t.get("active"):
+            entry["active"] = True
+        if t.get("discarded"):
+            entry["discarded"] = True
+        out.append(entry)
     return out
 
 
@@ -214,7 +229,12 @@ def call(
             "ok": False,
             "extension_connected": is_connected(),
             "bridge": "extension",
-            "error": f"Browser extension timed out after {timeout_s:.1f}s during '{action}'.",
+            "error_code": "EXTENSION_TIMEOUT",
+            "error": (
+                f"Browser extension timed out after {timeout_s:.1f}s during '{action}'. "
+                "If a native Chrome dialog ('Leave site?' / alert / confirm) is blocking the tab, "
+                "call gui_browser_cdp(action='dismiss_dialog', accept=True) or retry navigate with force=True."
+            ),
         }
 
     res = dict(box["result"])

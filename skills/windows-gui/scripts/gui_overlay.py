@@ -654,6 +654,7 @@ def render_pill_image(
     font_main = _get_font(int(round(13.5 * sc * ss)), bold=True)
     font_sub = _get_font(int(round(12.5 * sc * ss)), bold=False)
     font_key = _get_mono_font(int(round(11 * sc * ss)))
+    font_badge = _get_font(int(round(11.0 * sc * ss)), bold=False)
 
     # Codex-inspired matte obsidian surface with crisp pre-blended elements (no alpha punch-through!)
     bg_rgba = (20, 20, 23, 236)
@@ -665,9 +666,13 @@ def render_pill_image(
     key_bg = (39, 39, 45, 244)
     key_rim = (76, 76, 86, 245)
     key_fg = (234, 234, 240, 250)
+    badge_bg = (18, 44, 58, 242)
+    badge_rim = (46, 128, 168, 238)
+    badge_fg = (125, 211, 252, 255)
 
     primary_txt = "AI 控制中" if is_zh else "AI Controlling"
     secondary_txt = ""
+    badge_txt = ""
     keycap_txt = ""
     suffix_txt = ""
 
@@ -683,23 +688,52 @@ def render_pill_image(
         dot_halo = (24, 68, 54, 240)
     elif state == "bg_toast":
         raw_lbl = (action_text or "").strip()
-        if "|" in raw_lbl:
-            kind_tag, app_tag = raw_lbl.split("|", 1)
-            kind_tag = kind_tag.strip().lower()
-            app_tag = app_tag.strip() or "Browser"
+        parts = raw_lbl.split("|") if "|" in raw_lbl else []
+        if len(parts) >= 2:
+            kind_tag = parts[0].strip().lower()
+            app_tag = parts[1].strip() or "Browser"
+            detail_tag = parts[2].strip() if len(parts) >= 3 else ""
         else:
-            kind_tag, app_tag = "browser", raw_lbl or "Chrome"
-        if kind_tag == "office":
-            primary_txt = f"AI 正在后台编辑 {app_tag}" if is_zh else f"AI editing {app_tag}"
+            kind_tag, app_tag, detail_tag = "browser", raw_lbl or "Chrome", ""
+        if detail_tag:
+            if len(detail_tag) > 18:
+                detail_tag = detail_tag[:17] + "…"
+            if kind_tag == "office":
+                primary_txt = f"后台编辑中 · {app_tag}" if is_zh else f"Background · {app_tag}"
+            else:
+                primary_txt = f"后台运行中 · {app_tag}" if is_zh else f"Background · {app_tag}"
+            secondary_txt = detail_tag
         else:
-            primary_txt = f"AI 正在后台操作 {app_tag}" if is_zh else f"AI working in {app_tag}"
-        secondary_txt = "不影响当前使用" if is_zh else "Hands-free"
+            if kind_tag == "office":
+                primary_txt = f"AI 正在后台编辑 {app_tag}" if is_zh else f"AI editing {app_tag}"
+            else:
+                primary_txt = f"AI 正在后台操作 {app_tag}" if is_zh else f"AI working in {app_tag}"
+            secondary_txt = ""
+        badge_txt = "不影响当前使用" if is_zh else "Hands-free"
         dot_core = (56, 189, 248, 255)
         dot_halo = (18, 66, 90, 240)
+    elif state == "thinking":
+        short = (action_text or "").strip() or ("模型思考中…" if is_zh else "Thinking…")
+        if len(short) > 30:
+            short = short[:29] + "…"
+        secondary_txt = short
+        pulse = 0.50 + 0.50 * math.sin(pulse_phase)
+        # Calm cool-slate/indigo breathing dot while waiting for LLM next turn
+        r_c = int(round(138 + 26 * pulse))
+        g_c = int(round(166 + 26 * pulse))
+        b_c = int(round(226 + 24 * pulse))
+        dot_core = (r_c, g_c, min(255, b_c), 255)
+        dot_halo = (36, 44, 68, 238)
+        if cancel_mode == "double_esc":
+            keycap_txt = "Esc ×2"
+            suffix_txt = "停止" if is_zh else "Stop"
+        elif cancel_mode == "esc":
+            keycap_txt = "Esc"
+            suffix_txt = "停止" if is_zh else "Stop"
     else:
-        short = (action_text or "").strip()
-        if len(short) > 22:
-            short = short[:21] + "…"
+        short = (action_text or "").strip() or ("桌面自动化任务" if is_zh else "Desktop Task")
+        if len(short) > 30:
+            short = short[:29] + "…"
         secondary_txt = short
         pulse = 0.50 + 0.50 * math.sin(pulse_phase)
         # Subtle breathing luminous pearl/warm-gold dot (pre-blended halo over obsidian)
@@ -725,6 +759,7 @@ def render_pill_image(
 
     pw_t, ph_t, py_off = _measure(primary_txt, font_main)
     sw_t, sh_t, sy_off = _measure(secondary_txt, font_sub)
+    bw_t, bh_t, by_off = _measure(badge_txt, font_badge)
     kw_t, kh_t, ky_off = _measure(keycap_txt, font_key)
     fw_t, fh_t, fy_off = _measure(suffix_txt, font_sub)
 
@@ -735,10 +770,15 @@ def render_pill_image(
     key_px = int(round(7 * sc * ss))
     key_h = max(kh_t + int(round(7 * sc * ss)), int(round(20 * sc * ss)))
     key_w = (kw_t + key_px * 2) if keycap_txt else 0
+    badge_px = int(round(9 * sc * ss))
+    badge_h = max(bh_t + int(round(8 * sc * ss)), int(round(21 * sc * ss)))
+    badge_w = (bw_t + badge_px * 2) if badge_txt else 0
 
     content_w = dot_r * 2 + gap_sm + pw_t
     if secondary_txt:
         content_w += gap_md + 2 + gap_md + sw_t
+    if badge_txt:
+        content_w += gap_md + 2 + gap_md + badge_w
     if keycap_txt or suffix_txt:
         content_w += gap_md + 2 + gap_md
         if keycap_txt:
@@ -747,7 +787,7 @@ def render_pill_image(
             content_w += (int(round(6 * sc * ss)) if keycap_txt else 0) + fw_t
 
     pill_w = content_w + pad_x * 2
-    pill_h = max(int(round(36 * sc * ss)), max(ph_t, key_h) + int(round(14 * sc * ss)))
+    pill_h = max(int(round(36 * sc * ss)), max(ph_t, key_h, badge_h) + int(round(14 * sc * ss)))
 
     # Soft ambient drop shadow padding around pill
     sh_pad_x = int(round(14 * sc * ss))
@@ -807,6 +847,23 @@ def render_pill_image(
         cur_x += 2 + gap_md
         d.text((cur_x, cy - sh_t // 2 - sy_off), secondary_txt, font=font_sub, fill=sub_fg)
         cur_x += sw_t
+
+    # Optional tinted status badge chip (e.g. "不影响当前使用" / "Hands-free" in bg_toast)
+    if badge_txt:
+        cur_x += gap_md
+        d.line([(cur_x, cy - div_h // 2), (cur_x, cy + div_h // 2)], fill=div_rgba, width=max(1, ss))
+        cur_x += 2 + gap_md
+        by1 = cy - badge_h // 2
+        by2 = by1 + badge_h
+        d.rounded_rectangle(
+            [cur_x, by1, cur_x + badge_w, by2],
+            radius=badge_h // 2,
+            fill=badge_bg,
+            outline=badge_rim,
+            width=max(1, int(round(0.9 * sc * ss))),
+        )
+        d.text((cur_x + badge_px, cy - bh_t // 2 - by_off), badge_txt, font=font_badge, fill=badge_fg)
+        cur_x += badge_w
 
     # Optional sculpted keycap + suffix
     if keycap_txt or suffix_txt:
@@ -1015,6 +1072,9 @@ class SafetyOverlayManager:
         self._hooks_armed: bool = False
         self._gap_listener_armed: bool = False
         self._hud_visible: bool = False
+        self._border_visible: bool = False
+        self.thinking_delay_s: float = max(0.3, min(10.0, float(os.getenv("WINDOWS_GUI_THINKING_DELAY_S", "1.5") or 1.5)))
+        self.border_idle_fade_s: float = max(1.0, min(60.0, float(os.getenv("WINDOWS_GUI_BORDER_IDLE_FADE_S", "9.0") or 9.0)))
         self._last_pill_sig: tuple[Any, ...] | None = None
         self._pulse_phase: float = 0.0
         self._ripple_queue: deque[tuple[int, int, tuple[int, int, int]]] = deque(maxlen=12)
@@ -1136,6 +1196,7 @@ class SafetyOverlayManager:
         return {
             "session_id": sid,
             "task_label": "",
+            "status_text": "",
             "task_had_activity": False,
             "app_caption": "",
             "session_active": False,
@@ -1144,6 +1205,7 @@ class SafetyOverlayManager:
             "task_suspended": False,
             "handoff_mode": "external",
             "last_task_touch_mono": 0.0,
+            "last_foreground_op_ts": 0.0,
             "origin_hwnd": 0,
             "initial_origin": None,
             "current_origin": None,
@@ -1208,6 +1270,8 @@ class SafetyOverlayManager:
         rec["task_pids"].clear()
         rec["suppress_restore"] = False
         rec["app_caption"] = ""
+        rec["status_text"] = ""
+        rec["last_foreground_op_ts"] = 0.0
         rec["last_activity_ts"] = 0.0
         if not keep_task_label:
             rec["task_label"] = ""
@@ -1478,6 +1542,51 @@ class SafetyOverlayManager:
             self._last_pill_sig = None
         self._notify_ui()
         return self.status(session_id=session_id)
+
+    def set_status(self, status_text: str | None, *, session_id: str | None = None) -> dict[str, Any]:
+        """Set or clear live dynamic sub-status text on the floating HUD pill (e.g. from gui.status(...) inside gui_script)."""
+        cleaned = (status_text or "").strip()
+        if len(cleaned) > 28:
+            cleaned = cleaned[:27] + "…"
+        with self._lock:
+            sid = self._resolve_target_session_id_locked(session_id)
+            rec = self._get_session_locked(sid, create=bool(cleaned))
+            if rec is not None:
+                rec["status_text"] = cleaned
+                if cleaned:
+                    now = time.monotonic()
+                    rec["last_activity_ts"] = now
+                    if rec["session_active"]:
+                        rec["session_last_touch"] = now
+                    if self._lease_holder == sid:
+                        self._last_activity_ts = now
+            self._last_pill_sig = None
+        self._notify_ui()
+        return self.status(session_id=session_id)
+
+    @staticmethod
+    def _clean_action_fallback(raw_action: str | None, is_zh: bool = True) -> str:
+        s = (raw_action or "").strip()
+        if not s:
+            return "桌面自动化任务" if is_zh else "Desktop Task"
+        if s.startswith("script:"):
+            s = s[len("script:") :].strip()
+        low = s.lower()
+        mapping_zh = {
+            "mouse_click": "点击桌面",
+            "click": "点击控件",
+            "press": "发送按键",
+            "input": "输入文本",
+            "smart_input": "输入文本",
+            "drag": "拖拽操作",
+            "scroll": "滚动窗口",
+            "focus": "切换窗口",
+            "launch": "启动应用",
+            "handle_file_dialog": "选择文件",
+        }
+        if is_zh and low in mapping_zh:
+            return mapping_zh[low]
+        return s[:24]
 
     def current_task(self, session_id: str | None = None) -> str | None:
         with self._lock:
@@ -2292,6 +2401,7 @@ class SafetyOverlayManager:
             rec["task_suspended"] = False
             rec["session_last_touch"] = now
             rec["last_task_touch_mono"] = now
+            rec["last_foreground_op_ts"] = now
             rec["last_activity_ts"] = now
             self._lease_last_touch_mono = now
             self._last_activity_ts = now
@@ -2724,6 +2834,22 @@ class SafetyOverlayManager:
                     or r["task_label"]
                 )
             ]
+            is_thinking = False
+            border_active = False
+            if rec is not None:
+                sess_on = bool(rec["session_active"] and not rec["task_suspended"])
+                last_a = float(rec.get("last_activity_ts") or self._last_activity_ts or 0.0)
+                last_fg = float(rec.get("last_foreground_op_ts") or 0.0)
+                is_thinking = bool(sess_on and self._active_ops == 0 and last_a > 0.0 and (now - last_a) >= self.thinking_delay_s)
+                border_downgraded = bool(
+                    sess_on
+                    and self._active_mutating_ops == 0
+                    and (
+                        (last_fg > 0.0 and (now - last_fg) >= self.border_idle_fade_s)
+                        or (last_fg <= 0.0 and last_a > 0.0 and (now - last_a) >= self.border_idle_fade_s)
+                    )
+                )
+                border_active = bool(self.border_enabled and (self._active_ops > 0 or sess_on) and not self._paused and not border_downgraded)
             return {
                 "ok": True,
                 "paused": self._paused,
@@ -2737,6 +2863,8 @@ class SafetyOverlayManager:
                 "big_task_active": bool(rec["big_task_active"]) if rec is not None else False,
                 "task_suspended": bool(rec["task_suspended"]) if rec is not None else False,
                 "handoff_mode": rec["handoff_mode"] if rec is not None else "external",
+                "thinking": is_thinking,
+                "border_active": border_active,
                 "session_watchdog_s": self.session_watchdog_s,
                 "orphan_listener_timeout_s": self.orphan_listener_timeout_s,
                 "lease_wait_ms": self.lease_wait_ms,
@@ -2745,6 +2873,7 @@ class SafetyOverlayManager:
                 "sessions": sessions_summary,
                 "task": (rec["task_label"] or rec["app_caption"] or None) if rec is not None else None,
                 "task_explicit": (rec["task_label"] or None) if rec is not None else None,
+                "status_text": (rec["status_text"] or None) if rec is not None else None,
                 "current_action": self._current_action or None,
                 "initial_origin": self._compact_profile(rec["initial_origin"]) if rec is not None else None,
                 "current_origin": self._compact_profile(rec["current_origin"]) if rec is not None else None,
@@ -3011,6 +3140,10 @@ class SafetyOverlayManager:
         with self._lock:
             self._acquire_lease_locked(sid, wait_ms=lease_wait_ms, task_hint=task or app_hint or label)
             now = time.monotonic()
+            # Foreground takeover supersedes any lingering background-channel toast
+            self._bg_toast_until = 0.0
+            self._bg_toast_start = 0.0
+            self._bg_toast_label = ""
             rec = self._get_session_locked(sid, create=True)
             assert rec is not None
             was_suspended = rec["big_task_active"] and rec["task_suspended"]
@@ -3047,6 +3180,7 @@ class SafetyOverlayManager:
                         rec["task_label"] = ""
                         rec["task_had_activity"] = False
                     rec["app_caption"] = ""
+                    rec["status_text"] = ""
                     if self._idle_restore_timer is not None:
                         try:
                             self._idle_restore_timer.cancel()
@@ -3116,6 +3250,7 @@ class SafetyOverlayManager:
             self._resumed_banner_until = 0.0
             self._last_activity_ts = now
             rec["last_activity_ts"] = now
+            rec["last_foreground_op_ts"] = now
             self._lease_last_touch_mono = now
             self._last_pill_sig = None
             if snapshot_dirty:
@@ -3140,6 +3275,7 @@ class SafetyOverlayManager:
                 if rec is not None and not rec["task_suspended"]:
                     self._last_activity_ts = now_end
                     rec["last_activity_ts"] = now_end
+                    rec["last_foreground_op_ts"] = now_end
                 if rec is not None and rec["session_active"]:
                     rec["session_last_touch"] = now_end
                 if rec is not None and rec["big_task_active"]:
@@ -3217,6 +3353,7 @@ class SafetyOverlayManager:
         app_name: str,
         *,
         kind: str = "browser",
+        detail: str | None = None,
         fade_in_ms: int = 250,
         hold_ms: int = 3250,
         fade_out_ms: int = 800,
@@ -3233,6 +3370,7 @@ class SafetyOverlayManager:
         """
         app_clean = (app_name or "").strip() or ("Office" if kind == "office" else "Chrome")
         kind_clean = "office" if str(kind or "").strip().lower() == "office" else "browser"
+        detail_clean = (detail or "").strip()[:28]
         key = f"{kind_clean}:{app_clean.casefold()}"
         now = time.monotonic()
         with self._lock:
@@ -3268,7 +3406,7 @@ class SafetyOverlayManager:
             else:
                 hold_s = max(0.3, min(10.0, float(hold_ms) / 1000.0))
                 dur_s = fi_s + hold_s + fo_s
-            self._bg_toast_label = f"{kind_clean}|{app_clean}"
+            self._bg_toast_label = f"{kind_clean}|{app_clean}|{detail_clean}" if detail_clean else f"{kind_clean}|{app_clean}"
             self._bg_toast_start = now
             self._bg_toast_fade_in_s = fi_s
             self._bg_toast_fade_out_s = fo_s
@@ -3311,6 +3449,9 @@ class SafetyOverlayManager:
             self._preview_label = eff_label
             self._arm_ts = now
             self._resumed_banner_until = 0.0
+            self._bg_toast_until = 0.0
+            self._bg_toast_start = 0.0
+            self._bg_toast_label = ""
             self._preview_until = now + (dur / 1000.0)
             self._last_activity_ts = now
             self._last_pill_sig = None
@@ -3590,15 +3731,48 @@ class SafetyOverlayManager:
                 self._fade_caption = ""
                 self._fade_out_until = 0.0
 
-            # Macro-level calm pill subtitle priority: preview > fade > active lease holder task/app > ""
+            # Macro-level calm pill subtitle priority: preview > fade > active lease holder task/app > zero-blank fallback
+            ui_lang_hint = detect_ui_lang()
+            is_zh_hint = ui_lang_hint == "zh"
+            last_fg_ts = float(holder_rec.get("last_foreground_op_ts") or 0.0) if holder_rec is not None else 0.0
+            dyn_status = str(holder_rec.get("status_text") or "").strip() if holder_rec is not None else ""
+            is_thinking = bool(
+                (not paused)
+                and session_active
+                and active_ops == 0
+                and (not in_preview)
+                and (not in_fade_out)
+                and last_act > 0.0
+                and (now - last_act) >= self.thinking_delay_s
+            )
+            border_idle_downgraded = bool(
+                session_active
+                and mutating_ops == 0
+                and (not in_preview)
+                and (
+                    (last_fg_ts > 0.0 and (now - last_fg_ts) >= self.border_idle_fade_s)
+                    or (last_fg_ts <= 0.0 and last_act > 0.0 and (now - last_act) >= self.border_idle_fade_s)
+                )
+            )
             if in_preview:
                 macro_caption = self._preview_label
             elif in_fade_out:
                 macro_caption = self._fade_caption
             elif holder_rec is not None and not holder_suspended:
-                macro_caption = holder_rec["task_label"] or holder_rec["app_caption"] or ""
+                base_cap = (
+                    holder_rec["task_label"]
+                    or holder_rec["app_caption"]
+                    or self._clean_action_fallback(self._current_action, is_zh=is_zh_hint)
+                )
+                if is_thinking:
+                    think_txt = "模型思考中…" if is_zh_hint else "Thinking…"
+                    macro_caption = f"{base_cap[:14]} · {think_txt}" if base_cap else think_txt
+                elif dyn_status and dyn_status != base_cap:
+                    macro_caption = f"{base_cap[:14]} · {dyn_status[:14]}" if base_cap else dyn_status
+                else:
+                    macro_caption = base_cap
             else:
-                macro_caption = ""
+                macro_caption = self._clean_action_fallback(self._current_action, is_zh=is_zh_hint)
 
             hud_on = self.hud_enabled
             border_on = self.border_enabled
@@ -3660,16 +3834,16 @@ class SafetyOverlayManager:
             elif show_resumed_banner:
                 pill_state = "resumed"
             elif (not paused) and show_active:
-                pill_state = "active"
+                pill_state = "thinking" if is_thinking else "active"
             elif show_bg_toast:
                 pill_state = "bg_toast"
                 pill_label = bg_toast_label
 
         if pill_state is not None:
             mx, my, mw, mh, sc = self._get_primary_monitor_rect()
-            if pill_state == "active":
+            if pill_state in ("active", "thinking"):
                 # Slightly calmer breathing cadence during between-turn LLM thinking pauses
-                step_phase = 0.18 if active_ops > 0 else 0.10
+                step_phase = 0.18 if (active_ops > 0 and pill_state == "active") else 0.09
                 self._pulse_phase = (self._pulse_phase + step_phase) % (2.0 * math.pi)
                 # Quantize pulse into 8 discrete buckets to minimize bitmap rebuilds
                 pulse_bucket = int(round(4.0 + 4.0 * math.sin(self._pulse_phase)))
@@ -3709,7 +3883,8 @@ class SafetyOverlayManager:
                     alpha = int(max(0, min(255, (rem_s / 0.40) * 255)))
 
             ui_lang = detect_ui_lang()
-            sig = (pill_state, pill_label, cancel_mode, pulse_bucket, alpha, dy_offset, mx, my, mw, mh, ui_lang)
+            want_border = bool(border_on and pill_state != "bg_toast" and not border_idle_downgraded and len(self._border_hwnds) == 4)
+            sig = (pill_state, pill_label, cancel_mode, pulse_bucket, alpha, dy_offset, want_border, mx, my, mw, mh, ui_lang)
             if sig != self._last_pill_sig and self._pill_hwnd:
                 bmp_key = (pill_state, pill_label, cancel_mode, pulse_bucket, round(sc, 3), ui_lang)
                 if bmp_key == self._cached_pill_key and self._cached_pill_img is not None:
@@ -3731,8 +3906,9 @@ class SafetyOverlayManager:
                 _apply_layered_rgba(self._pill_hwnd, pill_img, px, py, global_alpha=alpha)
                 self._show_topmost_noactivate(self._pill_hwnd)
 
-                # Update 4 soft inward-diffused edge aura strips (omitted for calm background toast)
-                if border_on and pill_state != "bg_toast" and len(self._border_hwnds) == 4:
+                # Update 4 soft inward-diffused edge aura strips (omitted for calm background toast
+                # and automatically faded out during keep_session idle/background-only turns >= border_idle_fade_s)
+                if want_border:
                     glow_w = max(8, int(round(10 * sc)))
                     if pill_state == "paused":
                         bcol = (245, 158, 11, 120)
@@ -3751,10 +3927,12 @@ class SafetyOverlayManager:
                         strip = render_border_strip(bw, bht, bcol, edge=ename)
                         _apply_layered_rgba(bh, strip, bx, by, global_alpha=alpha)
                         self._show_topmost_noactivate(bh)
+                    self._border_visible = True
                 else:
                     for bh in self._border_hwnds:
                         if bh:
                             user32.ShowWindow(bh, SW_HIDE)
+                    self._border_visible = False
 
                 self._hud_visible = True
                 self._last_pill_sig = sig
@@ -3886,6 +4064,10 @@ def is_restore_focus() -> bool:
 
 def set_task(task: str | None, *, session_id: str | None = None) -> dict[str, Any]:
     return _MANAGER.set_task(task, session_id=session_id)
+
+
+def set_status(status_text: str | None, *, session_id: str | None = None) -> dict[str, Any]:
+    return _MANAGER.set_status(status_text, session_id=session_id)
 
 
 def start_task(
@@ -4056,6 +4238,7 @@ def notify_background_action(
     app_name: str,
     *,
     kind: str = "browser",
+    detail: str | None = None,
     fade_in_ms: int = 250,
     hold_ms: int = 3250,
     fade_out_ms: int = 800,
@@ -4066,6 +4249,7 @@ def notify_background_action(
     return _MANAGER.notify_background_action(
         app_name,
         kind=kind,
+        detail=detail,
         fade_in_ms=fade_in_ms,
         hold_ms=hold_ms,
         fade_out_ms=fade_out_ms,

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "windows-gui-mcp"
-version = "2.5.0"
+version = "2.6.4"
 description = "Hybrid Windows desktop automation MCP server (29 tools): UIA, warm WinRT OCR, zero-occlusion external rulers, sandboxed gui_script, native Office COM, optional Chrome/Edge bridge."
 readme = "README.md"
 license = { text = "MIT" }

@@ -10,7 +10,7 @@
   </p>
   <p>
     <a href="https://github.com/ruol1/windows-gui-mcp/actions/workflows/ci.yml"><img src="https://github.com/ruol1/windows-gui-mcp/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-    <a href="https://github.com/ruol1/windows-gui-mcp/releases"><img src="https://img.shields.io/badge/version-2.5.0-2563EB?style=flat-square" alt="版本 2.5.0" /></a>
+    <a href="https://github.com/ruol1/windows-gui-mcp/releases"><img src="https://img.shields.io/badge/version-2.6.4-2563EB?style=flat-square" alt="版本 2.6.4" /></a>
     <img src="https://img.shields.io/badge/MCP%20Tools-29-059669?style=flat-square" alt="29 个 MCP 工具" />
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?style=flat-square" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/deps-Python%203.10%2B%20%7C%20Pillow%20%7C%20mcp%3C2-4F46E5?style=flat-square" alt="极简依赖" />
@@ -30,7 +30,7 @@
 
 ## 与现有主流方案的核心差异
 
-| 对比维度 | 纯视觉 Computer Use | OmniParser + SoM | Playwright / Browserbase | 原始桌面驱动 / 传统 RPA | **`windows-gui` v2.5（29 工具）** |
+| 对比维度 | 纯视觉 Computer Use | OmniParser + SoM | Playwright / Browserbase | 原始桌面驱动 / 传统 RPA | **`windows-gui` v2.6.4（29 工具）** |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **控制边界** | 全桌面（纯像素盲点） | 全桌面 | **仅限浏览器内部** | 全桌面（普通权限） | **全桌面 + 原生 Office COM + 可选管理员 UIPI + Win11 壳层/OS + 富剪贴板 + 可选 MV3 扩展 / CDP** |
 | **感知与定位路由** | 100% 原始像素猜坐标 | 额外 GPU YOLO + Caption 模型 | 原生 DOM / CDP | 仅 UIA 树（微信 4.x / Canvas 失效） | **混合路由**：可选 MV3 扩展 / stdlib CDP → 原生 Office COM → UIA/`TextPattern` → 常驻双通道 OCR → 外置零遮挡标尺与中心点放大 |
@@ -122,7 +122,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -StdioOnly
 
 ---
 
-## v2.4 – v2.5 核心升级亮点
+## v2.4 – v2.6.4 核心升级亮点
+
+- **被遮挡 Chrome 纯后台渲染唤醒、复杂 SPA 表单原语与严格 CSP 无感回退（`v2.6.0 – v2.6.4`）**：扩展侧引入统一 per-tab `TabDebuggerManager` 与 `wake_tab` / `release_wake`，纯后台绕过 Windows 遮挡休眠（零抢焦点、零占桌面租约、滑动 TTL + `end_task` 自动清横幅），唤醒空白 SPA 详情页并恢复 `isTrusted` 可信点击、不节流定时器与后台 `beforeunload` 关弹窗；内置完整 SPA 原语（`wait_for`、顶层弹窗优先 `click_text`、React/Vue `fill`、`select_option`、后台防假阳性且零残留的 AntD v3 `set_date`、无感传文件 `set_files`、`snapshot_form`、跳页 `<2 s` 快失败及严格 CSP 自动 debugger 回退）；同步升级三段式后台胶囊、`gui_script` 7 参数瘦身与重型 Electron 剪枝/OCR 兜底。
 
 - **多会话防抢鼠标租约锁 + 开局全局态势总览（`v2.4.0-r1`）**：只读工具并发不阻塞，写操作按 `session_id` FIFO 礼让排队（超时返回 `DESKTOP_BUSY`，`suspend_task` 立即让出租约，多会话交棒零闪屏）；`gui_list_windows(include_context=True)` 一枪返回窗口、租约、焦点会话、浏览器扩展/CDP 与已开 Office 文档总览。
 - **外置相框式零遮挡标尺 + 中心点高清放大 + 自适应 `D1/D2` `gui_annotate`（`v2.4.0-r2`）**：4 边外置深色坐标框对原画面 **0 像素遮挡**（支持负坐标副屏），`gui_screenshot(center=[x, y])` 一键 `400×260 @ 2.0×` 局部高清放大（~10–30 ms GDI）；`gui_annotate` 支持真 IoU 去重、2px 四角 L 框、无遮挡外置编号与密集图标区 `D1/D2` 放大自解簇。
@@ -171,7 +173,7 @@ v2.0 已通过**零 UIA / 零文字 / 禁用粘贴 HTML5 `<canvas>` 地狱压测
 
 ![v2.0 实战压测与六类异构桌面栈验收矩阵](docs/images/eval_matrix.png)
 
-随时可运行零外部测试依赖的自动化回归套件（**14 组 70/70 测试约 22 秒全绿**，覆盖 Antigravity 插件 Schema 与 `PLUGIN_DATA` 合规、多会话桌面租约与开局态势总览、外置零遮挡标尺与自适应 `D1/D2` `gui_annotate`、有状态沙箱 `gui_script` 与 `gui_batch` `on_error`/`$prev`、原生 Office 后台 COM 与 13 参数强校验、可选 MV3 浏览器扩展 ASGI 鉴权/CORS/轮询回落、后台一次性轻提示胶囊、`pyproject.toml`/`uvx` 与多客户端 `setup.ps1` 干跑/备份/卸载、`WDA_EXCLUDEFROMCAPTURE` HUD、双槽焦点归还、硬件 `Esc`/甩鼠急停、Worker 强杀自愈及内置 Mock RFC 6455 CDP 服务器）：
+随时可运行零外部测试依赖的自动化回归套件（**18 组 87/87 测试全绿**，覆盖 Antigravity 插件 Schema 与 `PLUGIN_DATA` 合规、多会话桌面租约与开局态势总览、外置零遮挡标尺与自适应 `D1/D2` `gui_annotate`、7 参数有状态沙箱 `gui_script` 与 `gui_batch` `on_error`/`$prev`、原生 Office 后台 COM 与 13 参数强校验、可选 MV3 浏览器扩展 ASGI 鉴权/CORS/轮询回落、SPA 表单与 AntD v3 后台动画/严格 CSP 自动回退/顶层弹窗优先、`TabDebuggerManager` 与被遮挡标签 `wake_tab`/`release_wake`、三段式后台胶囊、`pyproject.toml`/`uvx` 与多客户端 `setup.ps1` 干跑/备份/卸载、`WDA_EXCLUDEFROMCAPTURE` HUD、双槽焦点归还、硬件 `Esc`/甩鼠急停、Worker 强杀自愈及内置 Mock RFC 6455 CDP 服务器）：
 
 ```powershell
 # 离线单元测试 + 集成测试 + Worker 强杀自愈 + Mock RFC 6455 CDP 验证

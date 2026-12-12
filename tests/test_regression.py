@@ -813,7 +813,7 @@ class TestGroup7SafetyOverlay(unittest.TestCase):
         self.assertEqual(press_res["error_code"], "USER_CANCELLED_ESC")
         self.assertTrue(press_res["do_not_retry"])
 
-        batch_res = mcp_server.gui_batch(steps=[{"action": "wait", "ms": 100}])
+        batch_res = mcp_server.gui_batch(steps=[{"action": "wait", "ms": 100}], task="测试暂停拦截")
         batch_obj = json.loads(batch_res[0].text)
         self.assertFalse(batch_obj["ok"])
         self.assertEqual(batch_obj["error_code"], "USER_CANCELLED_ESC")
@@ -872,11 +872,12 @@ class TestGroup7SafetyOverlay(unittest.TestCase):
             t1 = time.perf_counter()
             threading.Thread(target=cancel_batch, daemon=True).start()
             bres = mcp_server.gui_batch(
+                task="测试Esc中断",
                 steps=[
                     {"action": "wait", "ms": 30},
                     {"action": "wait", "ms": 4000},
                     {"action": "wait", "ms": 4000},
-                ]
+                ],
             )
             dt_batch = (time.perf_counter() - t1) * 1000.0
             bobj = json.loads(bres[0].text)
@@ -1069,7 +1070,8 @@ class TestGroup8V22UXUpgrades(unittest.TestCase):
             mock.patch.object(gui_overlay.user32, "GetForegroundWindow", side_effect=lambda: fg_state["hwnd"]), \
             mock.patch.object(gui_overlay.user32, "IsWindow", return_value=1), \
             mock.patch.object(gui_overlay.user32, "IsWindowVisible", return_value=1), \
-            mock.patch.object(gui_overlay.user32, "IsIconic", return_value=0):
+            mock.patch.object(gui_overlay.user32, "IsIconic", return_value=0), \
+            mock.patch.object(win32_input, "ms_since_last_real_user_input", return_value=None):
 
             # Turn 1: keep_session=True keeps pill/hook alive & holds focus across thinking gap (> idle_hide_ms)
             r1 = mcp_server.gui_batch(
@@ -1095,6 +1097,7 @@ class TestGroup8V22UXUpgrades(unittest.TestCase):
 
             # Turn 2 (final): end_task=True closes session immediately, restores focus ONCE to original 55555, fades HUD
             r2 = mcp_server.gui_batch(
+                task="连续多轮测试",
                 end_task=True,
                 steps=[{"action": "wait", "ms": 20}],
             )
@@ -1248,7 +1251,8 @@ class TestGroup8V22UXUpgrades(unittest.TestCase):
         with mock.patch.object(gui_overlay.user32, "GetForegroundWindow", side_effect=lambda: fg_state["hwnd"]), \
             mock.patch.object(gui_overlay.user32, "IsWindow", return_value=1), \
             mock.patch.object(gui_overlay.user32, "IsWindowVisible", return_value=1), \
-            mock.patch.object(gui_overlay.user32, "IsIconic", return_value=0):
+            mock.patch.object(gui_overlay.user32, "IsIconic", return_value=0), \
+            mock.patch.object(win32_input, "ms_since_last_real_user_input", return_value=None):
 
             # 1. Normal mutating operation -> target app becomes foreground -> idle grace restores original HWND
             with gui_overlay.operation("test_op", mutating=True, show_hud=False):
@@ -1543,6 +1547,7 @@ class TestGroup9V23FocusReturnAndOptimizations(unittest.TestCase):
             # AI resumes final step & ends big task (now=62000, >800ms since user's 60000 click) -> restores 88888!
             tick_state["now"] = 62000
             r2 = mcp_server.gui_batch(
+                task="结束校准任务",
                 end_task=True,
                 steps=[{"action": "wait", "ms": 15}],
             )
@@ -1740,6 +1745,7 @@ class TestGroup9V23FocusReturnAndOptimizations(unittest.TestCase):
 
             # Auto screenshot_scope should infer w-42424 from ocr_click/wait_ocr_click!
             r_auto = mcp_server.gui_batch(
+                task="截图自动裁剪测试",
                 steps=[
                     {"action": "ocr_click", "query": "保存设置", "offset_x": 10, "offset_y": -5},
                     {"action": "wait_ocr_click", "query": "开始测试", "timeout_ms": 5000},
@@ -1761,6 +1767,7 @@ class TestGroup9V23FocusReturnAndOptimizations(unittest.TestCase):
 
             # screenshot_scope="screen" must force full-screen capture
             r_scr = mcp_server.gui_batch(
+                task="全屏截图测试",
                 steps=[{"action": "ocr_click", "query": "继续"}],
                 screenshot_after=True,
                 screenshot_scope="screen",
@@ -2683,6 +2690,7 @@ class TestGroup12V24R3StatefulScriptAndBatchTolerance(unittest.TestCase):
         r1 = self._parse_mcp_json(
             mcp_server.gui_script(
                 code='count = 5\nitems = ["alpha", "beta"]\nprint("hello from turn 1")\nreturn {"count": count}',
+                task="测试状态持久化",
                 session_id="sess-r3-a",
             )
         )
@@ -2697,6 +2705,7 @@ class TestGroup12V24R3StatefulScriptAndBatchTolerance(unittest.TestCase):
         r2 = self._parse_mcp_json(
             mcp_server.gui_script(
                 code='count += 7\nitems.append("gamma")\n{"count": count, "n": len(items)}',
+                task="测试变量累加",
                 session_id="sess-r3-a",
             )
         )
@@ -2704,25 +2713,25 @@ class TestGroup12V24R3StatefulScriptAndBatchTolerance(unittest.TestCase):
         self.assertEqual(r2["result"], {"count": 12, "n": 3})
 
         # inspect_vars=True inspects summaries without code execution
-        rv = self._parse_mcp_json(mcp_server.gui_script(inspect_vars=True, session_id="sess-r3-a"))
+        rv = self._parse_mcp_json(mcp_server.gui_script(code="", task="查看变量", session_id="sess-r3-a", options={"inspect_vars": True}))
         self.assertTrue(rv["ok"])
         self.assertEqual(rv["var_count"], 2)
         self.assertEqual(rv["vars"]["count"], "12")
         self.assertEqual(rv["vars"]["items"], "list(3)")
 
         # Session isolation: sess-r3-b cannot see sess-r3-a's variables
-        rb = self._parse_mcp_json(mcp_server.gui_script(inspect_vars=True, session_id="sess-r3-b"))
+        rb = self._parse_mcp_json(mcp_server.gui_script(code="", task="检查隔离", session_id="sess-r3-b", options={"inspect_vars": True}))
         self.assertTrue(rb["ok"])
         self.assertEqual(rb["var_count"], 0)
 
         # reset=True clears sess-r3-a namespace
-        rr = self._parse_mcp_json(mcp_server.gui_script(reset=True, session_id="sess-r3-a"))
+        rr = self._parse_mcp_json(mcp_server.gui_script(code="", task="重置命名空间", session_id="sess-r3-a", options={"reset": True}))
         self.assertTrue(rr["ok"])
         self.assertTrue(rr["reset"])
         self.assertEqual(rr["vars"], {})
 
         # Accessing old var after reset fails cleanly with runtime error
-        r_after = self._parse_mcp_json(mcp_server.gui_script(code="return count", session_id="sess-r3-a"))
+        r_after = self._parse_mcp_json(mcp_server.gui_script(code="return count", task="验证重置", session_id="sess-r3-a"))
         self.assertFalse(r_after["ok"])
         self.assertEqual(r_after["error_code"], "SCRIPT_RUNTIME_ERROR")
 
@@ -2796,7 +2805,7 @@ return {
             mock.patch.object(mcp_server, "gui_extract_text", side_effect=fake_extract_text), \
             mock.patch.object(mcp_server, "gui_scroll", side_effect=fake_scroll):
             res = self._parse_mcp_json(
-                mcp_server.gui_script(code=code, session_id="sess-r3-flow", restore_focus=False)
+                mcp_server.gui_script(code=code, task="翻页筛选订单", session_id="sess-r3-flow", options={"restore_focus": False})
             )
             self.assertTrue(res["ok"], res)
             self.assertEqual(
@@ -2861,8 +2870,9 @@ return {
     "oc1": [oc1["text"], oc1["id"], oc1["x"], oc1["y"]],
 }
 """,
+                    task="测试便捷重载",
                     session_id="sess-r3-erg",
-                    restore_focus=False,
+                    options={"restore_focus": False},
                 )
             )
         self.assertTrue(r_erg["ok"], r_erg)
@@ -2880,8 +2890,9 @@ return {
             r_attr = self._parse_mcp_json(
                 mcp_server.gui_script(
                     code='r = gui.extract_text("w-777")\nreturn r.content',
+                    task="测试属性报错提示",
                     session_id="sess-r3-errhint",
-                    restore_focus=False,
+                    options={"restore_focus": False},
                 )
             )
             self.assertFalse(r_attr["ok"])
@@ -2891,8 +2902,9 @@ return {
         r_sig = self._parse_mcp_json(
             mcp_server.gui_script(
                 code='gui.interact("w-777", action="hover")',
+                task="测试签名报错提示",
                 session_id="sess-r3-errhint",
-                restore_focus=False,
+                options={"restore_focus": False},
             )
         )
         self.assertFalse(r_sig["ok"])
@@ -2917,7 +2929,7 @@ return {
         ]
         for bad_code in blocked_cases:
             res = self._parse_mcp_json(
-                mcp_server.gui_script(code=bad_code, session_id="sess-r3-sec", reset=True)
+                mcp_server.gui_script(code=bad_code, task="沙箱拦截测试", session_id="sess-r3-sec", options={"reset": True})
             )
             self.assertFalse(res["ok"], f"Sandbox FAILED to block: {bad_code!r}")
             self.assertEqual(
@@ -2942,7 +2954,7 @@ return {
     "t_ok": time.monotonic() > 0,
 }
 """
-        ok_res = self._parse_mcp_json(mcp_server.gui_script(code=ok_code, session_id="sess-r3-sec", reset=True))
+        ok_res = self._parse_mcp_json(mcp_server.gui_script(code=ok_code, task="安全模块测试", session_id="sess-r3-sec", options={"reset": True}))
         self.assertTrue(ok_res["ok"], ok_res)
         self.assertEqual(ok_res["result"]["hypot"], 5.0)
         self.assertEqual(ok_res["result"]["a_cnt"], 2)
@@ -2958,6 +2970,7 @@ return {
         r_tmo = self._parse_mcp_json(
             mcp_server.gui_script(
                 code="i = 0\ntry:\n    while True:\n        i += 1\nexcept:\n    pass\nreturn i",
+                task="超时保护测试",
                 timeout_s=0.10,
                 session_id="sess-r3-guard",
             )
@@ -2978,8 +2991,9 @@ return {
             r_lim = self._parse_mcp_json(
                 mcp_server.gui_script(
                     code="for _ in range(10):\n    gui.list_windows()",
-                    max_actions=3,
+                    task="动作上限测试",
                     session_id="sess-r3-guard",
+                    options={"max_actions": 3},
                 )
             )
         self.assertFalse(r_lim["ok"])
@@ -3008,6 +3022,7 @@ return {
                 r_esc = self._parse_mcp_json(
                     mcp_server.gui_script(
                         code="gui.list_windows()\ntry:\n    while True:\n        x = 1\nexcept:\n    pass",
+                        task="Esc急停测试",
                         timeout_s=5.0,
                         session_id="sess-r3-esc",
                     )
@@ -3037,8 +3052,9 @@ return {
                 r_ro = self._parse_mcp_json(
                     mcp_server.gui_script(
                         code="ws = gui.windows()\nreturn len(ws)",
+                        task="只读不阻塞测试",
                         session_id="sess-r3-reader",
-                        lease_wait_ms=80,
+                        options={"lease_wait_ms": 80},
                     )
                 )
                 dt_ro = (time.perf_counter() - t0) * 1000.0
@@ -3052,8 +3068,9 @@ return {
                 r_mut = self._parse_mcp_json(
                     mcp_server.gui_script(
                         code='gui.press("a")',
+                        task="并发写入互斥测试",
                         session_id="sess-r3-writer",
-                        lease_wait_ms=60,
+                        options={"lease_wait_ms": 60},
                     )
                 )
             self.assertFalse(r_mut["ok"])
@@ -3076,7 +3093,7 @@ return {
                             code=f'gui.input("{secret}")\nreturn "{secret}"',
                             task="Audit Test",
                             session_id="sess-r3-audit",
-                            restore_focus=False,
+                            options={"restore_focus": False},
                         )
                     )
                 self.assertTrue(r_aud["ok"], r_aud)
@@ -3184,7 +3201,7 @@ return {
             mock.patch.object(mcp_server, "gui_get", side_effect=fake_get_submit_bounds), \
             mock.patch.object(mcp_server, "gui_click", side_effect=fake_click):
             res = self._parse_mcp_json(
-                mcp_server.gui_batch(steps=steps, stop_on_error=True, restore_focus=False, session_id="sess-r3-batch")
+                mcp_server.gui_batch(steps=steps, task="链式坐标批量测试", stop_on_error=True, restore_focus=False, session_id="sess-r3-batch")
             )
 
         self.assertTrue(res["ok"], res)
@@ -3203,6 +3220,7 @@ return {
             r_noprev = self._parse_mcp_json(
                 mcp_server.gui_batch(
                     steps=[{"action": "mouse_click", "x": "$prev.x + 10", "y": "$prev.y"}],
+                    task="空前序报错测试",
                     restore_focus=False,
                     session_id="sess-r3-batch",
                 )
@@ -3447,7 +3465,7 @@ return {"total": total, "word_ok": w.ok, "ppt_updated": p.updated}
         with mock.patch.object(ps_worker, "call_office", side_effect=fake_call_office), \
             mock.patch.object(gui_audit, "record_action", side_effect=fake_record_action):
             res = self._parse_mcp_json(
-                mcp_server.gui_script(code=code, session_id="sess-r4-office", restore_focus=False)
+                mcp_server.gui_script(code=code, task="后台Office流水线", session_id="sess-r4-office", options={"restore_focus": False})
             )
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["result"], {"total": 350, "word_ok": True, "ppt_updated": "title"})
@@ -3467,7 +3485,7 @@ return {"total": total, "word_ok": w.ok, "ppt_updated": p.updated}
 
             # Self-documenting TypeError signature hint on OfficeFacade
             bad_sig = self._parse_mcp_json(
-                mcp_server.gui_script(code="gui.office.excel_format()", session_id="sess-r4-office")
+                mcp_server.gui_script(code="gui.office.excel_format()", task="检查Office签名提示", session_id="sess-r4-office")
             )
             self.assertFalse(bad_sig["ok"])
             self.assertIn("Signature: gui.office.excel_format(", bad_sig["error"])
@@ -3710,7 +3728,7 @@ class TestGroup14V25R6BrowserExtensionAndPackaging(unittest.TestCase):
 
         manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest.get("manifest_version"), 3)
-        self.assertEqual(manifest.get("version"), "2.5.0")
+        self.assertTrue(str(manifest.get("version") or "").startswith("2."), manifest)
         self.assertIn("http://127.0.0.1/*", manifest.get("host_permissions", []))
         self.assertEqual(manifest.get("background", {}).get("service_worker"), "background.js")
 
@@ -3932,7 +3950,7 @@ class TestGroup14V25R6BrowserExtensionAndPackaging(unittest.TestCase):
             import tomllib  # Python 3.11+
             meta = tomllib.loads(raw_toml)
             self.assertEqual(meta["project"]["name"], "windows-gui-mcp")
-            self.assertEqual(meta["project"]["version"], "2.5.0")
+            self.assertEqual(meta["project"]["version"], "2.6.4")
             deps = [d.lower() for d in meta["project"]["dependencies"]]
             self.assertEqual(len(deps), 2, f"Must keep minimal 2 deps (mcp + Pillow), got {deps}")
             self.assertTrue(any("mcp" in d for d in deps))
@@ -3943,7 +3961,7 @@ class TestGroup14V25R6BrowserExtensionAndPackaging(unittest.TestCase):
                 self.assertIn(req_pkg, pkgs)
         except ModuleNotFoundError:
             self.assertIn('name = "windows-gui-mcp"', raw_toml)
-            self.assertIn('version = "2.5.0"', raw_toml)
+            self.assertIn('version = "2.6.4"', raw_toml)
 
         # CLI --version works out of the box via `python -m windows_gui_mcp`
         proc = subprocess.run(
@@ -3954,7 +3972,7 @@ class TestGroup14V25R6BrowserExtensionAndPackaging(unittest.TestCase):
             timeout=15,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(proc.stdout.strip(), "windows-gui-mcp 2.5.0")
+        self.assertEqual(proc.stdout.strip(), "windows-gui-mcp 2.6.4")
 
         # Validate CLI helper resolution & SHA-256 constants
         if str(PLUGIN_ROOT) not in sys.path:
@@ -4179,6 +4197,2845 @@ class TestGroup14V25R6BrowserExtensionAndPackaging(unittest.TestCase):
             gui_overlay.resume(force=True)
             gui_overlay.reset_background_toast_cooldown()
             gui_overlay.configure(hud_enabled=orig_hud)
+
+
+class TestGroup15V26BrowserSpaAndApiConsistency(unittest.TestCase):
+    """v2.6.0 real-world SPA recruitment / browser bridge & API consistency upgrades."""
+
+    def tearDown(self):
+        browser_ext_bridge.reset()
+        gui_overlay.resume(force=True)
+
+    def test_extension_manifest_debugger_and_background_js_async_eval_promise(self):
+        """Verify manifest.json has 'debugger' permission and background.js pageEvalJs awaits Promises."""
+        manifest = json.loads((PLUGIN_ROOT / "extensions" / "browser-bridge" / "manifest.json").read_text(encoding="utf-8"))
+        self.assertIn("debugger", manifest.get("permissions") or [])
+        bg_src = (PLUGIN_ROOT / "extensions" / "browser-bridge" / "background.js").read_text(encoding="utf-8")
+        for marker in (
+            "async function pageEvalJs(",
+            "pageDisarmBeforeUnload",
+            "pageClickText",
+            "pageSnapshotForm",
+            "pageWaitForProbe",
+            "setFilesViaDebugger",
+            "BLOCKED_BY_BROWSER_DIALOG",
+            "DOM.setFileInputFiles",
+            "_valueTracker",
+        ):
+            self.assertIn(marker, bg_src, f"Missing expected v2.6 symbol in background.js: {marker}")
+
+        # Execute the real pageEvalJs function directly under Node.js to prove async Promises resolve (not {})
+        import shutil
+        if shutil.which("node"):
+            node_test = r"""
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const m = src.match(/async function pageEvalJs[\s\S]*?\n\}\n/);
+if (!m) { console.error('pageEvalJs not found'); process.exit(2); }
+const ctx = { Promise, setTimeout, clearTimeout, JSON, Error, String, Number, Math, Object, Function };
+vm.createContext(ctx);
+vm.runInContext(m[0], ctx);
+(async () => {
+  const r1 = await ctx.pageEvalJs('(async () => { await new Promise(r => setTimeout(r, 30)); return { step: 2, city: "北京", ok: true }; })()', true, 3000);
+  const r2 = await ctx.pageEvalJs('Promise.resolve([1, 2, 3])', true, 3000);
+  const r3 = await ctx.pageEvalJs('(async () => { await new Promise(r => setTimeout(r, 5000)); return "late"; })()', true, 550);
+  console.log(JSON.stringify({ r1, r2, r3 }));
+})();
+"""
+            proc = subprocess.run(
+                ["node", "-e", node_test, str(PLUGIN_ROOT / "extensions" / "browser-bridge" / "background.js")],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, f"Node test failed: {proc.stderr or proc.stdout}")
+            data = json.loads(proc.stdout.strip().splitlines()[-1])
+            self.assertTrue(data["r1"]["ok"])
+            self.assertEqual(data["r1"]["value"], {"step": 2, "city": "北京", "ok": True})
+            self.assertTrue(data["r2"]["ok"])
+            self.assertEqual(data["r2"]["value"], [1, 2, 3])
+            self.assertFalse(data["r3"]["ok"])
+            self.assertIn("timed out", data["r3"]["error"].lower())
+
+    def test_compact_list_windows_overview_url_truncation_and_no_tab_duplication(self):
+        """15+ tabs with 500-char signed URLs stay compact, deduplicated, and never leak long query tokens."""
+        from unittest import mock
+
+        long_tabs = [
+            {
+                "id": str(100 + i),
+                "title": f"校招投递系统 - 第{i}个岗位详情页面 " + ("超长标题" * 15),
+                "url": f"https://campus.example.com/beisen/apply/very/long/path/{'a' * 140}/step-{i}?signature={'SECRET' * 80}&token=xyz",
+                "active": (i == 0),
+                "discarded": (i == 3),
+                "window_id": 1,
+            }
+            for i in range(16)
+        ]
+        browser_ext_bridge.handle_poll(
+            client_info={"browser": "Chrome", "extension_version": "2.6.0", "tabs": long_tabs},
+            wait_ms=0,
+        )
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "_list_live_windows", return_value=(True, [], None)), \
+            mock.patch.object(desktop_scope, "foreground_window", return_value=0), \
+            mock.patch.object(win_office, "quick_overview", return_value={"open": False, "excel": [], "word": [], "powerpoint": []}):
+            ov = mcp_server.gui_list_windows(include_context=True, include_cdp=True)
+
+        self.assertTrue(ov["ok"])
+        ext_ch = ov["channels"]["browser_extension"]
+        cdp_ch = ov["channels"]["browser_cdp"]
+        self.assertNotIn("tabs", ext_ch, "browser_extension must NOT duplicate the full tabs list")
+        self.assertEqual(ext_ch["tab_count"], 16)
+        self.assertEqual(cdp_ch["tab_count"], 16)
+        self.assertEqual(len(cdp_ch["tabs"]), 16)
+        for t in cdp_ch["tabs"]:
+            self.assertLessEqual(len(t["url"]), 120)
+            self.assertNotIn("SECRET", t["url"])
+            self.assertTrue(t.get("url_truncated"))
+            self.assertLessEqual(len(t["title"]), 60)
+        self.assertTrue(cdp_ch["tabs"][3].get("discarded"))
+        # Compact session & lease (no verbose initial_origin / current_origin / idle_seconds)
+        self.assertNotIn("initial_origin", ov["session"])
+        self.assertNotIn("current_origin", ov["session"])
+        self.assertEqual(ov["lease"], {"available": True})
+        payload_bytes = len(json.dumps(ov, ensure_ascii=False).encode("utf-8"))
+        self.assertLess(payload_bytes, 6500, f"Compact overview unexpectedly large: {payload_bytes} bytes")
+
+    def test_wait_screen_press_ensure_active_handle_file_dialog_and_script_cdp_zero_lease(self):
+        """Verify gui_wait(screen=True), gui_press(ensure_active+modal popup), handle_file_dialog, and zero-lease gui.cdp."""
+        from unittest import mock
+
+        # 1. gui_wait & gui_batch(wait) accept screen=True cleanly
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "gui_ocr_find", return_value={"ok": True, "matches": []}) as m_ocr:
+            w_res = mcp_server.gui_wait(ocr_gone="上传中", screen=True, timeout_ms=1000)
+            self.assertTrue(w_res["ok"])
+            self.assertEqual(w_res["condition"], "ocr_gone")
+            self.assertTrue(m_ocr.call_args.kwargs["screen"])
+            self.assertIsNone(m_ocr.call_args.kwargs["window_id"])
+
+            b_raw = mcp_server.gui_batch(task="等待上传完成", steps=[{"action": "wait", "ocr_gone": "上传中", "screen": True, "timeout_ms": 1000}])
+            b_res = json.loads(b_raw[0].text)
+            self.assertTrue(b_res["ok"], b_res)
+
+        # 2. gui_press with window_id auto-focuses AND works cleanly when an owned #32770 modal popup is foreground
+        fg_state = {"hwnd": 99999}
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "_window", return_value={"id": "w-67428"}), \
+            mock.patch.object(desktop_scope, "is_minimized", return_value=False), \
+            mock.patch.object(desktop_scope, "foreground_window", side_effect=lambda: fg_state["hwnd"]), \
+            mock.patch.object(desktop_scope, "get_last_active_popup", return_value=88888), \
+            mock.patch.object(desktop_scope, "force_focus_window", side_effect=lambda wid: fg_state.__setitem__("hwnd", 88888) or True), \
+            mock.patch.object(win32_input, "press_key", return_value={"ok": True, "key": "enter"}) as m_press:
+            p_res = mcp_server.gui_press(key="enter", window_id="w-67428")
+            self.assertTrue(p_res["ok"], p_res)
+            self.assertTrue(p_res.get("auto_focused"))
+            self.assertTrue(p_res.get("popup_focused"))
+            m_press.assert_called_once()
+
+        # 3. handle_file_dialog validates missing files & fills #32770 via Win32 1148 in gui_batch + gui_script
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None):
+            missing_raw = mcp_server.gui_batch(
+                task="校验缺失文件",
+                steps=[{"action": "handle_file_dialog", "file_path": r"C:\definitely\nonexistent_resume_xyz.pdf"}],
+            )
+        missing_res = json.loads(missing_raw[0].text)
+        self.assertFalse(missing_res["ok"])
+        self.assertEqual(missing_res["results"][0]["result"]["error_code"], "FILE_NOT_FOUND")
+
+        with tempfile.TemporaryDirectory(prefix="wgui-upload-") as tmp:
+            pdf = Path(tmp) / "resume.pdf"
+            pdf.write_bytes(b"%PDF-1.4\n%test\n")
+            fake_dlg = [{"id": "w-77001", "hwnd": 77001, "title": "打开", "class_name": "#32770", "owner_hwnd": 67428}]
+            with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+                mock.patch.object(desktop_scope, "visible_top_windows", return_value=fake_dlg), \
+                mock.patch.object(desktop_scope, "fill_file_dialog_win32", return_value={"ok": True, "method": "win32_1148"}) as m_fill, \
+                mock.patch.object(desktop_scope, "is_window_visible", return_value=False):
+                ok_raw = mcp_server.gui_batch(
+                    task="上传本地简历",
+                    steps=[{"action": "handle_file_dialog", "file_path": str(pdf), "timeout_ms": 1500}],
+                )
+                ok_res = json.loads(ok_raw[0].text)
+                self.assertTrue(ok_res["ok"], ok_res)
+                step_r = ok_res["results"][0]["result"]
+                self.assertTrue(step_r["closed"])
+                self.assertEqual(step_r["method"], "win32_1148")
+                self.assertEqual(step_r["files"], ["resume.pdf"])
+                m_fill.assert_called_once()
+
+        # 4. gui_script calling gui.cdp(...) background actions acquires ZERO Desktop Lease
+        gui_overlay.release_lease()
+        self.assertTrue(gui_overlay.status()["lease"]["available"])
+        browser_ext_bridge.handle_poll(
+            client_info={"browser": "Chrome", "extension_version": "2.6.0", "tabs": [{"id": "7", "title": "Apply", "url": "https://apply.local"}]},
+            wait_ms=0,
+        )
+        with mock.patch.object(browser_ext_bridge, "call", return_value={"ok": True, "bridge": "extension", "extension_connected": True, "matched": True}):
+            sc_raw = mcp_server.gui_script(
+                session_id="sess-cdp-bg",
+                task="后台投递简历",
+                code=(
+                    "a = gui.cdp('fill', selector='#city', text='上海', tab_id='7')\n"
+                    "b = gui.cdp('click_text', text='提交简历', tab_id='7')\n"
+                    "c = gui.cdp('wait_for', text='投递成功', tab_id='7', timeout_ms=1000)\n"
+                    "return {'a': a.ok, 'b': b.ok, 'c': c.ok}\n"
+                ),
+            )
+            sc = json.loads(sc_raw[0].text)
+            self.assertTrue(sc["ok"], sc)
+            self.assertEqual(sc["result"], {"a": True, "b": True, "c": True})
+            self.assertEqual(sc["mutating_count"], 0, "Background gui.cdp calls should NOT acquire Desktop Lease")
+            self.assertTrue(gui_overlay.status()["lease"]["available"])
+
+    def test_live_headless_cdp_spa_primitives_set_files_wait_for_and_beforeunload(self):
+        """Real headless Chromium test: async eval_js, React fill, fixed dropdown click_text, snapshot_form, set_files, wait_for, beforeunload force."""
+        import http.server
+        import socketserver
+
+        exe = None
+        for cand in ("chrome", "msedge"):
+            try:
+                p = desktop_scope.launch_executable(cand)
+                if isinstance(p, Path) and p.is_file():
+                    exe = p
+                    break
+            except Exception:
+                continue
+        if exe is None:
+            self.skipTest("Chrome/Edge not installed.")
+
+        spa_html = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>校招网申模拟 SPA</title>
+<style>
+  .fixed-menu { position: fixed; top: 120px; left: 40px; z-index: 9999; background: #fff; border: 1px solid #999; padding: 6px; display: none; }
+  .fixed-menu.open { display: block; }
+  #resumeFile { display: none; }
+</style></head>
+<body>
+  <form id="applyForm">
+    <div class="ant-form-item">
+      <label class="ant-form-item-required" for="candidateName">姓名</label>
+      <input id="candidateName" type="text" required placeholder="请输入姓名" />
+      <div class="ant-form-item-explain-error" id="nameErr">请填写姓名</div>
+    </div>
+    <div class="ant-form-item">
+      <label for="cityBtn">意向城市</label>
+      <button id="cityBtn" type="button" onclick="document.getElementById('cityDrop').classList.add('open')">选择城市</button>
+      <div id="cityDrop" class="fixed-menu">
+        <div role="option" onclick="window.__city='上海'; document.getElementById('cityBtn').innerText='上海'; document.getElementById('cityDrop').classList.remove('open');"><span>上海</span></div>
+        <div role="option" onclick="window.__city='北京'; document.getElementById('cityBtn').innerText='北京'; document.getElementById('cityDrop').classList.remove('open');"><span>北京</span></div>
+      </div>
+    </div>
+    <div class="ant-form-item">
+      <label for="resumeFile">上传简历</label>
+      <input id="resumeFile" type="file" accept=".pdf" onchange="document.getElementById('fileOut').innerText = this.files[0] ? this.files[0].name : '';" />
+      <div id="fileOut">NO_FILE</div>
+    </div>
+    <button id="submitBtn" type="button" onclick="setTimeout(() => { document.getElementById('doneBanner').style.display='block'; document.getElementById('loadingTip').style.display='none'; }, 180);">提交简历</button>
+    <div id="loadingTip">上传中</div>
+    <div id="doneBanner" style="display:none;">投递成功</div>
+  </form>
+  <script>
+    window.__blurFired = false;
+    window.__inputFired = false;
+    const nm = document.getElementById('candidateName');
+    nm.addEventListener('input', () => { window.__inputFired = true; if (nm.value) document.getElementById('nameErr').style.display='none'; });
+    nm.addEventListener('blur', () => { window.__blurFired = true; });
+    window.addEventListener('beforeunload', (e) => { e.preventDefault(); e.returnValue = ''; });
+  </script>
+</body></html>""".encode("utf-8")
+        next_html = b"<!doctype html><html><head><meta charset='utf-8'><title>Next Page</title></head><body><h1>ARRIVED_NEXT</h1></body></html>"
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = next_html if self.path.startswith("/next") else spa_html
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2:
+            s1.bind(("127.0.0.1", 0))
+            http_port = int(s1.getsockname()[1])
+            s2.bind(("127.0.0.1", 0))
+            cdp_port = int(s2.getsockname()[1])
+
+        socketserver.TCPServer.allow_reuse_address = True
+        srv = socketserver.TCPServer(("127.0.0.1", http_port), _H)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+
+        with tempfile.TemporaryDirectory(prefix="wgui-v26-spa-") as tmp:
+            pdf_file = Path(tmp) / "campus_cv.pdf"
+            pdf_file.write_bytes(b"%PDF-1.4\n%campus\n")
+            prof = Path(tmp) / "prof"
+            url_spa = f"http://127.0.0.1:{http_port}/apply"
+            url_next = f"http://127.0.0.1:{http_port}/next"
+            proc = subprocess.Popen(
+                [
+                    str(exe),
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    f"--remote-debugging-port={cdp_port}",
+                    f"--user-data-dir={prof}",
+                    url_spa,
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            try:
+                deadline = time.monotonic() + 12.0
+                ready = False
+                while time.monotonic() < deadline:
+                    d = cdp_bridge.discover(port=cdp_port, timeout=0.5)
+                    if d.get("ok") and d.get("tabs"):
+                        nav0 = cdp_bridge.navigate(url_spa, port=cdp_port, wait_load=True, timeout_ms=8000)
+                        if nav0.get("ok"):
+                            ready = True
+                            break
+                    time.sleep(0.2)
+                self.assertTrue(ready, "Headless Chrome did not become ready")
+
+                # 1. snapshot_form extracts label, required, error, visually hidden file input, and buttons in 1 call
+                sf = mcp_server.gui_browser_cdp(action="snapshot_form", port=cdp_port)
+                self.assertTrue(sf["ok"], sf)
+                by_sel = {f["selector"]: f for f in sf["fields"]}
+                self.assertIn("#candidateName", by_sel)
+                self.assertTrue(by_sel["#candidateName"]["required"])
+                self.assertEqual(by_sel["#candidateName"]["error"], "请填写姓名")
+                self.assertIn("#resumeFile", by_sel)
+                self.assertTrue(by_sel["#resumeFile"].get("hidden_file_input"))
+                self.assertTrue(any(b["text"] == "提交简历" for b in sf["buttons"]))
+
+                # 2. fill triggers input + change + blur cleanly
+                fl = mcp_server.gui_browser_cdp(action="fill", port=cdp_port, selector="#candidateName", text="张三")
+                self.assertTrue(fl["ok"] and fl["value_after"] == "张三", fl)
+                chk = mcp_server.gui_browser_cdp(
+                    action="eval_js",
+                    port=cdp_port,
+                    expression="(async () => { await new Promise(r => setTimeout(r, 30)); return {inp: window.__inputFired, blur: window.__blurFired}; })()",
+                    await_promise=True,
+                )
+                self.assertTrue(chk["ok"], chk)
+                self.assertEqual(chk["value"], {"inp": True, "blur": True})
+
+                # 3. click_text opens dropdown & clicks position:fixed option (offsetParent === null!)
+                c1 = mcp_server.gui_browser_cdp(action="click_text", port=cdp_port, text="选择城市")
+                self.assertTrue(c1["ok"], c1)
+                c2 = mcp_server.gui_browser_cdp(action="click_text", port=cdp_port, text="上海", exact=True)
+                self.assertTrue(c2["ok"], c2)
+                city_res = mcp_server.gui_browser_cdp(action="eval_js", port=cdp_port, expression="window.__city")
+                self.assertEqual(city_res["value"], "上海")
+
+                # 4. Silent set_files binds real PDF to display:none <input type="file">
+                up = mcp_server.gui_browser_cdp(action="set_files", port=cdp_port, selector="#resumeFile", file_paths=[str(pdf_file)])
+                self.assertTrue(up["ok"], up)
+                self.assertEqual(up["files"][0]["name"], "campus_cv.pdf")
+                fout = mcp_server.gui_browser_cdp(action="get_text", port=cdp_port, selector="#fileOut")
+                self.assertEqual(fout["text"], "campus_cv.pdf")
+
+                # 5. click_text('提交简历') + wait_for(text='投递成功', text_gone='上传中', selector='#doneBanner')
+                sub = mcp_server.gui_browser_cdp(action="click_text", port=cdp_port, text="提交简历")
+                self.assertTrue(sub["ok"], sub)
+                wf = mcp_server.gui_browser_cdp(
+                    action="wait_for",
+                    port=cdp_port,
+                    selector="#doneBanner",
+                    text="投递成功",
+                    text_gone="上传中",
+                    timeout_ms=5000,
+                )
+                self.assertTrue(wf["ok"] and wf["matched"], wf)
+
+                # 6. navigate(force=False) fast-fails on beforeunload with BLOCKED_BY_BROWSER_DIALOG (<2s),
+                #    then dismiss_dialog(accept=False) + navigate(force=True) cleanly bypasses beforeunload!
+                # First trigger user activation so Chromium enforces beforeunload dialog
+                mcp_server.gui_browser_cdp(action="click_text", port=cdp_port, text="提交简历")
+                t_dlg = time.perf_counter()
+                nav_blocked = mcp_server.gui_browser_cdp(action="navigate", port=cdp_port, url=url_next, force=False, timeout_ms=8000)
+                dlg_elapsed = time.perf_counter() - t_dlg
+                if not nav_blocked.get("ok"):
+                    self.assertEqual(nav_blocked.get("error_code"), "BLOCKED_BY_BROWSER_DIALOG", nav_blocked)
+                    self.assertLess(dlg_elapsed, 4.0, f"Dialog fast-fail took too long: {dlg_elapsed:.2f}s")
+                    # In headless Chrome, closing the CDP session may auto-dismiss the transient dialog
+                    dis = mcp_server.gui_browser_cdp(action="dismiss_dialog", port=cdp_port, accept=False)
+                    self.assertTrue(dis["ok"] or "No dialog is showing" in str(dis.get("error") or ""), dis)
+
+                nav_force = mcp_server.gui_browser_cdp(action="navigate", port=cdp_port, url=url_next, force=True, timeout_ms=8000)
+                self.assertTrue(nav_force["ok"] and "/next" in (nav_force.get("url") or ""), nav_force)
+            finally:
+                srv.shutdown()
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except Exception:
+                    proc.kill()
+
+    def test_dismiss_dialog_short_timeout_no_page_enable_and_win32_fallback(self):
+        """Verify dismiss_dialog avoids blocking Page.enable and auto-falls back to Win32 Enter/Esc on timeout."""
+        from unittest import mock
+
+        bg_src = (PLUGIN_ROOT / "extensions" / "browser-bridge" / "background.js").read_text(encoding="utf-8")
+        m = re.search(r"async function dismissDialogViaDebugger[\s\S]*?\n\}\n", bg_src)
+        self.assertIsNotNone(m)
+        fn_src = m.group(0)
+        self.assertNotIn('"Page.enable"', fn_src, "dismissDialogViaDebugger must skip Page.enable so blocked renderer never hangs")
+        self.assertIn("DISMISS_DIALOG_TIMEOUT", fn_src)
+        self.assertIn("PREEXISTING_BROWSER_DIALOG", fn_src)
+        self.assertRegex(fn_src, r"isTabBlockedByDialog\((?:tabId|tid),\s*800\)")
+
+        browser_ext_bridge.handle_poll(
+            client_info={"browser": "Chrome", "extension_version": "2.6.0", "tabs": [{"id": "9", "title": "DialogTab", "url": "https://apply.local"}]},
+            wait_ms=0,
+        )
+
+        # 1. On PREEXISTING_BROWSER_DIALOG (e.g. -32602 No dialog is showing + 800ms liveness probe blocked=True),
+        #    server automatically falls back to Win32 Enter/Escape and verifies unblocked!
+        fake_chrome = [{"id": "w-67428", "app": "chrome", "title": "Apply - Google Chrome", "is_focused": True}]
+        with mock.patch.object(
+            browser_ext_bridge,
+            "call",
+            side_effect=lambda act, *a, **kw: (
+                {"ok": False, "bridge": "extension", "extension_connected": True, "error_code": "PREEXISTING_BROWSER_DIALOG", "dialog_blocking": True, "tab_id": "9", "error": "No dialog is showing"}
+                if act == "dismiss_dialog"
+                else (
+                    {"ok": True, "bridge": "extension", "extension_connected": True, "blocked": False}
+                    if act == "probe_blocked"
+                    else {"ok": True, "bridge": "extension", "extension_connected": True}
+                )
+            ),
+        ), mock.patch.object(mcp_server, "_list_live_windows", return_value=(True, fake_chrome, None)), \
+            mock.patch.object(desktop_scope, "foreground_window", return_value=11111), \
+            mock.patch.object(desktop_scope, "is_window", return_value=True), \
+            mock.patch.object(desktop_scope, "is_window_visible", return_value=True), \
+            mock.patch.object(desktop_scope, "is_iconic", return_value=False), \
+            mock.patch.object(desktop_scope, "force_focus_window", return_value=True), \
+            mock.patch.object(win32_input, "press_key", return_value={"ok": True}) as m_key:
+            r_ok = mcp_server.gui_browser_cdp(action="dismiss_dialog", tab_id="9", accept=True)
+            self.assertTrue(r_ok["ok"], r_ok)
+            self.assertEqual(r_ok["bridge"], "win32_fallback")
+            self.assertEqual(r_ok["key"], "enter")
+            self.assertTrue(r_ok["verified_unblocked"])
+            self.assertTrue(r_ok["focus_restored"])
+            m_key.assert_called_with("enter")
+
+            r_cancel = mcp_server.gui_browser_cdp(action="dismiss_dialog", tab_id="9", accept=False)
+            self.assertTrue(r_cancel["ok"], r_cancel)
+            self.assertEqual(r_cancel["key"], "escape")
+            self.assertTrue(r_cancel["verified_unblocked"])
+            m_key.assert_called_with("escape")
+
+        # 2. On fast 'No dialog is showing' with dialog_blocking=False (liveness probe succeeded),
+        #    MUST NOT send stray Win32 Enter/Escape keys!
+        with mock.patch.object(
+            browser_ext_bridge,
+            "call",
+            return_value={"ok": False, "bridge": "extension", "extension_connected": True, "error_code": "NO_DIALOG", "dialog_blocking": False, "error": "No dialog is showing"},
+        ), mock.patch.object(win32_input, "press_key") as m_key_noop:
+            r_none = mcp_server.gui_browser_cdp(action="dismiss_dialog", tab_id="9", accept=True)
+            self.assertFalse(r_none["ok"])
+            self.assertEqual(r_none["error_code"], "NO_DIALOG")
+            m_key_noop.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Group 16: v2.6.0 Wave 2 Live-Feedback Upgrades (All 9 P0/P1/P2 Items + E2E)
+# ---------------------------------------------------------------------------
+class TestGroup16V26Wave2LiveFeedbackUpgrades(unittest.TestCase):
+    def setUp(self):
+        browser_ext_bridge.reset()
+        gui_script.clear_all_sessions()
+        gui_overlay.resume(force=True)
+        try:
+            gui_overlay.end_task(restore_focus=False)
+            gui_overlay.release_lease(force=True)
+        except Exception:
+            pass
+
+    def tearDown(self):
+        browser_ext_bridge.reset()
+        gui_script.clear_all_sessions()
+        gui_overlay.resume(force=True)
+        mgr = gui_overlay._MANAGER
+        mgr.thinking_delay_s = 1.5
+        mgr.border_idle_fade_s = 9.0
+        with mgr._lock:
+            mgr._bg_toast_until = 0.0
+            mgr._bg_toast_start = 0.0
+            mgr._bg_toast_label = ""
+        try:
+            gui_overlay.end_task(restore_focus=False)
+            gui_overlay.release_lease(force=True)
+        except Exception:
+            pass
+
+    def test_p0_1_p0_2_schema_slimming_thinking_border_downgrade_and_bg_activate_tab(self):
+        """P0 #1 + P0 #2: slim 7-param gui_script, required task, gui.set_task/status, thinking & 9s border downgrade, zero-lease activate_tab."""
+        from unittest import mock
+
+        tools = {t.name: t.parameters for t in mcp_server.mcp._tool_manager.list_tools()}
+        gs_schema = tools["gui_script"]
+        self.assertEqual(
+            list(gs_schema["properties"].keys()),
+            ["code", "task", "session_id", "keep_session", "end_task", "timeout_s", "options"],
+        )
+        self.assertEqual(gs_schema.get("required"), ["code", "task"])
+        missing_gs = [k for k, v in gs_schema["properties"].items() if not v.get("description")]
+        self.assertEqual(missing_gs, [], f"gui_script params missing description: {missing_gs}")
+
+        gb_schema = tools["gui_batch"]
+        self.assertEqual(gb_schema.get("required"), ["steps", "task"])
+        for k in ("task", "restore_focus", "handoff_mode", "session_id", "lease_wait_ms"):
+            self.assertTrue(gb_schema["properties"][k].get("description"), f"gui_batch.{k} missing description")
+
+        # Unknown options key fails cleanly with ValueError
+        with self.assertRaises(ValueError):
+            mcp_server.gui_script(code="return 1", task="非法参数测试", options={"bogus_flag": True})
+
+        # Pill rendering: active never blank, thinking state & 3-segment bg_toast render valid RGBA/BGRA
+        for st, lbl in (
+            ("active", ""),
+            ("thinking", "投递字节算法岗 · 模型思考中…"),
+            ("bg_toast", "browser|Chrome|投递字节算法岗"),
+        ):
+            im = gui_overlay.render_pill_image(st, lbl, cancel_mode="esc", scale=1.0)
+            self.assertEqual(im.mode, "RGBA")
+            self.assertGreater(im.width, 100)
+            raw = gui_overlay._rgba_to_premul_bgra(im)
+            self.assertEqual(len(raw), im.width * im.height * 4)
+
+        # Pure background gui.cdp("activate_tab") (default focus_window=False) + gui.set_task / gui.status => ZERO Desktop Lease!
+        browser_ext_bridge.handle_poll(
+            client_info={"browser": "Chrome", "extension_version": "2.6.0", "tabs": [{"id": "11", "title": "Jobs", "url": "https://jobs.local"}]},
+            wait_ms=0,
+        )
+        with mock.patch.object(browser_ext_bridge, "call", return_value={"ok": True, "bridge": "extension", "extension_connected": True, "tab_id": "11", "activated": True, "window_focused": False}):
+            r_bg = json.loads(
+                mcp_server.gui_script(
+                    session_id="sess-w2-bg",
+                    task="浏览岗位列表",
+                    code=(
+                        "gui.set_task('投递字节算法岗')\n"
+                        "gui.status('切换招聘标签页')\n"
+                        "t = gui.cdp('activate_tab', tab_id='11')\n"
+                        "return {'ok': t.ok, 'wf': t.window_focused}\n"
+                    ),
+                )[0].text
+            )
+        self.assertTrue(r_bg["ok"], r_bg)
+        self.assertEqual(r_bg["mutating_count"], 0, "Background activate_tab must NOT take Desktop Lease")
+        self.assertTrue(gui_overlay.status()["lease"]["available"])
+        self.assertEqual(gui_overlay.current_task(session_id="sess-w2-bg"), "投递字节算法岗")
+        self.assertEqual(gui_overlay.status(session_id="sess-w2-bg").get("status_text"), "切换招聘标签页")
+
+        # Explicit focus_window=True on activate_tab DOES escalate to foreground Desktop Lease
+        with mock.patch.object(browser_ext_bridge, "call", return_value={"ok": True, "bridge": "extension", "extension_connected": True, "tab_id": "11", "activated": True, "window_focused": True}):
+            r_fg = json.loads(
+                mcp_server.gui_script(
+                    session_id="sess-w2-fg",
+                    task="切前台处理页面",
+                    code="return gui.cdp('activate_tab', tab_id='11', focus_window=True).ok",
+                    options={"restore_focus": False},
+                )[0].text
+            )
+        self.assertTrue(r_fg["ok"] and r_fg["result"] is True)
+        self.assertEqual(r_fg["mutating_count"], 1)
+
+        # keep_session=True thinking echo (1.5s) + border idle auto-fade (9s) -> verify with accelerated timers
+        mgr = gui_overlay._MANAGER
+        mgr.thinking_delay_s = 0.12
+        mgr.border_idle_fade_s = 0.30
+        gui_overlay.configure(hud_enabled=True, border_enabled=True, cancel_mode="off", session_watchdog_s=5.0, persist=False)
+        try:
+            with mock.patch.object(mcp_server, "_require_desktop", return_value=None):
+                r_k = json.loads(
+                    mcp_server.gui_batch(
+                        session_id="sess-w2-think",
+                        task="多轮思考状态测试",
+                        keep_session=True,
+                        restore_focus=False,
+                        steps=[{"action": "wait", "ms": 20}],
+                    )[0].text
+                )
+                self.assertTrue(r_k["ok"])
+                time.sleep(0.18)
+                st_think = gui_overlay.status(session_id="sess-w2-think")
+                self.assertTrue(st_think["session_active"])
+                self.assertTrue(st_think["thinking"], f"Expected thinking=True after 0.18s: {st_think}")
+
+                time.sleep(0.22)  # total ~0.40s > border_idle_fade_s (0.30s)
+                st_faded = gui_overlay.status(session_id="sess-w2-think")
+                self.assertTrue(st_faded["session_active"])
+                self.assertTrue(st_faded["hud_visible"], "Pill should stay visible while border fades out")
+                self.assertFalse(st_faded["border_active"], f"4-edge border aura should fade out when foreground idle: {st_faded}")
+        finally:
+            gui_overlay.end_task(restore_focus=False, session_id="sess-w2-think")
+
+    def test_p2_8_cdp_aliases_and_p2_9_electron_gui_find_speedup(self):
+        """P2 #8: gui.cdp forgiving aliases; P2 #9: gui_find region/max_depth pruning & heavy Electron auto OCR fallback."""
+        from unittest import mock
+
+        seen: list[dict[str, Any]] = []
+
+        def fake_cdp(**kwargs):
+            seen.append(dict(kwargs))
+            return {"ok": True, "echo": kwargs}
+
+        with mock.patch.object(mcp_server, "gui_browser_cdp", side_effect=fake_cdp):
+            sc = json.loads(
+                mcp_server.gui_script(
+                    session_id="sess-w2-alias",
+                    task="测试CDP参数别名",
+                    code=(
+                        "gui.cdp('eval_js', js='1+1', timeout=5)\n"
+                        "gui.cdp('set_files', files=['a.pdf'], sel='#up')\n"
+                        "gui.cdp('select_option', label='城市', option=['北京', '上海'])\n"
+                        "gui.cdp('set_date', label='毕业时间', date='2026-06')\n"
+                        "gui.cdp('navigate', url='https://a.local', wait='domcontentloaded')\n"
+                        "return len([1,2,3,4,5])\n"
+                    ),
+                )[0].text
+            )
+        self.assertTrue(sc["ok"], sc)
+        self.assertEqual(seen[0]["expression"], "1+1")
+        self.assertEqual(seen[0]["timeout_ms"], 5000)
+        self.assertEqual(seen[1]["file_paths"], ["a.pdf"])
+        self.assertEqual(seen[1]["selector"], "#up")
+        self.assertEqual(seen[2]["option_text"], ["北京", "上海"])
+        self.assertEqual(seen[3]["text"], "2026-06")
+        self.assertEqual(seen[4]["wait_until"], "domcontentloaded")
+
+        # P2 #9A: gui_find with max_depth + region runs depth-pruned snapshot and filters by physical region
+        fake_tree = {
+            "role": "window",
+            "name": "Antigravity",
+            "bounds": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+            "children": [
+                {"ref_id": "@dp:e1", "role": "tab", "name": "工作区", "bounds": {"x": 100, "y": 40, "width": 80, "height": 28}},
+                {"ref_id": "@dp:e2", "role": "tab", "name": "工作区", "bounds": {"x": 1500, "y": 40, "width": 80, "height": 28}},
+            ],
+        }
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "_window", return_value={"id": "w-888", "pid": 4321, "app": "Antigravity"}), \
+            mock.patch.object(mcp_server, "_driver", return_value={"ok": True, "data": {"snapshot_id": "dp", "tree": fake_tree}}) as m_drv:
+            dp_res = mcp_server.gui_find(window_id="w-888", name="工作区", max_depth=6, region=[0, 0, 500, 200])
+            self.assertTrue(dp_res["ok"], dp_res)
+            self.assertEqual(dp_res["search_mode"], "uia_depth_pruned")
+            self.assertEqual(dp_res["data"]["count"], 1)
+            self.assertEqual(dp_res["data"]["matches"][0]["ref_id"], "@dp:e1")
+            drv_args = m_drv.call_args.args
+            self.assertIn("snapshot", drv_args)
+            self.assertIn("--max-depth", drv_args)
+
+        # P2 #9B: Heavy Electron window auto-caps UIA timeout to 2500ms & auto-falls back to fast gui_ocr_find!
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "_window", return_value={"id": "w-888", "pid": 4321, "app": "Antigravity"}), \
+            mock.patch.object(mcp_server, "_driver", return_value={"ok": True, "data": {"matches": [], "count": 0}}) as m_drv2, \
+            mock.patch.object(
+                mcp_server,
+                "gui_ocr_find",
+                return_value={"ok": True, "matches": [{"text": "设置", "screen_center": [120, 64], "screen_bounds": [100, 50, 40, 28]}]},
+            ) as m_ocr:
+            el_res = mcp_server.gui_find(window_id="w-888", name="设置", region=[0, 0, 400, 120])
+            self.assertTrue(el_res["ok"], el_res)
+            self.assertEqual(el_res["search_mode"], "ocr_fallback")
+            self.assertTrue(el_res["electron_accelerated"])
+            self.assertEqual(el_res["matches"][0]["screen_center"], [120, 64])
+            # Verify UIA timeout was auto-capped to 2500ms for heavy Electron app
+            drv_args2 = list(m_drv2.call_args.args)
+            t_idx = drv_args2.index("--timeout-ms")
+            self.assertEqual(drv_args2[t_idx + 1], "2500")
+            m_ocr.assert_called_once()
+
+    def test_extension_wave2_js_contracts_and_wait_for_hidden_hint(self):
+        """Verify background.js Wave 2 syntax/contracts and wait_for tab_occluded_throttled hint."""
+        from unittest import mock
+
+        bg_path = PLUGIN_ROOT / "extensions" / "browser-bridge" / "background.js"
+        bg_src = bg_path.read_text(encoding="utf-8")
+        manifest = json.loads((PLUGIN_ROOT / "extensions" / "browser-bridge" / "manifest.json").read_text(encoding="utf-8"))
+        ver = str(manifest.get("version") or "")
+        ver_tuple = tuple(int(p) for p in ver.split(".") if p.isdigit())
+        self.assertGreaterEqual(ver_tuple, (2, 6, 2), f"Expected extension version >= 2.6.2, got {ver!r}")
+        self.assertIn(f'const EXT_VERSION = "{ver}";', bg_src)
+        for token in (
+            "focus_window",
+            "chrome_window_id",
+            "window_bounds",
+            "probe_hidden",
+            "PAGE_NAVIGATED",
+            "tab_hidden",
+            "tab_occluded_throttled",
+            "opened_tabs",
+            "dispatchTrustedMouseClickViaDebugger",
+            "pageArmClickProbe",
+            "pageConsumeClickProbe",
+            "pageArmWindowOpenSpy",
+            "pageConsumeWindowOpenSpy",
+            "blocked_open_urls",
+            "__wguiLastSelectOption",
+            "in_viewport",
+            "pageDismissSelectDom",
+            "dom_click_fallback_tab_create",
+            "tab_occluded_popup_blocked",
+            "dropped_while_occluded",
+            "executeSelectOption",
+            "pageSetDate",
+            "domcontentloaded",
+        ):
+            self.assertIn(token, bg_src, f"background.js missing v2.6.1 feature token: {token}")
+
+        # Verify Direct CDP bridge DOM click fallback dispatches full mousedown + pointerdown chain + probes + spy
+        cdp_src = (PLUGIN_ROOT / "skills" / "windows-gui" / "scripts" / "cdp_bridge.py").read_text(encoding="utf-8")
+        for token in (
+            "_JS_DISPATCH_DOM_CLICK",
+            "PointerEvent('pointerdown'",
+            "MouseEvent('mousedown'",
+            "_JS_ARM_CLICK_PROBE",
+            "_JS_ARM_OPEN_SPY",
+            "__wguiLastSelectOption",
+            "in_viewport",
+            "dom_trigger_retry",
+            "tab_occluded_popup_blocked",
+        ):
+            self.assertIn(token, cdp_src, f"cdp_bridge.py missing v2.6.1 parity token: {token}")
+
+        # Verify bg_toast renders '不影响当前使用' as a distinct tinted badge chip
+        ov_src = (PLUGIN_ROOT / "skills" / "windows-gui" / "scripts" / "gui_overlay.py").read_text(encoding="utf-8")
+        self.assertIn('badge_txt = "不影响当前使用"', ov_src)
+        im_bg_det = gui_overlay.render_pill_image("bg_toast", "browser|Chrome|投递字节算法岗", scale=1.0)
+        im_bg_plain = gui_overlay.render_pill_image("bg_toast", "browser|Chrome", scale=1.0)
+        self.assertGreater(im_bg_det.width, im_bg_plain.width)
+
+        # Verify wait_for timeout propagates tab_hidden + hint='tab_occluded_throttled'
+        browser_ext_bridge.handle_poll(
+            client_info={"browser": "Chrome", "extension_version": "2.6.0", "tabs": [{"id": "5", "title": "Hidden", "url": "https://spa.local"}]},
+            wait_ms=0,
+        )
+        with mock.patch.object(
+            browser_ext_bridge,
+            "call",
+            return_value={
+                "ok": True,
+                "bridge": "extension",
+                "extension_connected": True,
+                "matched": False,
+                "tab_hidden": True,
+                "url": "https://spa.local",
+                "title": "Hidden",
+            },
+        ):
+            wt = mcp_server.gui_browser_cdp(action="wait_for", tab_id="5", text="永远不会出现", timeout_ms=300)
+            self.assertFalse(wt["ok"])
+            self.assertTrue(wt["timed_out"])
+            self.assertTrue(wt["tab_hidden"])
+            self.assertEqual(wt.get("hint"), "tab_occluded_throttled")
+
+    def test_live_headless_chrome_wave2_acceptance_e2e(self):
+        """Real headless Chromium E2E verifying all Wave 2 browser upgrades: PAGE_NAVIGATED, opened_tabs, select_option, set_date, domcontentloaded, tab_hidden."""
+        import http.server
+        import socketserver
+
+        exe = None
+        for cand in ("chrome", "msedge"):
+            try:
+                p = desktop_scope.launch_executable(cand)
+                if isinstance(p, Path) and p.is_file():
+                    exe = p
+                    break
+            except Exception:
+                continue
+        if exe is None:
+            self.skipTest("Chrome/Edge not installed.")
+
+        main_html = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>Wave2 E2E Bench</title>
+<style>
+  .ant-select-dropdown { position: fixed; top: 180px; left: 40px; width: 200px; background: #fff; border: 1px solid #888; display: none; z-index: 9999; }
+  .ant-select-dropdown.open { display: block; }
+  .ant-select-item-option { padding: 6px 10px; cursor: pointer; }
+  .job-card { display: inline-block; padding: 10px 16px; border: 1px solid #333; cursor: pointer; margin: 6px; }
+</style></head>
+<body>
+  <img src="/slow-img.png" alt="slow" width="2" height="2" />
+  <div class="ant-form-item">
+    <label for="degreeSelect">学历</label>
+    <select id="degreeSelect"><option value="">请选择</option><option value="bachelor">本科</option><option value="master">硕士</option></select>
+  </div>
+
+  <div class="ant-form-item">
+    <div class="ant-form-item-label"><label>期望部门</label></div>
+    <div class="ant-select" id="deptSelect">
+      <div class="ant-select-selector" role="combobox" onclick="document.getElementById('deptPortal').classList.toggle('open')">
+        <span class="ant-select-selection-item" id="deptVal">请选择部门</span>
+      </div>
+    </div>
+  </div>
+  <div id="deptPortal" class="ant-select-dropdown">
+    <div class="ant-select-item-option" role="option" onclick="document.getElementById('deptVal').innerText='基础架构'; document.getElementById('deptPortal').classList.remove('open');">基础架构</div>
+    <div class="ant-select-item-option" role="option" onclick="document.getElementById('deptVal').innerText='大模型算法'; document.getElementById('deptPortal').classList.remove('open');">大模型算法</div>
+  </div>
+
+  <div class="ant-form-item">
+    <div class="ant-form-item-label"><label>期望城市</label></div>
+    <div class="ant-select" id="cityMulti">
+      <div class="ant-select-selector" role="combobox" onclick="document.getElementById('cityPortal').classList.add('open')">
+        <span id="cityTags"></span>
+      </div>
+    </div>
+  </div>
+  <div id="cityPortal" class="ant-select-dropdown" style="top:260px;">
+    <div class="ant-select-item-option" role="option" onclick="window.__toggleCity('北京')">北京</div>
+    <div class="ant-select-item-option" role="option" onclick="window.__toggleCity('上海')">上海</div>
+    <div class="ant-select-item-option" role="option" onclick="window.__toggleCity('深圳')">深圳</div>
+  </div>
+
+  <div class="ant-form-item">
+    <div class="ant-form-item-label"><label>实习时间</label></div>
+    <div class="ant-picker-range">
+      <input id="startDate" readonly placeholder="开始月份" />
+      <input id="endDate" readonly placeholder="结束月份" />
+    </div>
+  </div>
+
+  <div class="job-card" id="jobCard1" onclick="window.open('/job/42', '_blank')">大模型研发工程师（校招）</div>
+
+  <script>
+    window.__cities = [];
+    window.__toggleCity = (c) => {
+      if (!window.__cities.includes(c)) window.__cities.push(c);
+      document.getElementById('cityTags').innerHTML = window.__cities.map(x => `<span class="ant-select-selection-item">${x}</span>`).join('');
+    };
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') document.getElementById('cityPortal').classList.remove('open');
+    });
+  </script>
+</body></html>""".encode("utf-8")
+        job_html = b"<!doctype html><html><head><meta charset='utf-8'><title>Job 42 Detail</title></head><body><h1>JOB_42_OPENED</h1></body></html>"
+        arrived_html = b"<!doctype html><html><head><meta charset='utf-8'><title>Arrived</title></head><body><h1>ARRIVED_FAST</h1></body></html>"
+        blank_html = b"<!doctype html><html><head><meta charset='utf-8'><title>Blank Hidden</title></head><body><div id='root'></div></body></html>"
+
+        class _Wave2Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                try:
+                    if self.path.startswith("/slow-img"):
+                        time.sleep(3.5)
+                        self.send_response(200)
+                        self.send_header("Content-Type", "image/png")
+                        self.end_headers()
+                        self.wfile.write(b"")
+                        return
+                    if self.path.startswith("/job/42"):
+                        body = job_html
+                    elif self.path.startswith("/arrived"):
+                        body = arrived_html
+                    elif self.path.startswith("/blank"):
+                        body = blank_html
+                    else:
+                        body = main_html
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+
+            def log_message(self, *args):
+                pass
+
+        class _ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2:
+            s1.bind(("127.0.0.1", 0))
+            http_port = int(s1.getsockname()[1])
+            s2.bind(("127.0.0.1", 0))
+            cdp_port = int(s2.getsockname()[1])
+
+        srv = _ThreadedHTTPServer(("127.0.0.1", http_port), _Wave2Handler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+
+        with tempfile.TemporaryDirectory(prefix="wgui-v26-w2-") as tmp:
+            prof = Path(tmp) / "prof"
+            url_main = f"http://127.0.0.1:{http_port}/bench"
+            url_arrived = f"http://127.0.0.1:{http_port}/arrived"
+            url_blank = f"http://127.0.0.1:{http_port}/blank"
+            proc = subprocess.Popen(
+                [
+                    str(exe),
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    f"--remote-debugging-port={cdp_port}",
+                    f"--user-data-dir={prof}",
+                    "about:blank",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            try:
+                deadline = time.monotonic() + 12.0
+                main_tab_id = None
+                while time.monotonic() < deadline:
+                    d = cdp_bridge.discover(port=cdp_port, timeout=0.5)
+                    if d.get("ok") and d.get("tabs"):
+                        main_tab_id = d["tabs"][0]["id"]
+                        break
+                    time.sleep(0.2)
+                self.assertIsNotNone(main_tab_id, "Headless Chrome did not start")
+
+                # 1. P1 #7: navigate(wait_until='domcontentloaded') returns fast despite 3.5s slow image!
+                t_nav = time.perf_counter()
+                nav_dcl = mcp_server.gui_browser_cdp(
+                    action="navigate",
+                    port=cdp_port,
+                    tab_id=main_tab_id,
+                    url=url_main,
+                    wait_until="domcontentloaded",
+                    timeout_ms=10000,
+                )
+                dcl_s = time.perf_counter() - t_nav
+                self.assertTrue(nav_dcl["ok"], nav_dcl)
+                self.assertEqual(nav_dcl["wait_until"], "domcontentloaded")
+                self.assertIn("tab_hidden", nav_dcl)
+                self.assertLess(dcl_s, 2.5, f"domcontentloaded waited on 3.5s slow image ({dcl_s:.2f}s)")
+
+                # 2. P1 #6: select_option on native <select>, custom AntD single portal, and custom multi-select portal!
+                so_native = mcp_server.gui_browser_cdp(
+                    action="select_option", port=cdp_port, tab_id=main_tab_id, selector="#degreeSelect", option_text="硕士"
+                )
+                self.assertTrue(so_native["ok"], so_native)
+                self.assertEqual(so_native["method"], "native_select")
+                self.assertEqual(so_native["value_after"], "硕士")
+
+                so_single = mcp_server.gui_browser_cdp(
+                    action="select_option", port=cdp_port, tab_id=main_tab_id, label="期望部门", option_text="大模型算法"
+                )
+                self.assertTrue(so_single["ok"], so_single)
+                self.assertEqual(so_single["method"], "custom_portal_select")
+                self.assertIn("大模型算法", so_single["value_after"])
+
+                so_multi = mcp_server.gui_browser_cdp(
+                    action="select_option",
+                    port=cdp_port,
+                    tab_id=main_tab_id,
+                    selector="#cityMulti",
+                    option_text=["北京", "上海"],
+                    multiple=True,
+                )
+                self.assertTrue(so_multi["ok"], so_multi)
+                self.assertIn("北京", so_multi["value_after"])
+                self.assertIn("上海", so_multi["value_after"])
+
+                # 3. P1 #6 bonus: set_date on readonly range inputs
+                sd = mcp_server.gui_browser_cdp(
+                    action="set_date", port=cdp_port, tab_id=main_tab_id, label="实习时间", text="2025-09 ~ 2026-06"
+                )
+                self.assertTrue(sd["ok"], sd)
+                self.assertEqual(sd["values_after"], ["2025-09", "2026-06"])
+
+                # 4. P1 #5: click_text on job card triggers window.open with real userGesture & returns opened_tabs!
+                ck = mcp_server.gui_browser_cdp(
+                    action="click_text", port=cdp_port, tab_id=main_tab_id, text="大模型研发工程师"
+                )
+                self.assertTrue(ck["ok"], ck)
+                self.assertTrue(ck.get("opened_tabs"), f"Expected opened_tabs from window.open, got: {ck}")
+                self.assertTrue(any("/job/42" in t.get("url", "") for t in ck["opened_tabs"]), ck["opened_tabs"])
+
+                # 5. P0 #3: eval_js triggering full-page navigation fast-fails with PAGE_NAVIGATED (<2s vs 15s timeout!)
+                t_jump = time.perf_counter()
+                ev_nav = mcp_server.gui_browser_cdp(
+                    action="eval_js",
+                    port=cdp_port,
+                    tab_id=main_tab_id,
+                    expression=f"(async () => {{ setTimeout(() => {{ location.href = {json.dumps(url_arrived)}; }}, 80); await new Promise(r => setTimeout(r, 12000)); return 'late'; }})()",
+                    await_promise=True,
+                    timeout_ms=12000,
+                )
+                jump_s = time.perf_counter() - t_jump
+                self.assertFalse(ev_nav["ok"], ev_nav)
+                self.assertEqual(ev_nav.get("error_code"), "PAGE_NAVIGATED", ev_nav)
+                self.assertLess(jump_s, 2.5, f"eval_js PAGE_NAVIGATED took too long: {jump_s:.2f}s")
+
+                # 6. P1 #4: tab_hidden + hint='tab_occluded_throttled' on blank hidden page
+                mcp_server.gui_browser_cdp(action="navigate", port=cdp_port, tab_id=main_tab_id, url=url_blank, wait_until="domcontentloaded")
+                mcp_server.gui_browser_cdp(
+                    action="eval_js",
+                    port=cdp_port,
+                    tab_id=main_tab_id,
+                    expression="Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }); true",
+                    await_promise=False,
+                )
+                gt_hid = mcp_server.gui_browser_cdp(action="get_text", port=cdp_port, tab_id=main_tab_id)
+                self.assertTrue(gt_hid["ok"])
+                self.assertTrue(gt_hid["tab_hidden"])
+                self.assertEqual(gt_hid.get("hint"), "tab_occluded_throttled")
+
+                sf_hid = mcp_server.gui_browser_cdp(action="snapshot_form", port=cdp_port, tab_id=main_tab_id)
+                self.assertTrue(sf_hid["ok"])
+                self.assertTrue(sf_hid["tab_hidden"])
+                self.assertEqual(sf_hid.get("hint"), "tab_occluded_throttled")
+
+                wf_hid = mcp_server.gui_browser_cdp(action="wait_for", port=cdp_port, tab_id=main_tab_id, text="MISSING_TEXT", timeout_ms=400)
+                self.assertFalse(wf_hid["ok"])
+                self.assertTrue(wf_hid["tab_hidden"])
+                self.assertEqual(wf_hid.get("hint"), "tab_occluded_throttled")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except Exception:
+                    proc.kill()
+
+    def test_live_headless_chrome_occluded_fallback_and_open_spy_e2e(self):
+        """Real headless Chromium E2E for v2.6.1: occluded mousedown select_option, covered-trigger DOM retry, off-viewport fallback + window.open spy."""
+        import http.server
+        import socketserver
+
+        exe = None
+        for cand in ("chrome", "msedge"):
+            try:
+                p = desktop_scope.launch_executable(cand)
+                if isinstance(p, Path) and p.is_file():
+                    exe = p
+                    break
+            except Exception:
+                continue
+        if exe is None:
+            self.skipTest("Chrome/Edge not installed.")
+
+        bench_html = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>v2.6.1 Occlusion & Fallback E2E</title>
+<style>
+  .ant-select-dropdown { position: fixed; top: 180px; left: 40px; width: 220px; background: #fff; border: 1px solid #888; display: none; z-index: 9999; }
+  .ant-select-dropdown.open { display: block; }
+  .ant-select-item-option { padding: 6px 10px; cursor: pointer; }
+  #coveredWrap { position: relative; display: inline-block; margin-top: 20px; }
+  #coverShield { position: absolute; inset: 0; z-index: 50000; background: rgba(0,0,0,0.01); }
+  #offscreenBtn, #offscreenBlankBtn { position: fixed; left: -1200px; top: 40px; width: 120px; height: 32px; }
+</style></head>
+<body>
+  <div class="ant-form-item">
+    <div class="ant-form-item-label"><label>后台多选城市</label></div>
+    <div class="ant-select" id="hiddenMulti">
+      <div class="ant-select-selector" role="combobox" id="hiddenMultiTrigger">
+        <span id="hiddenMultiTags"></span>
+      </div>
+    </div>
+  </div>
+  <div id="hiddenPortal" class="ant-select-dropdown">
+    <div class="ant-select-item-option" role="option" data-city="北京">北京</div>
+    <div class="ant-select-item-option" role="option" data-city="上海">上海</div>
+    <div class="ant-select-item-option" role="option" data-city="杭州">杭州</div>
+  </div>
+
+  <div id="coveredWrap">
+    <div class="ant-select" id="coveredSelect" style="width:180px;height:36px;border:1px solid #555;">
+      <div class="ant-select-selector" role="combobox" id="coveredTrigger" style="width:180px;height:36px;">
+        <span class="ant-select-selection-item" id="coveredVal">请选择岗位</span>
+      </div>
+    </div>
+    <div id="coverShield" onmousedown="event.stopPropagation();" onclick="event.stopPropagation();"></div>
+  </div>
+  <div id="coveredPortal" class="ant-select-dropdown" style="top:280px;">
+    <div class="ant-select-item-option" role="option" onclick="document.getElementById('coveredVal').innerText='算法工程师'; document.getElementById('coveredPortal').classList.remove('open');">算法工程师</div>
+    <div class="ant-select-item-option" role="option" onclick="document.getElementById('coveredVal').innerText='后端开发'; document.getElementById('coveredPortal').classList.remove('open');">后端开发</div>
+  </div>
+
+  <button id="offscreenBtn" type="button" onclick="window.open('/blocked-job', '_blank')">打开职位详情</button>
+  <button id="offscreenBlankBtn" type="button" onclick="window.open('', '_blank')">打开空白弹窗</button>
+
+  <script>
+    // 1. AntD-style mousedown-only multi-select trigger & options
+    window.__pickedCities = [];
+    document.getElementById('hiddenMultiTrigger').addEventListener('mousedown', () => {
+      document.getElementById('hiddenPortal').classList.add('open');
+    });
+    for (const el of document.querySelectorAll('#hiddenPortal .ant-select-item-option')) {
+      el.addEventListener('mousedown', () => {
+        const c = el.getAttribute('data-city');
+        if (!window.__pickedCities.includes(c)) window.__pickedCities.push(c);
+        document.getElementById('hiddenMultiTags').innerHTML = window.__pickedCities.map(x => `<span class="ant-select-selection-item">${x}</span>`).join('');
+      });
+    }
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') document.getElementById('hiddenPortal').classList.remove('open');
+    });
+
+    // 2. Covered trigger opens only on direct trigger mousedown/click (blocked by #coverShield at cx,cy!)
+    document.getElementById('coveredTrigger').addEventListener('mousedown', () => {
+      document.getElementById('coveredPortal').classList.add('open');
+    });
+
+    // 3. Keep off-viewport buttons offscreen even after scrollIntoView to deterministically exercise out_of_viewport -> dom_click_fallback!
+    for (const id of ['offscreenBtn', 'offscreenBlankBtn']) {
+      document.getElementById(id).scrollIntoView = function() {};
+    }
+  </script>
+</body></html>""".encode("utf-8")
+        job_html = b"<!doctype html><html><head><meta charset='utf-8'><title>Blocked Job Opened</title></head><body><h1>RECOVERED_JOB_TAB</h1></body></html>"
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                try:
+                    body = job_html if self.path.startswith("/blocked-job") else bench_html
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+
+            def log_message(self, *args):
+                pass
+
+        class _ThreadedSrv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2:
+            s1.bind(("127.0.0.1", 0))
+            http_port = int(s1.getsockname()[1])
+            s2.bind(("127.0.0.1", 0))
+            cdp_port = int(s2.getsockname()[1])
+
+        srv = _ThreadedSrv(("127.0.0.1", http_port), _H)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+
+        with tempfile.TemporaryDirectory(prefix="wgui-v261-e2e-") as tmp:
+            prof = Path(tmp) / "prof"
+            url_bench = f"http://127.0.0.1:{http_port}/bench"
+            proc = subprocess.Popen(
+                [
+                    str(exe),
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    f"--remote-debugging-port={cdp_port}",
+                    f"--user-data-dir={prof}",
+                    url_bench,
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            try:
+                deadline = time.monotonic() + 12.0
+                tab_id = None
+                while time.monotonic() < deadline:
+                    d = cdp_bridge.discover(port=cdp_port, timeout=0.5)
+                    if d.get("ok") and d.get("tabs"):
+                        nav0 = cdp_bridge.navigate(url_bench, port=cdp_port, wait_until="load", timeout_ms=8000)
+                        if nav0.get("ok"):
+                            tab_id = nav0["tab_id"]
+                            break
+                    time.sleep(0.2)
+                self.assertIsNotNone(tab_id, "Headless Chrome did not become ready")
+
+                # 1. Foreground covered trigger -> CDP mouse hits #coverShield (portal empty) -> automatic DOM retry opens portal!
+                so_cov = mcp_server.gui_browser_cdp(
+                    action="select_option",
+                    port=cdp_port,
+                    tab_id=tab_id,
+                    selector="#coveredSelect",
+                    option_text="算法工程师",
+                )
+                self.assertTrue(so_cov["ok"], so_cov)
+                self.assertEqual(so_cov.get("open_method"), "dom_trigger_retry", so_cov)
+                self.assertEqual(so_cov.get("value_after"), "算法工程师")
+
+                # 2. Occluded tab (document.hidden === true) + mousedown-only AntD multi-select -> direct DOM mousedown succeeds!
+                mcp_server.gui_browser_cdp(
+                    action="eval_js",
+                    port=cdp_port,
+                    tab_id=tab_id,
+                    expression="Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }); true",
+                    await_promise=False,
+                )
+                so_hid = mcp_server.gui_browser_cdp(
+                    action="select_option",
+                    port=cdp_port,
+                    tab_id=tab_id,
+                    selector="#hiddenMulti",
+                    option_text=["北京", "上海"],
+                    multiple=True,
+                )
+                self.assertTrue(so_hid["ok"], so_hid)
+                self.assertTrue(so_hid.get("tab_hidden"))
+                self.assertEqual(so_hid.get("open_method"), "dom_trigger_click")
+                self.assertEqual(so_hid.get("option_click_method"), "dom_option_click")
+                self.assertIn("北京", so_hid.get("value_after", ""))
+                self.assertIn("上海", so_hid.get("value_after", ""))
+                # Multi-select DOM Escape closed portal cleanly
+                portal_open = mcp_server.gui_browser_cdp(
+                    action="eval_js",
+                    port=cdp_port,
+                    tab_id=tab_id,
+                    expression="document.getElementById('hiddenPortal').classList.contains('open')",
+                    await_promise=False,
+                )
+                self.assertFalse(portal_open["value"], "Multi-select portal should be closed by DOM Escape fallback")
+
+                # 3. Simulate Chromium popup blocker returning null from window.open during dom_click_fallback!
+                mcp_server.gui_browser_cdp(
+                    action="eval_js",
+                    port=cdp_port,
+                    tab_id=tab_id,
+                    expression="window.open = function() { return null; }; true",
+                    await_promise=False,
+                )
+                ck_url = mcp_server.gui_browser_cdp(
+                    action="click_text",
+                    port=cdp_port,
+                    tab_id=tab_id,
+                    text="打开职位详情",
+                )
+                self.assertTrue(ck_url["ok"], ck_url)
+                self.assertTrue(ck_url.get("tab_hidden"))
+                self.assertEqual(ck_url.get("debugger_fallback_reason"), "out_of_viewport")
+                self.assertTrue(ck_url.get("popup_blocked"))
+                self.assertTrue(any("/blocked-job" in u for u in ck_url.get("blocked_open_urls", [])), ck_url)
+                self.assertEqual(ck_url.get("method"), "dom_click_fallback_tab_create")
+                self.assertTrue(any("/blocked-job" in t.get("url", "") for t in ck_url.get("opened_tabs", [])), ck_url)
+
+                # 4. Empty window.open("") blocked -> no blank tab created, returns hint='tab_occluded_popup_blocked'
+                ck_blank = mcp_server.gui_browser_cdp(
+                    action="click_text",
+                    port=cdp_port,
+                    tab_id=tab_id,
+                    text="打开空白弹窗",
+                )
+                self.assertTrue(ck_blank["ok"], ck_blank)
+                self.assertTrue(ck_blank.get("popup_blocked"))
+                self.assertEqual(ck_blank.get("method"), "dom_click_fallback")
+                self.assertEqual(ck_blank.get("hint"), "tab_occluded_popup_blocked")
+                self.assertEqual(ck_blank.get("opened_tabs"), [])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except Exception:
+                    proc.kill()
+
+    def test_activate_tab_focus_window_win32_disambiguation_fallback_and_cdp_parity(self):
+        """Verify activate_tab(focus_window=False vs True): zero focus steal in bg, multi-window title/DPI disambiguation, Win32 force_focus, visibility convergence, graceful fallback, and CDP parity."""
+        from unittest import mock
+
+        browser_ext_bridge.handle_poll(
+            client_info={"browser": "Chrome", "extension_version": "2.6.2", "tabs": [{"id": "42", "title": "字节跳动校招", "url": "https://jobs.bytedance.com/apply"}]},
+            wait_ms=0,
+        )
+
+        # 1. focus_window=False: stays 100% background, zero Win32 force_focus_window call, mutating_count == 0
+        with mock.patch.object(
+            browser_ext_bridge,
+            "call",
+            return_value={
+                "ok": True,
+                "bridge": "extension",
+                "extension_connected": True,
+                "tab_id": "42",
+                "activated": True,
+                "tab_title": "字节跳动校招",
+                "tab_url": "https://jobs.bytedance.com/apply",
+                "window_focused": False,
+            },
+        ), mock.patch.object(desktop_scope, "force_focus_window") as m_ff_bg:
+            r_bg = json.loads(
+                mcp_server.gui_script(
+                    session_id="sess-act-bg",
+                    task="后台切标签测试",
+                    code="return gui.cdp('activate_tab', tab_id='42', focus_window=False)",
+                )[0].text
+            )
+            self.assertTrue(r_bg["ok"], r_bg)
+            self.assertEqual(r_bg["mutating_count"], 0)
+            self.assertFalse(r_bg["result"]["window_focused"])
+            m_ff_bg.assert_not_called()
+
+        # 2. focus_window=True with 2 Chrome windows: title match selects w-200, Win32 force_focus bypasses OS lock,
+        #    and probe_hidden converges document.hidden True -> False!
+        two_wins = [
+            {"id": "w-100", "app": "chrome", "title": "哔哩哔哩 - Google Chrome", "is_focused": False, "bounds": {"x": 0, "y": 0, "width": 1200, "height": 800}},
+            {"id": "w-200", "app": "chrome", "title": "字节跳动校招 - Google Chrome", "is_focused": False, "bounds": {"x": 150, "y": 120, "width": 1800, "height": 1200}},
+        ]
+        probe_calls = {"n": 0}
+
+        def fake_ext_call(action, params=None, **kw):
+            if action == "activate_tab":
+                return {
+                    "ok": True,
+                    "bridge": "extension",
+                    "extension_connected": True,
+                    "tab_id": "42",
+                    "activated": True,
+                    "tab_title": "字节跳动校招",
+                    "tab_url": "https://jobs.bytedance.com/apply",
+                    "chrome_window_id": 9,
+                    "window_bounds": {"left": 100, "top": 80, "width": 1200, "height": 800},
+                    "window_focused": False,  # OS ForegroundLockTimeout blocked chrome.windows.update!
+                }
+            if action == "probe_hidden":
+                probe_calls["n"] += 1
+                return {"ok": True, "bridge": "extension", "extension_connected": True, "tab_id": "42", "tab_hidden": probe_calls["n"] < 2}
+            return {"ok": True, "bridge": "extension", "extension_connected": True}
+
+        with mock.patch.object(browser_ext_bridge, "call", side_effect=fake_ext_call), \
+            mock.patch.object(mcp_server, "_list_live_windows", return_value=(True, two_wins, None)), \
+            mock.patch.object(desktop_scope, "foreground_window", return_value=99999), \
+            mock.patch.object(desktop_scope, "is_minimized", return_value=False), \
+            mock.patch.object(desktop_scope, "force_focus_window", return_value=True) as m_ff_fg:
+            r_fg = mcp_server.gui_browser_cdp(action="activate_tab", tab_id="42", focus_window=True)
+            self.assertTrue(r_fg["ok"], r_fg)
+            self.assertTrue(r_fg["activated"])
+            self.assertTrue(r_fg["window_focused"])
+            self.assertEqual(r_fg["window_id"], "w-200")
+            self.assertEqual(r_fg["focus_method"], "win32_force_focus")
+            self.assertIs(r_fg.get("tab_hidden"), False)
+            m_ff_fg.assert_called_once_with("w-200")
+            self.assertEqual(probe_calls["n"], 2)
+
+        # 2b. DPI-aware bounds disambiguation when two Chrome windows share identical titles
+        dup_wins = [
+            {"id": "w-301", "app": "chrome", "title": "新标签页 - Google Chrome", "is_focused": True, "bounds": {"x": 0, "y": 0, "width": 1200, "height": 800}},
+            {"id": "w-302", "app": "chrome", "title": "新标签页 - Google Chrome", "is_focused": False, "bounds": {"x": 150, "y": 120, "width": 1800, "height": 1200}},
+        ]
+        with mock.patch.object(mcp_server, "_list_live_windows", return_value=(True, dup_wins, None)):
+            picked_wid = mcp_server._find_browser_window_id(
+                "Chrome",
+                tab_title="新标签页",
+                window_bounds={"left": 100, "top": 80, "width": 1200, "height": 800},  # 150% DPI -> w-302!
+            )
+            self.assertEqual(picked_wid, "w-302")
+
+        # 3. No matching browser window / Win32 focus failure degrades gracefully while preserving ok=True, activated=True
+        with mock.patch.object(
+            browser_ext_bridge,
+            "call",
+            return_value={
+                "ok": True,
+                "bridge": "extension",
+                "extension_connected": True,
+                "tab_id": "42",
+                "activated": True,
+                "tab_title": "字节跳动校招",
+                "window_focused": False,
+            },
+        ), mock.patch.object(mcp_server, "_list_live_windows", return_value=(True, [], None)), \
+            mock.patch.object(desktop_scope, "visible_top_windows", return_value=[]):
+            r_nowin = mcp_server.gui_browser_cdp(action="activate_tab", tab_id="42", focus_window=True)
+            self.assertTrue(r_nowin["ok"], r_nowin)
+            self.assertTrue(r_nowin["activated"])
+            self.assertFalse(r_nowin["window_focused"])
+            self.assertEqual(r_nowin.get("focus_warning"), "browser_window_not_found")
+
+        with mock.patch.object(
+            browser_ext_bridge,
+            "call",
+            return_value={
+                "ok": True,
+                "bridge": "extension",
+                "extension_connected": True,
+                "tab_id": "42",
+                "activated": True,
+                "tab_title": "字节跳动校招",
+                "window_focused": False,
+            },
+        ), mock.patch.object(mcp_server, "_list_live_windows", return_value=(True, two_wins, None)), \
+            mock.patch.object(desktop_scope, "foreground_window", return_value=99999), \
+            mock.patch.object(desktop_scope, "is_minimized", return_value=False), \
+            mock.patch.object(desktop_scope, "force_focus_window", return_value=False):
+            r_fail = mcp_server.gui_browser_cdp(action="activate_tab", tab_id="42", focus_window=True)
+            self.assertTrue(r_fail["ok"], r_fail)
+            self.assertTrue(r_fail["activated"])
+            self.assertFalse(r_fail["window_focused"])
+            self.assertEqual(r_fail.get("focus_warning"), "win32_force_focus_failed")
+
+        # 4. Direct CDP path parity: cdp_bridge.activate_tab(with tab_title) + focus_window=True calls force_focus_window("w-200")
+        browser_ext_bridge.reset()
+        with mock.patch.object(
+            cdp_bridge,
+            "activate_tab",
+            return_value={
+                "ok": True,
+                "cdp_available": True,
+                "port": 9222,
+                "tab_id": "CDP-42",
+                "activated": True,
+                "tab_title": "字节跳动校招",
+                "tab_url": "https://jobs.bytedance.com/apply",
+                "window_focused": False,
+            },
+        ), mock.patch.object(
+            cdp_bridge,
+            "eval_js",
+            return_value={"ok": True, "cdp_available": True, "value": False},
+        ), mock.patch.object(mcp_server, "_list_live_windows", return_value=(True, two_wins, None)), \
+            mock.patch.object(desktop_scope, "foreground_window", return_value=99999), \
+            mock.patch.object(desktop_scope, "is_minimized", return_value=False), \
+            mock.patch.object(desktop_scope, "force_focus_window", return_value=True) as m_ff_cdp:
+            r_cdp = mcp_server.gui_browser_cdp(action="activate_tab", port=9222, tab_id="CDP-42", focus_window=True)
+            self.assertTrue(r_cdp["ok"], r_cdp)
+            self.assertTrue(r_cdp["window_focused"])
+            self.assertEqual(r_cdp["window_id"], "w-200")
+            self.assertEqual(r_cdp["focus_method"], "win32_force_focus")
+            self.assertIs(r_cdp.get("tab_hidden"), False)
+            m_ff_cdp.assert_called_once_with("w-200")
+
+
+# ---------------------------------------------------------------------------
+# Group 17: v2.6.3 AntD v3 set_date, eval_js CSP Debugger Fallback & Top-Modal click_text
+# ---------------------------------------------------------------------------
+class TestGroup17V263AntdV3CspAndTopModal(unittest.TestCase):
+    def setUp(self):
+        browser_ext_bridge.reset()
+
+    def tearDown(self):
+        browser_ext_bridge.reset()
+
+    @staticmethod
+    def _extract_js_function(source: str, signature_prefix: str) -> str:
+        """Extract a top-level JS function definition by balanced brace scanning."""
+        start = source.find(signature_prefix)
+        if start < 0:
+            raise AssertionError(f"Could not find JS function starting with: {signature_prefix!r}")
+        brace_open = source.find("{", start)
+        if brace_open < 0:
+            raise AssertionError(f"No opening brace for {signature_prefix!r}")
+        depth = 0
+        i = brace_open
+        in_str: str | None = None
+        escaped = False
+        in_line_comment = False
+        in_block_comment = False
+        n = len(source)
+        while i < n:
+            ch = source[i]
+            nxt = source[i + 1] if i + 1 < n else ""
+            if in_line_comment:
+                if ch == "\n":
+                    in_line_comment = False
+                i += 1
+                continue
+            if in_block_comment:
+                if ch == "*" and nxt == "/":
+                    in_block_comment = False
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if in_str is not None:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == in_str:
+                    in_str = None
+                i += 1
+                continue
+            if ch == "/" and nxt == "/":
+                in_line_comment = True
+                i += 2
+                continue
+            if ch == "/" and nxt == "*":
+                in_block_comment = True
+                i += 2
+                continue
+            if ch in ('"', "'", "`"):
+                in_str = ch
+                i += 1
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return source[start : i + 1]
+            i += 1
+        raise AssertionError(f"Unbalanced braces for {signature_prefix!r}")
+
+    def test_extension_eval_js_csp_debugger_fallback_unit(self):
+        """Run real background.js runEvalJsWithNavGuard in Node.js to verify CSP unsafe-eval -> chrome.debugger Runtime.evaluate fallback, bare object & comment handling, PAGE_NAVIGATED fast-fail, and non-CSP isolation."""
+        ext_dir = PLUGIN_ROOT / "extensions" / "browser-bridge"
+        manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
+        ver = str(manifest.get("version") or "")
+        ver_tuple = tuple(int(p) for p in ver.split(".") if p.isdigit())
+        self.assertGreaterEqual(ver_tuple, (2, 6, 3), f"Expected extension version >= 2.6.3, got {ver!r}")
+
+        bg_path = ext_dir / "background.js"
+        harness_js = r"""
+const fs = require('fs');
+const vm = require('vm');
+const bgSrc = fs.readFileSync(process.argv[1], 'utf8');
+
+const tabUpdateListeners = new Set();
+const tabRemoveListeners = new Set();
+let mode = 'csp_ok';
+const calls = { attach: [], send: [], detach: [], exec: [] };
+
+const chromeMock = {
+  runtime: { onInstalled: { addListener() {} }, onStartup: { addListener() {} }, onMessage: { addListener() {} } },
+  alarms: { create() {}, onAlarm: { addListener() {} } },
+  action: { setBadgeText() {}, setBadgeBackgroundColor() {} },
+  storage: { local: { get: async () => ({ enabled: false, baseUrl: 'http://127.0.0.1:18765', token: '' }), set: async () => {} } },
+  tabs: {
+    onUpdated: { addListener: (fn) => tabUpdateListeners.add(fn), removeListener: (fn) => tabUpdateListeners.delete(fn) },
+    onRemoved: { addListener: (fn) => tabRemoveListeners.add(fn), removeListener: (fn) => tabRemoveListeners.delete(fn) },
+    get: async (tid) => ({ id: tid, url: mode === 'csp_nav' ? 'https://talent.baidu.com/next' : 'https://talent.baidu.com/jobs/list', discarded: false, status: 'complete' }),
+    query: async () => [],
+  },
+  scripting: {
+    executeScript: async (opts) => {
+      calls.exec.push({ world: opts.world, fn: opts.func && opts.func.name });
+      if (opts.func && opts.func.name === 'pageEvalJs') {
+        if (mode === 'non_csp_err') {
+          return [{ result: { ok: false, error: 'ReferenceError: missingVar is not defined', tab_hidden: false } }];
+        }
+        return [{
+          result: {
+            ok: false,
+            error: "Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script: script-src 'self' *.baidu.com 'unsafe-inline'",
+            tab_hidden: false,
+          }
+        }];
+      }
+      // probeTabHidden / liveness probe in ISOLATED world
+      return [{ result: { hidden: false, text_len: 120 } }];
+    }
+  },
+  debugger: {
+    attach: async (target, ver) => { calls.attach.push({ target, ver }); },
+    detach: async (target) => { calls.detach.push({ target }); },
+    sendCommand: async (target, method, params) => {
+      calls.send.push({ target, method, params });
+      if (mode === 'csp_nav') {
+        return await new Promise(() => {
+          setTimeout(() => {
+            for (const fn of Array.from(tabUpdateListeners)) {
+              fn(target.tabId, { status: 'loading', url: 'https://talent.baidu.com/next' }, { id: target.tabId, url: 'https://talent.baidu.com/next' });
+            }
+          }, 40);
+        });
+      }
+      if (mode === 'csp_obj') {
+        return { result: { type: 'object', value: { a: 1, b: 2 } } };
+      }
+      return { result: { type: 'object', value: { jobs: 42, exprSeen: params.expression } } };
+    }
+  }
+};
+
+const ctx = vm.createContext({
+  chrome: chromeMock,
+  navigator: { userAgent: 'Chrome/130' },
+  fetch: async () => { throw new Error('no fetch in unit test'); },
+  URL, console, setTimeout, clearTimeout, Promise, Date, Math, Number, String, Boolean, Array, Object, Set, Map, Symbol, RegExp, Error, JSON,
+});
+vm.runInContext(bgSrc, ctx);
+
+(async () => {
+  // 1. Strict CSP unsafe-eval error -> automatic debugger Runtime.evaluate fallback
+  mode = 'csp_ok';
+  const r1 = await ctx.runEvalJsWithNavGuard(77, '(async () => ({ jobs: 42 }))() // comment', true, 5000);
+
+  // 2. Bare object literal wrapped cleanly in (\n{...}\n)
+  mode = 'csp_obj';
+  const r2 = await ctx.runEvalJsWithNavGuard(77, '{ a: 1, b: 2 }', false, 5000);
+
+  // 3. PAGE_NAVIGATED fast-fail during CSP debugger fallback + guaranteed detach
+  mode = 'csp_nav';
+  const tNav = Date.now();
+  const r3 = await ctx.runEvalJsWithNavGuard(77, '(async () => { await new Promise(() => {}); })()', true, 8000);
+  const navMs = Date.now() - tNav;
+
+  // 4. Non-CSP runtime error must NOT attach debugger
+  const attachBefore4 = calls.attach.length;
+  mode = 'non_csp_err';
+  const r4 = await ctx.runEvalJsWithNavGuard(77, 'missingVar', true, 5000);
+  const attachAfter4 = calls.attach.length;
+
+  console.log(JSON.stringify({
+    extVersion: vm.runInContext('EXT_VERSION', ctx),
+    r1, r2, r3, navMs, r4,
+    attachCount: calls.attach.length,
+    detachCount: calls.detach.length,
+    attachDelta4: attachAfter4 - attachBefore4,
+    sendCalls: calls.send,
+  }));
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run(
+            ["node", "-e", harness_js, str(bg_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node harness failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
+        out = json.loads(proc.stdout.strip())
+        self.assertEqual(out["extVersion"], ver)
+
+        # 1. CSP fallback succeeded with exact method annotation and awaitPromise=True
+        r1 = out["r1"]
+        self.assertTrue(r1["ok"], r1)
+        self.assertEqual(r1["method"], "debugger_runtime_evaluate_csp_fallback")
+        self.assertEqual(r1["value"]["jobs"], 42)
+        self.assertEqual(r1["value"]["exprSeen"], "(async () => ({ jobs: 42 }))() // comment")
+        self.assertEqual(out["sendCalls"][0]["method"], "Runtime.evaluate")
+        self.assertTrue(out["sendCalls"][0]["params"]["awaitPromise"])
+        self.assertTrue(out["sendCalls"][0]["params"]["returnByValue"])
+
+        # 2. Bare object literal wrapped cleanly with newline guard
+        r2 = out["r2"]
+        self.assertTrue(r2["ok"], r2)
+        self.assertEqual(r2["value"], {"a": 1, "b": 2})
+        self.assertEqual(out["sendCalls"][1]["params"]["expression"], "(\n{ a: 1, b: 2 }\n)")
+        self.assertFalse(out["sendCalls"][1]["params"]["awaitPromise"])
+
+        # 3. PAGE_NAVIGATED fast-fail in <1s and debugger detached every single time
+        r3 = out["r3"]
+        self.assertFalse(r3["ok"], r3)
+        self.assertEqual(r3["error_code"], "PAGE_NAVIGATED")
+        self.assertEqual(r3["method"], "debugger_runtime_evaluate_csp_fallback")
+        self.assertLess(out["navMs"], 1500)
+        self.assertEqual(out["attachCount"], 3)
+        self.assertEqual(out["detachCount"], 3)
+
+        # 4. Non-CSP error returns cleanly without touching chrome.debugger
+        r4 = out["r4"]
+        self.assertFalse(r4["ok"], r4)
+        self.assertIn("ReferenceError", r4["error"])
+        self.assertEqual(out["attachDelta4"], 0)
+
+    def test_live_headless_chrome_v263_antd_v3_set_date_csp_and_top_modal_e2e(self):
+        """Real headless Chromium E2E verifying P0 (set_date false-positive fix + AntD v3 Date/Month/RangePicker + popup cleanup), P1 (strict CSP page), and P2 (multi-layer modal top-priority click_text) across BOTH cdp_bridge AND background.js functions."""
+        import http.server
+        import socketserver
+
+        exe = None
+        for cand in ("chrome", "msedge"):
+            try:
+                p = desktop_scope.launch_executable(cand)
+                if isinstance(p, Path) and p.is_file():
+                    exe = p
+                    break
+            except Exception:
+                continue
+        if exe is None:
+            self.skipTest("Chrome/Edge not installed.")
+
+        antd_html = r"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>v2.6.3 AntD v3 DatePicker E2E</title>
+<style>
+  body { font-family: sans-serif; padding: 30px; }
+  .ant-calendar-picker { display: inline-block; margin: 12px; }
+  .ant-calendar-picker-input { width: 220px; height: 32px; padding: 4px 8px; }
+  .ant-calendar-picker-container { position: fixed; top: 140px; left: 40px; width: 320px; background: #fff; border: 1px solid #999; padding: 8px; z-index: 1050; }
+  .ant-calendar-picker-container.slide-up-enter { opacity: 0; }
+  .ant-calendar-picker-container.slide-up-leave { opacity: 1; }
+  .ant-calendar-picker-container-hidden { display: none !important; }
+  .ant-calendar-range { width: 620px; display: flex; gap: 16px; }
+  .ant-calendar-date, .ant-calendar-month-panel-month, .ant-calendar-year-panel-year { display: inline-block; width: 42px; height: 26px; line-height: 26px; text-align: center; cursor: pointer; margin: 2px; border: 1px solid #eee; }
+  .ant-calendar-selected-day .ant-calendar-date { background: #1890ff; color: #fff; }
+</style></head>
+<body>
+  <!-- Pre-existing stale visible calendar container to verify set_date NEVER touches it -->
+  <div id="staleCal" class="ant-calendar-picker-container" style="left:700px; top:20px; width:140px;">
+    <div class="ant-calendar-header"><span class="ant-calendar-year-select">1999年</span></div>
+  </div>
+
+  <!-- 1. Stubborn controlled readonly input (rolls back direct writes & popup rejects changes, closes on Escape) -->
+  <div class="ant-form-item">
+    <span class="ant-calendar-picker" id="stubbornWrap">
+      <input id="stubbornDate" class="ant-calendar-picker-input" readonly value="2029-04-01" placeholder="yyyy-mm-dd" />
+    </span>
+  </div>
+
+  <!-- 2. AntD v3 DatePicker (controlled readonly outer input initialized to 2029-04-30, same day=30!) -->
+  <div class="ant-form-item">
+    <span class="ant-calendar-picker" id="antdDateWrap">
+      <input id="antdDate" class="ant-calendar-picker-input" readonly value="2029-04-30" placeholder="yyyy-mm-dd" />
+    </span>
+  </div>
+
+  <!-- 3. AntD v3 MonthPicker (controlled readonly, supports year panel + decade buttons + prev/next year + 12 month cells) -->
+  <div class="ant-form-item">
+    <span class="ant-calendar-picker" id="antdMonthWrap">
+      <input id="antdMonth" class="ant-calendar-picker-input" readonly value="2024-09" placeholder="yyyy-mm" />
+    </span>
+  </div>
+
+  <!-- 4. AntD v3 RangePicker (2 readonly inputs, async right-panel re-render after clicking start day) -->
+  <div class="ant-form-item">
+    <span class="ant-calendar-picker ant-picker-range" id="antdRangeWrap">
+      <input id="antdRangeStart" class="ant-calendar-range-picker-input" readonly value="2024-01-01" />
+      <span>~</span>
+      <input id="antdRangeEnd" class="ant-calendar-range-picker-input" readonly value="2024-06-01" />
+    </span>
+  </div>
+
+  <script>
+    const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    function makeControlledRollback(inp, getState) {
+      inp.addEventListener('input', () => {
+        setTimeout(() => { nativeSetter.call(inp, getState()); }, 5);
+      });
+      inp.addEventListener('change', () => {
+        setTimeout(() => { nativeSetter.call(inp, getState()); }, 5);
+      });
+    }
+
+    // Stubborn picker starts in slide-up-enter (opacity: 0) & only closes via rc-trigger document mousedown + animationend
+    let stubbornVal = '2029-04-01';
+    const stubbornInp = document.getElementById('stubbornDate');
+    makeControlledRollback(stubbornInp, () => stubbornVal);
+    stubbornInp.addEventListener('click', () => {
+      if (document.getElementById('stubbornPopup')) return;
+      const pop = document.createElement('div');
+      pop.id = 'stubbornPopup';
+      pop.className = 'ant-calendar-picker-container slide-up-enter slide-up-enter-active';
+      pop.addEventListener('animationend', () => {
+        if (pop.classList.contains('slide-up-enter')) {
+          pop.classList.remove('slide-up-enter', 'slide-up-enter-active');
+        }
+      });
+      pop.innerHTML = '<div class="ant-calendar"><input class="ant-calendar-input" value="2029-04-01" /></div>';
+      document.body.appendChild(pop);
+    });
+
+    // --- 2. AntD v3 DatePicker ---
+    let dateState = { year: 2029, month: 4, day: 30, value: '2029-04-30' };
+    const dateInp = document.getElementById('antdDate');
+    makeControlledRollback(dateInp, () => dateState.value);
+    function renderDatePopup(pop) {
+      const p2 = n => (n < 10 ? '0' + n : String(n));
+      let cells = '';
+      for (let d = 1; d <= 30; d++) {
+        const selCls = d === dateState.day ? ' ant-calendar-selected-day' : '';
+        cells += `<span class="ant-calendar-cell${selCls}"><span class="ant-calendar-date">${d}</span></span>`;
+      }
+      pop.innerHTML = `
+        <div class="ant-calendar">
+          <input class="ant-calendar-input" placeholder="yyyy-mm-dd" value="${dateState.year}-${p2(dateState.month)}-${p2(dateState.day)}" />
+          <div class="ant-calendar-header">
+            <a class="ant-calendar-prev-year-btn">&laquo;</a>
+            <a class="ant-calendar-prev-month-btn">&lsaquo;</a>
+            <a class="ant-calendar-year-select">${dateState.year}年</a>
+            <a class="ant-calendar-month-select">${dateState.month}月</a>
+            <a class="ant-calendar-next-month-btn">&rsaquo;</a>
+            <a class="ant-calendar-next-year-btn">&raquo;</a>
+          </div>
+          <div class="ant-calendar-body">${cells}</div>
+        </div>`;
+      const calInp = pop.querySelector('.ant-calendar-input');
+      // Wire ONLY __reactEventHandlers$test.onChange (not native input listener) to exercise React fallback too!
+      calInp.__reactEventHandlers$test = {
+        onChange: (ev) => {
+          const m = String(ev.target.value || '').trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+          if (m) {
+            dateState.year = Number(m[1]);
+            dateState.month = Number(m[2]);
+            dateState.day = Number(m[3]);
+            renderDatePopup(pop);
+          }
+        }
+      };
+      pop.querySelector('.ant-calendar-prev-year-btn').onclick = () => { dateState.year--; renderDatePopup(pop); };
+      pop.querySelector('.ant-calendar-next-year-btn').onclick = () => { dateState.year++; renderDatePopup(pop); };
+      pop.querySelector('.ant-calendar-prev-month-btn').onclick = () => { dateState.month = dateState.month > 1 ? dateState.month - 1 : 12; renderDatePopup(pop); };
+      pop.querySelector('.ant-calendar-next-month-btn').onclick = () => { dateState.month = dateState.month < 12 ? dateState.month + 1 : 1; renderDatePopup(pop); };
+      for (const dEl of pop.querySelectorAll('.ant-calendar-date')) {
+        dEl.onclick = () => {
+          dateState.day = Number(dEl.textContent);
+          dateState.value = `${dateState.year}-${p2(dateState.month)}-${p2(dateState.day)}`;
+          nativeSetter.call(dateInp, dateState.value);
+          pop.remove();
+        };
+      }
+    }
+    dateInp.addEventListener('click', () => {
+      if (document.getElementById('antdDatePopup')) return;
+      const pop = document.createElement('div');
+      pop.id = 'antdDatePopup';
+      pop.className = 'ant-calendar-picker-container';
+      document.body.appendChild(pop);
+      renderDatePopup(pop);
+    });
+
+    // --- 3. AntD v3 MonthPicker (faithful rc-trigger + rc-animate + boundary decade cells) ---
+    let monthState = { year: 2024, month: 9, value: '2024-09', mode: 'month', decadeStart: 2020 };
+    const monthInp = document.getElementById('antdMonth');
+    makeControlledRollback(monthInp, () => monthState.value);
+    const cnMonths = ['一月','二月','三月','四月','五月','六月','七月','八月','九月','十月','十一月','十二月'];
+    function startRcLeave(pop) {
+      if (!pop || !pop.isConnected || pop.classList.contains('slide-up-leave')) return;
+      pop.classList.remove('slide-up-enter', 'slide-up-enter-active');
+      pop.classList.add('slide-up-leave', 'slide-up-leave-active');
+      // Only remove on animationend (reproduces paused CSS @keyframes in background tab!)
+      pop.addEventListener('animationend', () => {
+        if (pop.classList.contains('slide-up-leave')) pop.remove();
+      }, { once: true });
+    }
+    function renderMonthPopup(pop) {
+      const p2 = n => (n < 10 ? '0' + n : String(n));
+      if (monthState.mode === 'year') {
+        // Real AntD v3 renders 12 cells: boundary last-decade year + 10 decade years + boundary next-decade year!
+        let yCells = `<span class="ant-calendar-year-panel-cell ant-calendar-year-panel-last-decade-cell"><a class="ant-calendar-year-panel-year">${monthState.decadeStart - 1}</a></span>`;
+        for (let y = monthState.decadeStart; y < monthState.decadeStart + 10; y++) {
+          yCells += `<span class="ant-calendar-year-panel-cell"><a class="ant-calendar-year-panel-year">${y}</a></span>`;
+        }
+        yCells += `<span class="ant-calendar-year-panel-cell ant-calendar-year-panel-next-decade-cell"><a class="ant-calendar-year-panel-year">${monthState.decadeStart + 10}</a></span>`;
+        pop.innerHTML = `
+          <div class="ant-calendar ant-calendar-month ant-calendar-month-calendar">
+            <div class="ant-calendar-year-panel">
+              <div class="ant-calendar-year-panel-header">
+                <a class="ant-calendar-year-panel-prev-decade-btn">&laquo;</a>
+                <a class="ant-calendar-year-panel-decade-select"><span class="ant-calendar-year-panel-decade-select-content">${monthState.decadeStart}-${monthState.decadeStart + 9}</span></a>
+                <a class="ant-calendar-year-panel-next-decade-btn">&raquo;</a>
+              </div>
+              <div class="ant-calendar-year-panel-body">${yCells}</div>
+            </div>
+          </div>`;
+        pop.querySelector('.ant-calendar-year-panel-prev-decade-btn').onclick = () => { monthState.decadeStart -= 10; renderMonthPopup(pop); };
+        pop.querySelector('.ant-calendar-year-panel-next-decade-btn').onclick = () => { monthState.decadeStart += 10; renderMonthPopup(pop); };
+        for (const yc of pop.querySelectorAll('.ant-calendar-year-panel-year')) {
+          yc.onclick = () => {
+            const cell = yc.closest('.ant-calendar-year-panel-cell');
+            if (cell && cell.classList.contains('ant-calendar-year-panel-last-decade-cell')) {
+              monthState.decadeStart -= 10;
+              renderMonthPopup(pop);
+              return;
+            }
+            if (cell && cell.classList.contains('ant-calendar-year-panel-next-decade-cell')) {
+              monthState.decadeStart += 10;
+              renderMonthPopup(pop);
+              return;
+            }
+            monthState.year = Number(yc.textContent);
+            monthState.mode = 'month';
+            renderMonthPopup(pop);
+          };
+        }
+        return;
+      }
+      let mCells = '';
+      for (let i = 0; i < 12; i++) {
+        mCells += `<span class="ant-calendar-month-panel-cell"><a class="ant-calendar-month-panel-month">${cnMonths[i]}</a></span>`;
+      }
+      pop.innerHTML = `
+        <div class="ant-calendar ant-calendar-month ant-calendar-month-calendar">
+          <!-- Real AntD v3 renders an outer .ant-calendar-header BEFORE .ant-calendar-month-panel (decoy/covered!) -->
+          <div class="ant-calendar-header">
+            <a class="ant-calendar-prev-year-btn">&laquo;</a>
+            <a class="ant-calendar-year-select">2024年</a>
+            <a class="ant-calendar-next-year-btn">&raquo;</a>
+          </div>
+          <div class="ant-calendar-month-panel">
+            <div class="ant-calendar-month-panel-header">
+              <a class="ant-calendar-month-panel-prev-year-btn">&laquo;</a>
+              <a class="ant-calendar-month-panel-year-select"><span class="ant-calendar-month-panel-year-select-content">${monthState.year}</span><span class="ant-calendar-month-panel-year-select-arrow">x</span></a>
+              <a class="ant-calendar-month-panel-next-year-btn">&raquo;</a>
+            </div>
+            <div class="ant-calendar-month-panel-body">${mCells}</div>
+          </div>
+        </div>`;
+      pop.querySelector('.ant-calendar-month-panel-prev-year-btn').onclick = () => { monthState.year--; renderMonthPopup(pop); };
+      pop.querySelector('.ant-calendar-month-panel-next-year-btn').onclick = () => { monthState.year++; renderMonthPopup(pop); };
+      pop.querySelector('.ant-calendar-month-panel-year-select').onclick = () => {
+        monthState.decadeStart = Math.floor(monthState.year / 10) * 10;
+        monthState.mode = 'year';
+        renderMonthPopup(pop);
+      };
+      const ms = pop.querySelectorAll('.ant-calendar-month-panel-month');
+      ms.forEach((mc, idx) => {
+        mc.onclick = () => {
+          monthState.month = idx + 1;
+          monthState.value = `${monthState.year}-${p2(monthState.month)}`;
+          nativeSetter.call(monthInp, monthState.value);
+          startRcLeave(pop);
+        };
+      });
+    }
+    monthInp.addEventListener('click', () => {
+      if (document.getElementById('antdMonthPopup')) return;
+      monthState.mode = 'month';
+      const pop = document.createElement('div');
+      pop.id = 'antdMonthPopup';
+      // Starts in slide-up-enter (opacity: 0) until animationend fires (exact AntD v3 background-tab behavior!)
+      pop.className = 'ant-calendar-picker-container slide-up-enter slide-up-enter-active';
+      pop.addEventListener('animationend', () => {
+        if (pop.classList.contains('slide-up-enter')) {
+          pop.classList.remove('slide-up-enter', 'slide-up-enter-active');
+        }
+      });
+      document.body.appendChild(pop);
+      renderMonthPopup(pop);
+    });
+    // rc-trigger closes ONLY on document mousedown outside popup & trigger (NOT Escape!)
+    document.addEventListener('mousedown', (e) => {
+      for (const id of ['stubbornPopup', 'antdMonthPopup']) {
+        const pop = document.getElementById(id);
+        if (pop && !pop.contains(e.target) && e.target !== stubbornInp && e.target !== monthInp) {
+          startRcLeave(pop);
+        }
+      }
+    });
+
+    // --- 4. AntD v3 RangePicker (async right panel re-render after start pick) ---
+    let rangeState = { lY: 2024, lM: 1, rY: 2024, rM: 2, start: '2024-01-01', end: '2024-06-01', pendingStart: null };
+    const rStartInp = document.getElementById('antdRangeStart');
+    const rEndInp = document.getElementById('antdRangeEnd');
+    makeControlledRollback(rStartInp, () => rangeState.start);
+    makeControlledRollback(rEndInp, () => rangeState.end);
+    function renderRangePopup(pop) {
+      const p2 = n => (n < 10 ? '0' + n : String(n));
+      const mkDays = (side) => {
+        let h = '';
+        for (let d = 1; d <= 28; d++) h += `<span class="ant-calendar-cell"><span class="ant-calendar-date" data-side="${side}" data-day="${d}">${d}</span></span>`;
+        return h;
+      };
+      pop.innerHTML = `
+        <div class="ant-calendar ant-calendar-range">
+          <div class="ant-calendar-range-left">
+            <div class="ant-calendar-header">
+              <a class="ant-calendar-prev-year-btn">&laquo;</a>
+              <a class="ant-calendar-prev-month-btn">&lsaquo;</a>
+              <a class="ant-calendar-year-select">${rangeState.lY}年</a>
+              <a class="ant-calendar-month-select">${rangeState.lM}月</a>
+              <a class="ant-calendar-next-month-btn">&rsaquo;</a>
+              <a class="ant-calendar-next-year-btn">&raquo;</a>
+            </div>
+            <div class="ant-calendar-body">${mkDays('left')}</div>
+          </div>
+          <div class="ant-calendar-range-right">
+            <div class="ant-calendar-header">
+              <a class="ant-calendar-prev-year-btn">&laquo;</a>
+              <a class="ant-calendar-prev-month-btn">&lsaquo;</a>
+              <a class="ant-calendar-year-select">${rangeState.rY}年</a>
+              <a class="ant-calendar-month-select">${rangeState.rM}月</a>
+              <a class="ant-calendar-next-month-btn">&rsaquo;</a>
+              <a class="ant-calendar-next-year-btn">&raquo;</a>
+            </div>
+            <div class="ant-calendar-body">${mkDays('right')}</div>
+          </div>
+        </div>`;
+      const lp = pop.querySelector('.ant-calendar-range-left');
+      const rp = pop.querySelector('.ant-calendar-range-right');
+      lp.querySelector('.ant-calendar-prev-year-btn').onclick = () => { rangeState.lY--; renderRangePopup(pop); };
+      lp.querySelector('.ant-calendar-next-year-btn').onclick = () => { rangeState.lY++; renderRangePopup(pop); };
+      lp.querySelector('.ant-calendar-prev-month-btn').onclick = () => { rangeState.lM = rangeState.lM > 1 ? rangeState.lM - 1 : 12; renderRangePopup(pop); };
+      lp.querySelector('.ant-calendar-next-month-btn').onclick = () => { rangeState.lM = rangeState.lM < 12 ? rangeState.lM + 1 : 1; renderRangePopup(pop); };
+      rp.querySelector('.ant-calendar-prev-year-btn').onclick = () => { rangeState.rY--; renderRangePopup(pop); };
+      rp.querySelector('.ant-calendar-next-year-btn').onclick = () => { rangeState.rY++; renderRangePopup(pop); };
+      rp.querySelector('.ant-calendar-prev-month-btn').onclick = () => { rangeState.rM = rangeState.rM > 1 ? rangeState.rM - 1 : 12; renderRangePopup(pop); };
+      rp.querySelector('.ant-calendar-next-month-btn').onclick = () => { rangeState.rM = rangeState.rM < 12 ? rangeState.rM + 1 : 1; renderRangePopup(pop); };
+      for (const el of pop.querySelectorAll('.ant-calendar-date')) {
+        el.onclick = () => {
+          const side = el.getAttribute('data-side');
+          const d = Number(el.getAttribute('data-day'));
+          const y = side === 'left' ? rangeState.lY : rangeState.rY;
+          const m = side === 'left' ? rangeState.lM : rangeState.rM;
+          const formatted = `${y}-${p2(m)}-${p2(d)}`;
+          if (!rangeState.pendingStart) {
+            rangeState.pendingStart = formatted;
+            // Async React re-render of right panel after start pick!
+            setTimeout(() => {
+              rangeState.rY = y;
+              rangeState.rM = m < 12 ? m + 1 : 1;
+              if (m === 12) rangeState.rY++;
+              if (pop.isConnected) renderRangePopup(pop);
+            }, 35);
+          } else {
+            rangeState.start = rangeState.pendingStart;
+            rangeState.end = formatted;
+            rangeState.pendingStart = null;
+            nativeSetter.call(rStartInp, rangeState.start);
+            nativeSetter.call(rEndInp, rangeState.end);
+            pop.remove();
+          }
+        };
+      }
+    }
+    document.getElementById('antdRangeWrap').addEventListener('click', () => {
+      if (document.getElementById('antdRangePopup')) return;
+      rangeState.pendingStart = null;
+      const pop = document.createElement('div');
+      pop.id = 'antdRangePopup';
+      pop.className = 'ant-calendar-picker-container';
+      document.body.appendChild(pop);
+      renderRangePopup(pop);
+    });
+
+    // Global Escape closes Date/Range popups (stubbornPopup & antdMonthPopup deliberately ignore Escape to test rc-trigger mousedown!)
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        for (const id of ['antdDatePopup', 'antdRangePopup']) {
+          const el = document.getElementById(id);
+          if (el) el.remove();
+        }
+      }
+    });
+  </script>
+</body></html>""".encode("utf-8")
+
+        modal_html = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>v2.6.3 Multi-Layer Modal click_text E2E</title>
+<style>
+  body { font-family: sans-serif; padding: 20px; }
+  .ant-modal-wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  .ant-modal { width: 360px; height: 180px; background: #fff; border: 1px solid #666; padding: 16px; }
+  .ant-modal-wrap.hidden-opacity { opacity: 0; pointer-events: none; z-index: 1000; }
+  .ant-modal-wrap.hidden-display { display: none; z-index: 1000; }
+  .ant-modal-wrap.low-visible { z-index: 1000; }
+  .ant-modal-wrap.high-visible { z-index: 2000; }
+  button span { pointer-events: none; }
+</style></head>
+<body>
+  <button id="bgBtn" onclick="window.__clicked.push('bg')">确定</button>
+
+  <!-- Scenario A: hidden earlier login modals + top visible resume modal -->
+  <div id="loginModalOpacity" class="ant-modal-wrap hidden-opacity">
+    <div class="ant-modal" role="dialog"><p>请先登录</p><button id="loginOpacityOk" onclick="window.__clicked.push('login_opacity')"><span>确定</span></button></div>
+  </div>
+  <div id="loginModalAria" class="ant-modal-wrap" aria-hidden="true" style="z-index:1001;">
+    <div class="ant-modal" role="dialog"><p>请先登录(aria)</p><button id="loginAriaOk" onclick="window.__clicked.push('login_aria')"><span>确定</span></button></div>
+  </div>
+  <div id="loginModalDisp" class="ant-modal-wrap hidden-display">
+    <div class="ant-modal" role="dialog"><p>请先登录(display)</p><button id="loginDispOk" onclick="window.__clicked.push('login_disp')"><span>确定</span></button></div>
+  </div>
+  <div id="resumeModal" class="ant-modal-wrap high-visible">
+    <div class="ant-modal" role="dialog"><p>请切换简历类型并完善信息</p><button id="resumeOk" onclick="window.__clicked.push('resume_top')"><span>确定</span></button></div>
+  </div>
+
+  <!-- Scenario B: lower visible modal placed AFTER higher z-index modal in DOM -->
+  <div id="lowerVisibleModal" class="ant-modal-wrap low-visible" style="display:none;">
+    <div class="ant-modal" role="dialog"><p>底层可见弹窗</p><button id="lowOk" onclick="window.__clicked.push('low_visible')"><span>确定</span></button></div>
+  </div>
+
+  <script>
+    window.__clicked = [];
+  </script>
+</body></html>""".encode("utf-8")
+
+        csp_html = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>Strict CSP Page</title></head>
+<body>
+  <h1>百度校招职位列表</h1>
+  <form>
+    <div class="ant-form-item"><label for="kw">关键词</label><input id="kw" name="kw" type="text" value="" /></div>
+    <input id="resumeFile" type="file" />
+  </form>
+  <script>
+    try { new Function('return 1')(); window.__pageEvalCheck = 'ALLOWED'; }
+    catch (e) { window.__pageEvalCheck = String(e); }
+  </script>
+</body></html>""".encode("utf-8")
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    if self.path.startswith("/csp"):
+                        # Strict CSP disabling unsafe-eval (matches talent.baidu.com)
+                        self.send_header("Content-Security-Policy", "script-src 'self' 'unsafe-inline'")
+                        body = csp_html
+                    elif self.path.startswith("/modal"):
+                        body = modal_html
+                    else:
+                        body = antd_html
+                    self.end_headers()
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+
+            def log_message(self, *args):
+                pass
+
+        class _ThreadedSrv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2:
+            s1.bind(("127.0.0.1", 0))
+            http_port = int(s1.getsockname()[1])
+            s2.bind(("127.0.0.1", 0))
+            cdp_port = int(s2.getsockname()[1])
+
+        srv = _ThreadedSrv(("127.0.0.1", http_port), _H)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+
+        bg_source = (PLUGIN_ROOT / "extensions" / "browser-bridge" / "background.js").read_text(encoding="utf-8")
+        page_set_date_src = self._extract_js_function(bg_source, "async function pageSetDate(")
+        page_click_text_src = self._extract_js_function(bg_source, "function pageClickText(")
+
+        with tempfile.TemporaryDirectory(prefix="wgui-v263-e2e-") as tmp:
+            prof = Path(tmp) / "prof"
+            resume_pdf = Path(tmp) / "resume.pdf"
+            resume_pdf.write_bytes(b"%PDF-1.4\n%test\n")
+            url_antd = f"http://127.0.0.1:{http_port}/antd"
+            url_modal = f"http://127.0.0.1:{http_port}/modal"
+            url_csp = f"http://127.0.0.1:{http_port}/csp"
+            proc = subprocess.Popen(
+                [
+                    str(exe),
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    f"--remote-debugging-port={cdp_port}",
+                    f"--user-data-dir={prof}",
+                    url_antd,
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            try:
+                deadline = time.monotonic() + 12.0
+                tab_id = None
+                while time.monotonic() < deadline:
+                    d = cdp_bridge.discover(port=cdp_port, timeout=0.5)
+                    if d.get("ok") and d.get("tabs"):
+                        nav0 = cdp_bridge.navigate(url_antd, port=cdp_port, wait_until="load", timeout_ms=8000)
+                        if nav0.get("ok"):
+                            tab_id = nav0["tab_id"]
+                            break
+                    time.sleep(0.2)
+                self.assertIsNotNone(tab_id, "Headless Chrome did not become ready")
+
+                # === P0.1: Controlled readonly rollback MUST return ok=False, set_date=False, error='value_unchanged' & clean popup ===
+                r_fail = mcp_server.gui_browser_cdp(
+                    action="set_date", port=cdp_port, tab_id=tab_id, selector="#stubbornDate", text="2027-06-30"
+                )
+                self.assertFalse(r_fail["ok"], r_fail)
+                self.assertIs(r_fail.get("set_date"), False, r_fail)
+                self.assertEqual(r_fail.get("error"), "value_unchanged", r_fail)
+                self.assertEqual(r_fail.get("expected"), "2027-06-30", r_fail)
+                self.assertEqual(r_fail.get("value_after"), "2029-04-01", r_fail)
+                lingering = mcp_server.gui_browser_cdp(
+                    action="eval_js",
+                    port=cdp_port,
+                    tab_id=tab_id,
+                    expression="Boolean(document.getElementById('stubbornPopup'))",
+                    await_promise=False,
+                )
+                self.assertFalse(lingering["value"], "Stubborn calendar popup must be closed after failure!")
+
+                # === P0.2: AntD v3 DatePicker (initial 2029-04-30 -> 2027-06-30, verifies header check & React fallback) ===
+                r_date = mcp_server.gui_browser_cdp(
+                    action="set_date", port=cdp_port, tab_id=tab_id, selector="#antdDate", text="2027-06-30"
+                )
+                self.assertTrue(r_date["ok"], r_date)
+                self.assertTrue(r_date.get("set_date"), r_date)
+                self.assertEqual(r_date.get("value_after"), "2027-06-30", r_date)
+                self.assertFalse(
+                    mcp_server.gui_browser_cdp(
+                        action="eval_js", port=cdp_port, tab_id=tab_id, expression="Boolean(document.getElementById('antdDatePopup'))", await_promise=False
+                    )["value"]
+                )
+
+                # === P0.2b: Same-value fast path (2027-06-30 -> 2027-06-30) must NOT open/leak any calendar popup ===
+                r_same = mcp_server.gui_browser_cdp(
+                    action="set_date", port=cdp_port, tab_id=tab_id, selector="#antdDate", text="2027-06-30"
+                )
+                self.assertTrue(r_same["ok"], r_same)
+                self.assertEqual(r_same.get("method"), "already_matched", r_same)
+                self.assertEqual(r_same.get("value_after"), "2027-06-30", r_same)
+                self.assertFalse(
+                    mcp_server.gui_browser_cdp(
+                        action="eval_js", port=cdp_port, tab_id=tab_id, expression="Boolean(document.getElementById('antdDatePopup'))", await_promise=False
+                    )["value"]
+                )
+
+                # === P0.3: AntD v3 MonthPicker under simulated background tab (document.hidden === true + slide-up-enter opacity:0 + rc-trigger mousedown leave) ===
+                mcp_server.gui_browser_cdp(
+                    action="eval_js",
+                    port=cdp_port,
+                    tab_id=tab_id,
+                    expression="Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }); true",
+                    await_promise=False,
+                )
+                for target_ym in ("2019-09", "2027-06", "2023-06", "2026-11"):
+                    r_mon = mcp_server.gui_browser_cdp(
+                        action="set_date", port=cdp_port, tab_id=tab_id, selector="#antdMonth", text=target_ym
+                    )
+                    self.assertTrue(r_mon["ok"], f"MonthPicker failed for {target_ym}: {r_mon}")
+                    self.assertEqual(r_mon.get("method"), "antd_v3_month_picker", r_mon)
+                    self.assertTrue(r_mon.get("tab_hidden"), r_mon)
+                    self.assertEqual(r_mon.get("value_after"), target_ym, r_mon)
+                    self.assertFalse(
+                        mcp_server.gui_browser_cdp(
+                            action="eval_js", port=cdp_port, tab_id=tab_id, expression="Boolean(document.getElementById('antdMonthPopup'))", await_promise=False
+                        )["value"],
+                        f"MonthPicker popup leaked after setting {target_ym} in background tab!",
+                    )
+                mcp_server.gui_browser_cdp(
+                    action="eval_js",
+                    port=cdp_port,
+                    tab_id=tab_id,
+                    expression="Object.defineProperty(document, 'hidden', { configurable: true, get: () => false }); true",
+                    await_promise=False,
+                )
+
+                # === P0.4: AntD v3 RangePicker with async right-panel re-render ===
+                r_rng = mcp_server.gui_browser_cdp(
+                    action="set_date", port=cdp_port, tab_id=tab_id, selector="#antdRangeWrap", text="2025-09-05 ~ 2026-06-20"
+                )
+                self.assertTrue(r_rng["ok"], r_rng)
+                self.assertEqual(r_rng.get("values_after"), ["2025-09-05", "2026-06-20"], r_rng)
+                self.assertFalse(
+                    mcp_server.gui_browser_cdp(
+                        action="eval_js", port=cdp_port, tab_id=tab_id, expression="Boolean(document.getElementById('antdRangePopup'))", await_promise=False
+                    )["value"]
+                )
+                # Pre-existing stale container was left completely untouched
+                self.assertTrue(
+                    mcp_server.gui_browser_cdp(
+                        action="eval_js", port=cdp_port, tab_id=tab_id, expression="Boolean(document.getElementById('staleCal'))", await_promise=False
+                    )["value"]
+                )
+
+                # === P0.5: Direct parity check of background.js pageSetDate in live Chromium ===
+                ext_sd = mcp_server.gui_browser_cdp(
+                    action="eval_js",
+                    port=cdp_port,
+                    tab_id=tab_id,
+                    expression=f"""(async () => {{
+                        {page_set_date_src}
+                        const rFail = await pageSetDate('#stubbornDate', '', ['2027-06-30'], 0, true);
+                        const rDate = await pageSetDate('#antdDate', '', ['2028-03-15'], 0, true);
+                        const rMonth = await pageSetDate('#antdMonth', '', ['2023-06'], 0, true);
+                        const rRange = await pageSetDate('#antdRangeWrap', '', ['2025-10-01', '2026-03-10'], 0, true);
+                        const openPopups = ['stubbornPopup','antdDatePopup','antdMonthPopup','antdRangePopup'].filter(id => Boolean(document.getElementById(id)));
+                        return {{ rFail, rDate, rMonth, rRange, openPopups }};
+                    }})()""",
+                    await_promise=True,
+                    timeout_ms=15000,
+                )
+                self.assertTrue(ext_sd["ok"], ext_sd)
+                ev = ext_sd["value"]
+                self.assertFalse(ev["rFail"]["ok"])
+                self.assertEqual(ev["rFail"]["error"], "value_unchanged")
+                self.assertTrue(ev["rDate"]["ok"])
+                self.assertEqual(ev["rDate"]["value_after"], "2028-03-15")
+                self.assertTrue(ev["rMonth"]["ok"])
+                self.assertEqual(ev["rMonth"]["value_after"], "2023-06")
+                self.assertTrue(ev["rRange"]["ok"])
+                self.assertEqual(ev["rRange"]["values_after"], ["2025-10-01", "2026-03-10"])
+                self.assertEqual(ev["openPopups"], [])
+
+                # === P2: Multi-layer modal click_text (hidden underlay login modals + stacked visible z-index modals) ===
+                nav_m = mcp_server.gui_browser_cdp(action="navigate", port=cdp_port, tab_id=tab_id, url=url_modal, wait_until="load")
+                self.assertTrue(nav_m["ok"], nav_m)
+
+                # Scenario A: 3 hidden login modals (opacity:0/pointer-events:none, aria-hidden, display:none) + top visible resume modal + bg button
+                ck_a = mcp_server.gui_browser_cdp(action="click_text", port=cdp_port, tab_id=tab_id, text="确定", exact=True)
+                self.assertTrue(ck_a["ok"], ck_a)
+                self.assertTrue(ck_a.get("scoped_to_top_modal"), ck_a)
+                self.assertEqual(ck_a.get("matched_count"), 1, ck_a)
+                self.assertEqual(ck_a.get("total_visible_matches"), 2, ck_a)  # bgBtn + resumeOk (all 3 hidden modals excluded!)
+                clicked_a = mcp_server.gui_browser_cdp(
+                    action="eval_js", port=cdp_port, tab_id=tab_id, expression="window.__clicked.slice()", await_promise=False
+                )["value"]
+                self.assertEqual(clicked_a, ["resume_top"], f"Must click ONLY top visible modal! got {clicked_a}")
+
+                # Scenario B: Enable lower visible modal (placed LATER in DOM, lower z-index=1000 vs resumeModal z-index=2000)
+                mcp_server.gui_browser_cdp(
+                    action="eval_js",
+                    port=cdp_port,
+                    tab_id=tab_id,
+                    expression="window.__clicked = []; document.getElementById('lowerVisibleModal').style.display = 'flex'; true",
+                    await_promise=False,
+                )
+                ck_b = mcp_server.gui_browser_cdp(action="click_text", port=cdp_port, tab_id=tab_id, text="确定", exact=True)
+                self.assertTrue(ck_b["ok"], ck_b)
+                self.assertTrue(ck_b.get("scoped_to_top_modal"), ck_b)
+                self.assertEqual(ck_b.get("matched_count"), 1, ck_b)
+                self.assertEqual(ck_b.get("total_visible_matches"), 3, ck_b)
+                clicked_b = mcp_server.gui_browser_cdp(
+                    action="eval_js", port=cdp_port, tab_id=tab_id, expression="window.__clicked.slice()", await_promise=False
+                )["value"]
+                self.assertEqual(clicked_b, ["resume_top"], f"Higher z-index modal must beat later DOM lower modal! got {clicked_b}")
+
+                # Direct parity check of background.js pageClickText in live Chromium
+                ext_ck = mcp_server.gui_browser_cdp(
+                    action="eval_js",
+                    port=cdp_port,
+                    tab_id=tab_id,
+                    expression=f"""(() => {{
+                        window.__clicked = [];
+                        {page_click_text_src}
+                        const res = pageClickText('确定', true, 0, '', true);
+                        return {{ res, clicked: window.__clicked.slice() }};
+                    }})()""",
+                    await_promise=False,
+                )
+                self.assertTrue(ext_ck["ok"], ext_ck)
+                self.assertTrue(ext_ck["value"]["res"]["ok"], ext_ck["value"])
+                self.assertTrue(ext_ck["value"]["res"].get("scoped_to_top_modal"))
+                self.assertEqual(ext_ck["value"]["res"].get("matched_count"), 1)
+                self.assertEqual(ext_ck["value"]["res"].get("total_visible_matches"), 3)
+                self.assertEqual(ext_ck["value"]["clicked"], ["resume_top"])
+
+                # === P1 + Non-regression: Strict CSP page (no unsafe-eval) ===
+                nav_c = mcp_server.gui_browser_cdp(action="navigate", port=cdp_port, tab_id=tab_id, url=url_csp, wait_until="load")
+                self.assertTrue(nav_c["ok"], nav_c)
+                # Confirm page's own MAIN-world script was blocked from unsafe-eval, while CDP Runtime.evaluate bypasses CSP!
+                csp_blocked_check = mcp_server.gui_browser_cdp(
+                    action="eval_js",
+                    port=cdp_port,
+                    tab_id=tab_id,
+                    expression="({ pageBlocked: window.__pageEvalCheck, cdpEvalOk: new Function('return 42')() })",
+                    await_promise=False,
+                )
+                self.assertTrue(csp_blocked_check["ok"], csp_blocked_check)
+                self.assertIn("Content Security Policy", csp_blocked_check["value"]["pageBlocked"])
+                self.assertEqual(csp_blocked_check["value"]["cdpEvalOk"], 42)
+
+                # Existing CSP-safe actions (get_text, snapshot_form, fill, set_files) remain 100% stable
+                gt_c = mcp_server.gui_browser_cdp(action="get_text", port=cdp_port, tab_id=tab_id)
+                self.assertTrue(gt_c["ok"] and "百度校招职位列表" in gt_c["text"], gt_c)
+                sf_c = mcp_server.gui_browser_cdp(action="snapshot_form", port=cdp_port, tab_id=tab_id)
+                self.assertTrue(sf_c["ok"] and sf_c["field_count"] >= 2, sf_c)
+                fl_c = mcp_server.gui_browser_cdp(action="fill", port=cdp_port, tab_id=tab_id, selector="#kw", text="大模型算法")
+                self.assertTrue(fl_c["ok"] and fl_c["value_after"] == "大模型算法", fl_c)
+                up_c = mcp_server.gui_browser_cdp(action="set_files", port=cdp_port, tab_id=tab_id, selector="#resumeFile", file_paths=[str(resume_pdf)])
+                self.assertTrue(up_c["ok"] and up_c["file_count"] == 1, up_c)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except Exception:
+                    proc.kill()
+
+    def test_v263_background_cdp_zero_lease_and_zero_mutating_count_non_regression(self):
+        """Verify background gui.cdp (set_date, click_text, eval_js, snapshot_form, get_text) keeps mutating_count == 0 and never acquires Desktop Lease."""
+        from unittest import mock
+
+        gui_overlay.resume(force=True)
+        browser_ext_bridge.handle_poll(
+            client_info={"browser": "Chrome", "extension_version": "2.6.3", "tabs": [{"id": "88", "title": "网易校招", "url": "https://campus.163.com/app/personal/resume"}]},
+            wait_ms=0,
+        )
+
+        def fake_ext(action, params=None, **kw):
+            if action == "set_date":
+                return {"ok": True, "bridge": "extension", "extension_connected": True, "set_date": True, "value_after": "2027-06-30"}
+            if action == "click_text":
+                return {"ok": True, "bridge": "extension", "extension_connected": True, "clicked": True, "scoped_to_top_modal": True, "matched_count": 1}
+            if action == "eval_js":
+                return {"ok": True, "bridge": "extension", "extension_connected": True, "method": "debugger_runtime_evaluate_csp_fallback", "value": 123}
+            return {"ok": True, "bridge": "extension", "extension_connected": True, "text": "ok", "fields": []}
+
+        with mock.patch.object(browser_ext_bridge, "call", side_effect=fake_ext), \
+            mock.patch.object(gui_overlay._MANAGER, "_acquire_lease_locked", side_effect=AssertionError("Background gui.cdp must NEVER acquire Desktop Lease")):
+            r = json.loads(
+                mcp_server.gui_script(
+                    session_id="sess-v263-bg",
+                    task="网易简历后台填写",
+                    code="""
+a = gui.cdp('get_text', tab_id='88')
+b = gui.cdp('snapshot_form', tab_id='88')
+c = gui.cdp('set_date', tab_id='88', selector='#d', text='2027-06-30')
+d = gui.cdp('click_text', tab_id='88', text='确定', exact=True)
+e = gui.cdp('eval_js', tab_id='88', expression='123')
+return {'a': a['ok'], 'b': b['ok'], 'c': c['value_after'], 'd': d['scoped_to_top_modal'], 'e': e['method']}
+""",
+                )[0].text
+            )
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(r["mutating_count"], 0, r)
+            self.assertEqual(r["result"], {"a": True, "b": True, "c": "2027-06-30", "d": True, "e": "debugger_runtime_evaluate_csp_fallback"})
+            self.assertTrue(gui_overlay.status()["lease"]["available"])
+
+
+# ---------------------------------------------------------------------------
+# Group 18: v2.6.4 Unified TabDebuggerManager & Occluded-Tab Background Wake
+# ---------------------------------------------------------------------------
+class TestGroup18V264WakeTabDebuggerManager(unittest.TestCase):
+    def setUp(self):
+        browser_ext_bridge.reset()
+        cdp_bridge.release_wake_all_silent()
+
+    def tearDown(self):
+        browser_ext_bridge.reset()
+        cdp_bridge.release_wake_all_silent()
+
+    def test_extension_tab_debugger_manager_wake_reuse_ack_ttl_and_detach_unit(self):
+        """Run real background.js in Node.js verifying TabDebuggerManager session reuse across all 5 debugger ops, Page.screencastFrameAck, restricted URL guard, onDetach/onRemoved cleanup, release_wake, alarm sweep, and navigate(wake=True)."""
+        ext_dir = PLUGIN_ROOT / "extensions" / "browser-bridge"
+        manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest.get("version"), "2.6.4")
+
+        bg_path = ext_dir / "background.js"
+        harness_js = r"""
+const fs = require('fs');
+const vm = require('vm');
+const bgSrc = fs.readFileSync(process.argv[1], 'utf8');
+
+const onDetachListeners = new Set();
+const onEventListeners = new Set();
+const onRemovedListeners = new Set();
+const onUpdatedListeners = new Set();
+const attachedTabs = new Set();
+const calls = { attach: [], detach: [], send: [] };
+let probeHiddenMode = 'woken';
+let navProbeCount = 0;
+
+const tabsMap = new Map([
+  [55, { id: 55, url: 'https://demo.jobs.feishu.cn/demo/position/123/detail', title: '飞书招聘', discarded: false, status: 'complete', active: true, windowId: 1 }],
+  [99, { id: 99, url: 'chrome://extensions/', title: 'Extensions', discarded: false, status: 'complete', active: false, windowId: 1 }],
+]);
+
+const chromeMock = {
+  runtime: { onInstalled: { addListener() {} }, onStartup: { addListener() {} }, onMessage: { addListener() {} } },
+  alarms: { create() {}, onAlarm: { addListener() {} } },
+  action: { setBadgeText() {}, setBadgeBackgroundColor() {} },
+  storage: { local: { get: async () => ({ enabled: false, baseUrl: 'http://127.0.0.1:18765', token: '' }), set: async () => {} } },
+  tabs: {
+    onUpdated: { addListener: (fn) => onUpdatedListeners.add(fn), removeListener: (fn) => onUpdatedListeners.delete(fn) },
+    onRemoved: { addListener: (fn) => onRemovedListeners.add(fn), removeListener: (fn) => onRemovedListeners.delete(fn) },
+    get: async (tid) => {
+      const t = tabsMap.get(Number(tid));
+      if (!t) throw new Error('No tab with id ' + tid);
+      return { ...t };
+    },
+    query: async () => Array.from(tabsMap.values()),
+    update: async (tid, upd) => {
+      const t = tabsMap.get(Number(tid));
+      if (t && upd && upd.url) t.url = upd.url;
+      return { ...t };
+    },
+  },
+  scripting: {
+    executeScript: async (opts) => {
+      if (opts.func && opts.func.name === 'pageEvalJs') {
+        return [{ result: { ok: false, error: "violates Content Security Policy 'unsafe-eval'", tab_hidden: false } }];
+      }
+      if (probeHiddenMode === 'nav_auto_wake') {
+        navProbeCount += 1;
+        if (navProbeCount === 1) {
+          return [{ result: { hidden: true, visibility_state: 'hidden', text_len: 18 } }];
+        }
+        return [{ result: { hidden: false, visibility_state: 'visible', text_len: 520 } }];
+      }
+      const hidden = !attachedTabs.has(Number(opts.target.tabId));
+      return [{ result: { hidden, visibility_state: hidden ? 'hidden' : 'visible', text_len: hidden ? 20 : 400 } }];
+    },
+  },
+  debugger: {
+    onDetach: { addListener: (fn) => onDetachListeners.add(fn) },
+    onEvent: { addListener: (fn) => onEventListeners.add(fn) },
+    attach: async (target, ver) => {
+      const tid = Number(target.tabId);
+      if (attachedTabs.has(tid)) {
+        throw new Error(`Another debugger is already attached to the tab with id: ${tid}.`);
+      }
+      attachedTabs.add(tid);
+      calls.attach.push({ tabId: tid, ver });
+    },
+    detach: async (target) => {
+      const tid = Number(target.tabId);
+      attachedTabs.delete(tid);
+      calls.detach.push({ tabId: tid });
+    },
+    sendCommand: async (target, method, params) => {
+      const tid = Number(target.tabId);
+      calls.send.push({ tabId: tid, method, params });
+      if (method === 'Runtime.evaluate') {
+        if (params && params.returnByValue === false) {
+          return { result: { objectId: 'obj-file-1' } };
+        }
+        return { result: { type: 'number', value: 777 } };
+      }
+      if (method === 'DOM.describeNode') {
+        return { node: { backendNodeId: 42 } };
+      }
+      if (method === 'Runtime.callFunctionOn') {
+        return { result: { value: [{ name: 'resume.pdf', size: 1024, type: 'application/pdf' }] } };
+      }
+      return {};
+    },
+  },
+};
+
+const ctx = vm.createContext({
+  chrome: chromeMock,
+  navigator: { userAgent: 'Chrome/130' },
+  fetch: async () => { throw new Error('no fetch'); },
+  URL, console, setTimeout, clearTimeout, Promise, Date, Math, Number, String, Boolean, Array, Object, Set, Map, Symbol, RegExp, Error, JSON,
+});
+vm.runInContext(bgSrc, ctx);
+
+(async () => {
+  const mgr = vm.runInContext('TabDebuggerManager', ctx);
+
+  // 1. Restricted chrome:// page rejected with zero attach
+  const rRestricted = await ctx.executeCommand({ action: 'wake_tab', params: { tab_id: '99', timeout_ms: 5000 } });
+
+  // 2. wake_tab attaches once, enables Page + FocusEmulation + StartScreencast (32x32, everyNthFrame: 60)
+  const rWake = await ctx.executeCommand({ action: 'wake_tab', params: { tab_id: '55', timeout_ms: 5000 } });
+
+  // 3. Page.screencastFrame triggers immediate Page.screencastFrameAck
+  for (const fn of onEventListeners) fn({ tabId: 55 }, 'Page.screencastFrame', { sessionId: 321, data: 'AA==' });
+  await new Promise((r) => setTimeout(r, 15));
+  const ackSent = calls.send.some((c) => c.method === 'Page.screencastFrameAck' && c.params && c.params.sessionId === 321);
+
+  // 4. Reuse active wake_tab debugger session across ALL 5 operations without re-attach or premature detach!
+  const attachBeforeReuse = calls.attach.length;
+  const detachBeforeReuse = calls.detach.length;
+  const rFiles = await ctx.executeCommand({ action: 'set_files', params: { tab_id: '55', file_paths: ['C:\\resume.pdf'], selector: 'input[type="file"]' } });
+  const rClick = await ctx.dispatchTrustedMouseClickViaDebugger(55, 100, 120, 1000);
+  const rEsc = await ctx.dispatchTrustedEscapeViaDebugger(55, 1000);
+  const rEval = await ctx.executeCommand({ action: 'eval_js', params: { tab_id: '55', expression: '777', timeout_ms: 4000 } });
+  const rDismiss = await ctx.executeCommand({ action: 'dismiss_dialog', params: { tab_id: '55', accept: true } });
+  const attachAfterReuse = calls.attach.length;
+  const detachAfterReuse = calls.detach.length;
+  const stillWakeAfterReuse = mgr.isWakeActive(55);
+
+  // 5. External Cancel banner (onDetach) cleanly resets state -> re-wake succeeds cleanly
+  attachedTabs.delete(55);
+  for (const fn of onDetachListeners) fn({ tabId: 55 }, 'canceled_by_user');
+  const wakeAfterCancel = mgr.isWakeActive(55);
+  const rReWake = await ctx.executeCommand({ action: 'wake_tab', params: { tab_id: '55', timeout_ms: 5000 } });
+
+  // 6. Explicit release_wake(tab_id=None) sends stopScreencast + focusEmulation(false) + detach
+  const rRelease = await ctx.executeCommand({ action: 'release_wake', params: {} });
+  const wakeAfterRelease = mgr.isWakeActive(55);
+
+  // 7. Alarm TTL sweep releases expired wake session automatically
+  await ctx.executeCommand({ action: 'wake_tab', params: { tab_id: '55', timeout_ms: 5000 } });
+  const sess = mgr.getSession(55);
+  sess.wakeExpiresAt = Date.now() - 10;
+  const swept = await mgr.sweepExpiredWakeSessions();
+  const wakeAfterSweep = mgr.isWakeActive(55);
+
+  // 8. Tab removal cleans up session
+  await ctx.executeCommand({ action: 'wake_tab', params: { tab_id: '55', timeout_ms: 5000 } });
+  for (const fn of onRemovedListeners) fn(55);
+  const sessionAfterRemoved = mgr.getSession(55);
+  attachedTabs.delete(55);
+
+  // 9. navigate with wake=True auto-wakes blank hidden tab
+  probeHiddenMode = 'nav_auto_wake';
+  navProbeCount = 0;
+  const rNavAuto = await ctx.executeCommand({
+    action: 'navigate',
+    params: { tab_id: '55', url: 'https://demo.jobs.feishu.cn/demo/position/999/detail', wait_until: 'none', wake: true },
+  });
+  await ctx.executeCommand({ action: 'release_wake', params: {} });
+
+  console.log(JSON.stringify({
+    extVersion: vm.runInContext('EXT_VERSION', ctx),
+    rRestricted, rWake, ackSent,
+    rFiles, rClick, rEsc, rEval, rDismiss,
+    attachDeltaReuse: attachAfterReuse - attachBeforeReuse,
+    detachDeltaReuse: detachAfterReuse - detachBeforeReuse,
+    stillWakeAfterReuse,
+    wakeAfterCancel, rReWake,
+    rRelease, wakeAfterRelease,
+    swept, wakeAfterSweep,
+    sessionAfterRemoved,
+    rNavAuto,
+    stopScreencastCount: calls.send.filter((c) => c.method === 'Page.stopScreencast').length,
+    focusDisableCount: calls.send.filter((c) => c.method === 'Emulation.setFocusEmulationEnabled' && c.params && c.params.enabled === false).length,
+    startScreencastParams: (calls.send.find((c) => c.method === 'Page.startScreencast') || {}).params,
+  }));
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run(
+            ["node", "-e", harness_js, str(bg_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node harness failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
+        out = json.loads(proc.stdout.strip())
+
+        self.assertEqual(out["extVersion"], "2.6.4")
+        # 1. Restricted internal page rejected cleanly
+        self.assertFalse(out["rRestricted"]["ok"])
+        self.assertEqual(out["rRestricted"]["error_code"], "RESTRICTED_INTERNAL_PAGE")
+
+        # 2. wake_tab succeeded with exact minimal screencast params
+        self.assertTrue(out["rWake"]["ok"], out["rWake"])
+        self.assertTrue(out["rWake"]["woken"])
+        self.assertFalse(out["rWake"]["tab_hidden"])
+        self.assertEqual(out["rWake"]["ttl_ms"], 5000)
+        self.assertEqual(
+            out["startScreencastParams"],
+            {"format": "jpeg", "quality": 10, "maxWidth": 32, "maxHeight": 32, "everyNthFrame": 60},
+        )
+        # 3. Screencast frame acknowledged immediately
+        self.assertTrue(out["ackSent"])
+
+        # 4. Zero attach/detach conflict across all 5 debugger operations
+        self.assertTrue(out["rFiles"]["ok"], out["rFiles"])
+        self.assertTrue(out["rClick"]["ok"], out["rClick"])
+        self.assertTrue(out["rEsc"]["ok"], out["rEsc"])
+        self.assertTrue(out["rEval"]["ok"] and out["rEval"]["value"] == 777, out["rEval"])
+        self.assertTrue(out["rDismiss"]["ok"] and out["rDismiss"]["method"] == "debugger_active_session", out["rDismiss"])
+        self.assertEqual(out["attachDeltaReuse"], 0)
+        self.assertEqual(out["detachDeltaReuse"], 0)
+        self.assertTrue(out["stillWakeAfterReuse"])
+
+        # 5. External Cancel + re-wake
+        self.assertFalse(out["wakeAfterCancel"])
+        self.assertTrue(out["rReWake"]["ok"])
+
+        # 6. Explicit release_wake
+        self.assertTrue(out["rRelease"]["ok"])
+        self.assertEqual(out["rRelease"]["released_count"], 1)
+        self.assertFalse(out["wakeAfterRelease"])
+        self.assertGreaterEqual(out["stopScreencastCount"], 2)
+        self.assertGreaterEqual(out["focusDisableCount"], 2)
+
+        # 7. Alarm sweep & onRemoved cleanup
+        self.assertEqual(out["swept"], 1)
+        self.assertFalse(out["wakeAfterSweep"])
+        self.assertIsNone(out["sessionAfterRemoved"])
+
+        # 8. navigate(wake=True) auto-woke occluded blank tab
+        self.assertTrue(out["rNavAuto"]["ok"], out["rNavAuto"])
+        self.assertTrue(out["rNavAuto"].get("auto_woken"), out["rNavAuto"])
+        self.assertFalse(out["rNavAuto"].get("tab_hidden"), out["rNavAuto"])
+        self.assertNotIn("hint", out["rNavAuto"])
+
+    def test_mcp_wake_tab_zero_lease_end_task_cleanup_and_launch_no_occlusion(self):
+        """Verify MCP wake_tab/release_wake keep zero top-level param bloat, mutating_count == 0, zero Desktop Lease, immediate release_wake on end_task (even for pure-bg gui_script!), and --no-occlusion Chromium launch expansion."""
+        from unittest import mock
+
+        gui_overlay.resume(force=True)
+        browser_ext_bridge.handle_poll(
+            client_info={"browser": "Chrome", "extension_version": "2.6.4", "tabs": [{"id": "55", "title": "飞书招聘", "url": "https://demo.jobs.feishu.cn/detail"}]},
+            wait_ms=0,
+        )
+
+        ext_calls: list[tuple[str, dict[str, Any], float]] = []
+
+        def fake_ext(action, params=None, **kw):
+            ext_calls.append((action, dict(params or {}), float(kw.get("timeout_s", 0.0))))
+            if action == "wake_tab":
+                return {"ok": True, "bridge": "extension", "extension_connected": True, "tab_id": "55", "woken": True, "tab_hidden": False, "ttl_ms": int((params or {}).get("timeout_ms", 15000))}
+            if action == "release_wake":
+                return {"ok": True, "bridge": "extension", "extension_connected": True, "released": True, "released_count": 1, "released_tabs": ["55"]}
+            return {"ok": True, "bridge": "extension", "extension_connected": True}
+
+        with mock.patch.object(browser_ext_bridge, "call", side_effect=fake_ext):
+            with mock.patch.object(gui_overlay._MANAGER, "_acquire_lease_locked", side_effect=AssertionError("wake_tab/release_wake must NEVER acquire Desktop Lease")):
+                # 1. Pure-background gui_script with wake_tab(ttl_ms=10000) + end_task=True keeps mutating_count==0 and auto-releases wake!
+                r = json.loads(
+                    mcp_server.gui_script(
+                        session_id="sess-wake-bg",
+                        task="飞书招聘后台唤醒",
+                        end_task=True,
+                        code="""
+w = gui.cdp('wake_tab', tab_id='55', ttl_ms=10000)
+return w
+""",
+                    )[0].text
+                )
+                self.assertTrue(r["ok"], r)
+                self.assertEqual(r["mutating_count"], 0, r)
+                self.assertTrue(r["result"]["woken"])
+                self.assertEqual(r["result"]["ttl_ms"], 10000)
+                self.assertTrue(gui_overlay.status()["lease"]["available"])
+                # First call was wake_tab, second call was automatic end_task release_wake (timeout_s=0.4)!
+                self.assertEqual([c[0] for c in ext_calls], ["wake_tab", "release_wake"])
+                self.assertEqual(ext_calls[0][2], 6.0)
+                self.assertLessEqual(ext_calls[1][2], 0.5)
+
+                # 2. gui_control(action="end_task") also triggers best-effort release_wake
+                ext_calls.clear()
+                mcp_server.gui_control(action="end_task", session_id="sess-wake-bg")
+                self.assertEqual([c[0] for c in ext_calls], ["release_wake"])
+
+            # 3. gui_batch(..., end_task=True) also triggers best-effort release_wake
+            ext_calls.clear()
+            with mock.patch.object(mcp_server, "_require_desktop", return_value=None):
+                mcp_server.gui_batch(steps=[{"action": "wait", "ms": 1}], task="批处理结束释放", end_task=True, session_id="sess-wake-bg")
+            self.assertIn("release_wake", [c[0] for c in ext_calls])
+
+        # 4. P2: gui_window_action(action="launch", app="chrome", args=["--no-occlusion"]) expands to 4 official Chromium flags
+        captured_launch: dict[str, Any] = {}
+
+        def fake_launch(app, args=None, as_admin=False):
+            captured_launch["app"] = app
+            captured_launch["args"] = list(args or [])
+            return 12345, r"C:\Program Files\Google\Chrome\Application\chrome.exe", "shell_medium"
+
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "_launch_app_process", side_effect=fake_launch), \
+            mock.patch.object(mcp_server, "_list_live_windows", return_value=(True, [{"id": "w-9", "pid": 12345, "app": "chrome", "title": "Chrome", "is_focused": True}], None)):
+            mcp_server.gui_window_action(action="launch", app="chrome", args=["--no-occlusion", "--new-window"], wait_ms=500)
+        for flag in (
+            "--disable-features=CalculateNativeWinOcclusion",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--new-window",
+        ):
+            self.assertIn(flag, captured_launch.get("args", []), captured_launch)
+
+    def test_live_headless_chrome_direct_cdp_wake_tab_and_beforeunload_e2e(self):
+        """Real headless Chromium E2E verifying Direct CDP wake_tab (Page.startScreencast + Emulation.setFocusEmulationEnabled), trusted click (isTrusted===true), unthrottled timers, and release_wake cleanup."""
+        import http.server
+        import socketserver
+
+        exe = None
+        for cand in ("chrome", "msedge"):
+            try:
+                p = desktop_scope.launch_executable(cand)
+                if isinstance(p, Path) and p.is_file():
+                    exe = p
+                    break
+            except Exception:
+                continue
+        if exe is None:
+            self.skipTest("Chrome/Edge not installed.")
+
+        page_html = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>Direct CDP Wake E2E</title></head>
+<body>
+  <h1>飞书职位详情</h1>
+  <button id="applyBtn" type="button">确认提交</button>
+  <script>
+    window.__clicks = [];
+    document.getElementById('applyBtn').addEventListener('click', (e) => {
+      window.__clicks.push({ trusted: Boolean(e.isTrusted), ts: Date.now() });
+    });
+  </script>
+</body></html>""".encode("utf-8")
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(page_html)
+                except OSError:
+                    pass
+
+            def log_message(self, *args):
+                pass
+
+        class _ThreadedSrv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2:
+            s1.bind(("127.0.0.1", 0))
+            http_port = int(s1.getsockname()[1])
+            s2.bind(("127.0.0.1", 0))
+            cdp_port = int(s2.getsockname()[1])
+
+        srv = _ThreadedSrv(("127.0.0.1", http_port), _H)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+
+        with tempfile.TemporaryDirectory(prefix="wgui-v264-wake-") as tmp:
+            prof = Path(tmp) / "prof"
+            url_page = f"http://127.0.0.1:{http_port}/detail"
+            proc = subprocess.Popen(
+                [
+                    str(exe),
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    f"--remote-debugging-port={cdp_port}",
+                    f"--user-data-dir={prof}",
+                    url_page,
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            try:
+                deadline = time.monotonic() + 12.0
+                tab_id = None
+                while time.monotonic() < deadline:
+                    d = cdp_bridge.discover(port=cdp_port, timeout=0.5)
+                    if d.get("ok") and d.get("tabs"):
+                        nav0 = cdp_bridge.navigate(url_page, port=cdp_port, wait_until="load", timeout_ms=8000)
+                        if nav0.get("ok"):
+                            tab_id = nav0["tab_id"]
+                            break
+                    time.sleep(0.2)
+                self.assertIsNotNone(tab_id, "Headless Chrome did not become ready")
+
+                # 1. wake_tab via Direct CDP succeeds and enables screencast + focus emulation + Page.enable
+                wk = mcp_server.gui_browser_cdp(action="wake_tab", port=cdp_port, tab_id=tab_id, timeout_ms=6000)
+                self.assertTrue(wk["ok"], wk)
+                self.assertTrue(wk.get("woken"), wk)
+                self.assertFalse(wk.get("tab_hidden"), wk)
+                self.assertEqual(wk.get("visibility_state"), "visible")
+                self.assertTrue(wk.get("screencast_active"))
+                self.assertTrue(wk.get("focus_emulated"))
+                self.assertTrue(wk.get("page_enabled"))
+
+                # 2. Trusted click delivers isTrusted === true via cdp_input_mouse
+                ck = mcp_server.gui_browser_cdp(action="click_text", port=cdp_port, tab_id=tab_id, text="确认提交", exact=True)
+                self.assertTrue(ck["ok"], ck)
+                self.assertEqual(ck.get("method"), "cdp_input_mouse", ck)
+                clicks = mcp_server.gui_browser_cdp(action="eval_js", port=cdp_port, tab_id=tab_id, expression="window.__clicks", await_promise=False)["value"]
+                self.assertEqual(len(clicks), 1, clicks)
+                self.assertTrue(clicks[0]["trusted"], clicks)
+
+                # 3. Unthrottled timers: 5 x setTimeout(50) finishes well under 600ms
+                tm = mcp_server.gui_browser_cdp(
+                    action="eval_js",
+                    port=cdp_port,
+                    tab_id=tab_id,
+                    expression="(async () => { const t0 = Date.now(); for (let i = 0; i < 5; i++) await new Promise(r => setTimeout(r, 50)); return Date.now() - t0; })()",
+                    await_promise=True,
+                )
+                self.assertTrue(tm["ok"], tm)
+                self.assertLess(tm["value"], 600, f"Timers appear throttled: {tm}")
+
+                # 4. release_wake stops background daemon cleanly
+                rel = mcp_server.gui_browser_cdp(action="release_wake", port=cdp_port, tab_id=tab_id)
+                self.assertTrue(rel["ok"], rel)
+                self.assertTrue(rel.get("released"), rel)
+                self.assertIsNone(cdp_bridge._get_wake_session(cdp_port, tab_id))
+            finally:
+                cdp_bridge.release_wake_all_silent()
+                srv.shutdown()
+                srv.server_close()
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except Exception:
+                    proc.kill()
 
 
 if __name__ == "__main__":

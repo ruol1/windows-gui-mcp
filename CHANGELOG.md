@@ -4,6 +4,27 @@ All notable bug fixes, capability expansions, performance upgrades, and verifica
 
 ---
 
+## [2.6.4] — 2026-12-12
+
+Battle-tested **Browser SPA Automation, Occluded-Window Background Render Wake & UX Refinement** release (`v2.6.0 → v2.6.4`), preserving **29 MCP tools** and **zero heavy dependencies** (`mcp<2` + `Pillow` only):
+
+- **Occluded Chrome Pure-Background Render Wake & Unified `TabDebuggerManager` (`v2.6.4`)** (`extensions/browser-bridge/background.js`, `cdp_bridge.py`, `mcp_server.py`, `gui_script.py`, `SKILL.md`):
+  - Introduced per-tab **`TabDebuggerManager`** consolidating all 5 `chrome.debugger` call sites (trusted click, trusted Escape, dialog dismissal, CSP fallback `Runtime.evaluate`, and `set_files`) with concurrency de-duplication, zero `"Another debugger is already attached"` conflicts, `onDetach`/`onRemoved`/alarm cleanup, and immediate `Page.screencastFrameAck` handling.
+  - Added **`wake_tab`** and **`release_wake`** actions (zero new top-level MCP params, `mutating_count == 0`, zero focus steal, zero Desktop Lease lock) using low-overhead `Page.startScreencast` (`32×32`, `everyNthFrame: 60`) + `Emulation.setFocusEmulationEnabled(true)` to bypass Windows Chromium native window occlusion (`CalculateNativeWinOcclusion`), waking blank occluded SPA detail pages, restoring unthrottled timers and `isTrusted === true` clicks, and dismissing `beforeunload` dialogs purely in the background (`debugger_active_session`).
+  - Added sliding idle TTL (`[3 s, 60 s]`, default `15 s`), instant silent `release_wake` on `end_task=True` / `gui_control(action="end_task")`, optional `navigate(wake=True)` auto-wake, Direct CDP daemon parity, and `args=["--no-occlusion"]` Chromium launch expansion in `gui_window_action(action="launch")`.
+- **AntD v3 Background Date/Month/RangePicker, Strict CSP Fallback & Top-Modal Click Priority (`v2.6.3`)** (`extensions/browser-bridge/background.js`, `cdp_bridge.py`):
+  - Eliminated silent false positives in `set_date` via normalized post-write verification (`ok: false, error: "value_unchanged"` on unchanged values; `already_matched` early exit), native AntD v3 DatePicker/MonthPicker/RangePicker driving under occluded background tabs (`MessageChannel` unthrottled ticks + `animationend`/`transitionend` animation flush for paused CSS `@keyframes`, strict `.ant-calendar-month-panel`/`.ant-calendar-year-panel` scoping, cross-decade boundary cell exclusion), and mandatory `document.body` `mousedown` + `Escape` popup cleanup (`0` residual open calendars).
+  - Added automatic `chrome.debugger` `Runtime.evaluate` fallback (`method: "debugger_runtime_evaluate_csp_fallback"`) when `eval_js` encounters strict CSP blocking `unsafe-eval`, while preserving `PAGE_NAVIGATED` fast-fail and zero focus steal.
+  - Hardened `click_text` ancestor visibility filtering across Shadow DOM (`opacity: 0`, `aria-hidden`, `pointer-events: none`) and prioritized the highest visible modal (`effectiveZIndex DESC, domOrder DESC`, returning `scoped_to_top_modal: true`) when duplicate buttons exist across hidden/stacked dialogs.
+- **SPA Deep-Water Primitives, Background Occlusion Hardening & UX Polish (`v2.6.0 – v2.6.2`)** (`extensions/browser-bridge/`, `browser_ext_bridge.py`, `cdp_bridge.py`, `desktop_scope.py`, `gui_overlay.py`, `gui_script.py`, `mcp_server.py`, `gui_audit.py`):
+  - Fixed extension `eval_js` `await_promise=True` Promise resolution, added `<2 s` `PAGE_NAVIGATED` fast-fail, `wait_for`, `navigate(force=True, wait_until="domcontentloaded")`, native dialog fast-fail + 800 ms liveness probe + Win32 dismissal fallback, silent `set_files` + `#32770` `handle_file_dialog` fallback, React/Vue-compatible `fill`, `click_text`, `select_option`, `set_date`, and `snapshot_form`.
+  - Hardened occluded-tab automation with DOM capture delivery probes (preventing silent dropped clicks), `MAIN`-world `window.open` interception recovery, and 3-tier multi-window Win32 foreground disambiguation with `document.hidden` settle on explicit `activate_tab(focus_window=True)`.
+  - Upgraded background toast pills to a calm 3-segment layout (`后台运行中 · Chrome | <task> | 不影响当前使用`) with `1.5 s` model-thinking state and `9 s` idle edge-aura fadeout; slimmed `gui_script` from 13 → **7 core parameters** with required `task`, live `gui.set_task()`/`gui.status()`, forgiving `gui.cdp(...)` aliases, compressed `gui_list_windows` payloads, `gui_wait(screen=True)`, `gui_press(window_id=...)` auto-focus, and heavy-Electron `gui_find` (`region`/`max_depth` + `2.5 s` OCR fallback).
+- **Automated Regression Suite expanded to 18 groups, 87/87 tests** (`tests/test_regression.py`):
+  - Added Groups 15–18 covering SPA primitives, native dialog 800 ms liveness probes, 3-segment HUD & `gui_script` 7-param schema, occluded dropdown & `window.open` interception, multi-window foreground disambiguation, real Node.js execution of `background.js` (async `eval_js`, strict CSP fallback, `TabDebuggerManager` 5-op reuse / screencast ack / TTL / `onDetach` / `onRemoved`), AntD v3 background animation freeze simulation, and live headless Chrome E2E verification.
+
+---
+
 ## [2.5.0] — 2026-12-09
 
 Major multi-round capability & ergonomics release expanding `windows-gui_desktop` from **27 → 29 MCP tools** while preserving **zero heavy dependencies** (`mcp<2` + `Pillow` only; no GPU, OpenCV, NumPy, Playwright, Node, pywin32, or openpyxl):

@@ -67,9 +67,15 @@ def redact_summary(tool: str, args: dict[str, Any]) -> str:
         pv = args.get(path_k)
         if isinstance(pv, str) and pv.strip():
             parts.append(f"{path_k}={os.path.basename(pv.strip())[:48]}")
+    fp_list = args.get("file_paths")
+    if isinstance(fp_list, list) and fp_list:
+        names = [os.path.basename(str(p).strip())[:32] for p in fp_list[:3] if str(p).strip()]
+        parts.append(f"files={len(fp_list)}({','.join(names)})")
+    elif isinstance(fp_list, str) and fp_list.strip():
+        parts.append(f"files=1({os.path.basename(fp_list.strip())[:32]})")
     # Redact potentially sensitive payload values -> log length/row-count only
     for secret_k in (
-        "text", "html", "rtf", "value", "expression", "code",
+        "text", "html", "rtf", "value", "expression", "code", "prompt_text",
         "find_text", "replace_text", "anchor_text", "title", "body", "notes",
     ):
         val = args.get(secret_k)
