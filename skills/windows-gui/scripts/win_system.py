@@ -12,7 +12,9 @@ import ctypes
 from ctypes import wintypes
 import json
 from pathlib import Path
+import queue
 import subprocess
+import threading
 import time
 from typing import Any, Callable
 
@@ -375,19 +377,125 @@ def switch_virtual_desktop(direction: str) -> dict[str, Any]:
     return {"ok": bool(res.get("ok")), "action": "switch_desktop", "direction": d, "shortcut": mapping[d]}
 
 
+class _KeepAwakeWorker:
+    """
+    Runs all `SetThreadExecutionState` calls on one dedicated persistent OS thread.
+    Because `ES_CONTINUOUS` is strictly per-thread in Windows, executing `keep_awake(True)`
+    and `keep_awake(False)` on arbitrary AnyIO threadpool workers would otherwise leak the
+    active sleep prevention state on the original worker thread until process exit.
+    Supports clean `shutdown()` so `importlib.reload(win_system)` never leaks threads or
+    strands `ES_CONTINUOUS` on an unreachable worker thread.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._shutdown_token = object()
+        self._queue: queue.Queue[tuple[Any, Any]] | None = None
+        self._thread: threading.Thread | None = None
+        self._last_flags: int | None = None
+
+    def _ensure_started_locked(self) -> queue.Queue[tuple[Any, Any]]:
+        if self._queue is not None and self._thread is not None and self._thread.is_alive():
+            return self._queue
+        q: queue.Queue[tuple[Any, Any]] = queue.Queue()
+        shutdown_token = self._shutdown_token
+
+        def _loop() -> None:
+            tid = threading.get_ident()
+            while True:
+                cmd, payload = q.get()
+                if cmd is shutdown_token:
+                    clear_state = bool(payload)
+                    if clear_state:
+                        try:
+                            kernel32.SetThreadExecutionState(ES_CONTINUOUS)
+                        except Exception:
+                            pass
+                    return
+                flags = int(cmd)
+                reply_q = payload
+                try:
+                    prev = int(kernel32.SetThreadExecutionState(flags))
+                except Exception:
+                    prev = 0
+                if prev:
+                    with self._lock:
+                        if self._queue is q:
+                            self._last_flags = flags if flags != ES_CONTINUOUS else None
+                reply_q.put((prev, tid))
+
+        t = threading.Thread(target=_loop, name="windows-gui-keep-awake", daemon=True)
+        t.start()
+        self._queue = q
+        self._thread = t
+        return q
+
+    def apply(self, flags: int) -> tuple[int, int]:
+        reply_q: queue.Queue[tuple[int, int]] = queue.Queue(maxsize=1)
+        with self._lock:
+            q = self._ensure_started_locked()
+            q.put((int(flags), reply_q))
+        try:
+            prev, tid = reply_q.get(timeout=5.0)
+        except queue.Empty:
+            return 0, 0
+        return prev, tid
+
+    def shutdown(self, clear_state: bool = True) -> int | None:
+        with self._lock:
+            q = self._queue
+            t = self._thread
+            prev_flags = self._last_flags
+            shutdown_token = self._shutdown_token
+            self._queue = None
+            self._thread = None
+            self._last_flags = None
+        if q is not None and t is not None and t.is_alive():
+            try:
+                q.put((shutdown_token, bool(clear_state)))
+                t.join(timeout=2.0)
+            except Exception:
+                pass
+        return prev_flags
+
+
+# Cleanly shut down any previous worker across `importlib.reload(win_system)` (e.g. via gui_recover)
+# so the old OS thread releases `ES_CONTINUOUS` and exits instead of leaking.
+_PREV_KEEP_AWAKE_WORKER = globals().get("_KEEP_AWAKE_WORKER")
+_PREV_KEEP_AWAKE_FLAGS: int | None = None
+if _PREV_KEEP_AWAKE_WORKER is not None and hasattr(_PREV_KEEP_AWAKE_WORKER, "shutdown"):
+    try:
+        _PREV_KEEP_AWAKE_FLAGS = _PREV_KEEP_AWAKE_WORKER.shutdown(clear_state=True)
+    except Exception:
+        _PREV_KEEP_AWAKE_FLAGS = None
+
+_KEEP_AWAKE_WORKER = _KeepAwakeWorker()
+if _PREV_KEEP_AWAKE_FLAGS and _PREV_KEEP_AWAKE_FLAGS != ES_CONTINUOUS:
+    try:
+        _KEEP_AWAKE_WORKER.apply(_PREV_KEEP_AWAKE_FLAGS)
+    except Exception:
+        pass
+
+
+def shutdown_keep_awake(clear_state: bool = True) -> int | None:
+    """Explicitly stop the keep-awake worker thread and optionally clear ES_CONTINUOUS."""
+    return _KEEP_AWAKE_WORKER.shutdown(clear_state=clear_state)
+
+
 def set_keep_awake(enabled: bool = True, keep_display: bool = True) -> dict[str, Any]:
     flags = ES_CONTINUOUS
     if enabled:
         flags |= ES_SYSTEM_REQUIRED
         if keep_display:
             flags |= ES_DISPLAY_REQUIRED
-    prev = kernel32.SetThreadExecutionState(flags)
+    prev, tid = _KEEP_AWAKE_WORKER.apply(flags)
     return {
         "ok": bool(prev),
         "action": "keep_awake",
         "enabled": bool(enabled),
         "keep_display": bool(keep_display) if enabled else False,
         "previous_state": hex(int(prev)),
+        "worker_thread_id": int(tid),
     }
 
 

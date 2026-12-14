@@ -995,6 +995,9 @@ class OfficeFacade:
         include_formulas: bool = False,
         max_rows: int = 200,
         max_cols: int = 40,
+        value_mode: str | None = None,
+        start_row: int | None = None,
+        visible_only: bool | None = None,
         **kwargs,
     ) -> Any:
         return self.call(
@@ -1006,6 +1009,9 @@ class OfficeFacade:
             include_formulas=include_formulas,
             max_rows=max_rows,
             max_cols=max_cols,
+            value_mode=value_mode,
+            start_row=start_row,
+            visible_only=visible_only,
             **kwargs,
         )
 
@@ -1087,6 +1093,7 @@ class OfficeFacade:
         include_tables: bool = True,
         max_paragraphs: int = 300,
         max_chars: int = 30000,
+        start_paragraph: int | None = None,
         **kwargs,
     ) -> Any:
         return self.call(
@@ -1096,6 +1103,7 @@ class OfficeFacade:
             include_tables=include_tables,
             max_paragraphs=max_paragraphs,
             max_chars=max_chars,
+            start_paragraph=start_paragraph,
             **kwargs,
         )
 
@@ -1167,6 +1175,8 @@ class OfficeFacade:
         slide_index: int | None = None,
         presentation: str | None = None,
         file_path: str | None = None,
+        start_slide: int | None = None,
+        max_slides: int | None = None,
         **kwargs,
     ) -> Any:
         return self.call(
@@ -1174,6 +1184,8 @@ class OfficeFacade:
             slide_index=slide_index,
             presentation=presentation,
             file_path=file_path,
+            start_slide=start_slide,
+            max_slides=max_slides,
             **kwargs,
         )
 
@@ -1562,23 +1574,60 @@ class GuiFacade:
         ):
             query, window_id = window_id, query
         wid = _unwrap_window_id(window_id)
+        idx = int(index or 0)
+        eff_idx = max(0, idx)
         if int(timeout_ms or 0) > 0:
-            w_res = self.wait(
-                ocr_appear=query,
-                window_id=None if screen else wid,
-                timeout_ms=int(timeout_ms),
-                lang=lang,
-                region=region,
-                monitor_index=monitor_index,
-            )
+            if eff_idx > 0 and "wait_impl" in self._bindings:
+                rem_s = self._remaining_s()
+                if rem_s <= 0:
+                    raise ScriptTimeoutError(self._timeout_s, (time.perf_counter() - self._t0) * 1000.0)
+                eff_timeout = max(100, min(30000, int(timeout_ms), max(100, int(rem_s * 1000.0))))
+                w_res = self._invoke(
+                    "wait_impl",
+                    "wait",
+                    _mutating=False,
+                    _window_id=None if screen else wid,
+                    ocr_appear=query,
+                    window_id=None if screen else wid,
+                    screen=screen,
+                    timeout_ms=eff_timeout,
+                    lang=lang,
+                    region=region,
+                    monitor_index=monitor_index,
+                    _ocr_index=eff_idx,
+                )
+            else:
+                w_res = self.wait(
+                    ocr_appear=query,
+                    window_id=None if screen else wid,
+                    screen=screen,
+                    timeout_ms=int(timeout_ms),
+                    lang=lang,
+                    region=region,
+                    monitor_index=monitor_index,
+                )
             if not isinstance(w_res, dict) or not w_res.get("ok"):
                 return w_res
             matches = _extract_matches(w_res) or ([w_res["match"]] if w_res.get("match") else [])
+            if eff_idx > 0 and len(matches) <= eff_idx and "wait_impl" not in self._bindings:
+                f_res = self.ocr_find(
+                    query=query,
+                    window_id=None if screen else wid,
+                    lang=lang,
+                    index=eff_idx,
+                    click=False,
+                    screen=screen,
+                    region=region,
+                    monitor_index=monitor_index,
+                )
+                if isinstance(f_res, dict) and f_res.get("ok"):
+                    matches = _extract_matches(f_res)
         else:
             f_res = self.ocr_find(
                 query=query,
                 window_id=None if screen else wid,
                 lang=lang,
+                index=eff_idx,
                 click=False,
                 screen=screen,
                 region=region,
@@ -1587,7 +1636,6 @@ class GuiFacade:
             if not isinstance(f_res, dict) or not f_res.get("ok"):
                 return f_res
             matches = _extract_matches(f_res)
-        idx = int(index or 0)
         if not 0 <= idx < len(matches):
             return wrap_result({
                 "ok": False,

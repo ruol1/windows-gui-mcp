@@ -20,6 +20,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import select
 import socket
 import struct
@@ -1323,6 +1324,16 @@ return els[idx] || null;
 
 
 
+def _strip_url_query(url: Any) -> str:
+    """Strip authority userinfo (user:pass@), ?query, and #hash segments from a URL to prevent leaking secrets."""
+    s = re.sub(r"^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/?#]+@", r"\1", str(url or ""))
+    for sep in ("?", "#"):
+        idx = s.find(sep)
+        if idx >= 0:
+            s = s[:idx]
+    return s
+
+
 def query_selector(
     selector: str,
     limit: int = 30,
@@ -1338,17 +1349,21 @@ const total = els.length;
 const out = els.slice(0, {max(1, min(200, int(limit)))}).map((el, idx) => {{
   const r = el.getBoundingClientRect();
   const cs = window.getComputedStyle(el);
-  const visible = r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+  const visible = r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none' && parseFloat(cs.opacity || '1') > 0;
+  const tag = el.tagName.toLowerCase();
+  const inputType = el.getAttribute('type') || null;
+  const isPassword = tag === 'input' && String(el.type || inputType || '').toLowerCase() === 'password';
+  const rawVal = ('value' in el && el.value !== undefined) ? String(el.value) : null;
   return {{
     index: idx,
-    tag: el.tagName.toLowerCase(),
+    tag,
     id: el.id || null,
     name: el.getAttribute('name') || null,
     role: el.getAttribute('role') || null,
     aria_label: el.getAttribute('aria-label') || null,
-    type: el.getAttribute('type') || null,
+    type: inputType,
     text: (el.innerText || el.textContent || '').trim().slice(0, 160),
-    value: ('value' in el && el.value !== undefined) ? String(el.value).slice(0, 160) : null,
+    value: rawVal === null ? null : (isPassword ? (rawVal ? '***' : '') : rawVal.slice(0, 160)),
     href: el.getAttribute('href') || null,
     visible,
     rect: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
@@ -1360,9 +1375,15 @@ return {{ total, elements: out }};
     if not res.get("ok"):
         return res
     val = res.pop("value") or {}
+    elements = val.get("elements", []) or []
+    for item in elements:
+        if isinstance(item, dict):
+            if str(item.get("tag") or "").strip().lower() == "input" and str(item.get("type") or "").strip().lower() == "password":
+                if item.get("value"):
+                    item["value"] = "***"
     res["selector"] = selector
     res["total"] = val.get("total", 0)
-    res["elements"] = val.get("elements", [])
+    res["elements"] = elements
     return res
 
 
@@ -3310,18 +3331,27 @@ def network_entries(
     tab_id: str | None = None,
     tab_url: str | None = None,
     tab_title: str | None = None,
+    include_query: bool = False,
 ) -> dict[str, Any]:
+    inc_q_js = "true" if include_query else "false"
     expr = f"""(() => {{
+const includeQuery = {inc_q_js};
+const cleanUrl = (u) => {{
+  const s = String(u || '').replace(/^([a-zA-Z][a-zA-Z0-9+.-]*:\\/\\/)[^/?#]+@/, '$1');
+  if (includeQuery) return s;
+  const idx = s.search(/[?#]/);
+  return idx >= 0 ? s.slice(0, idx) : s;
+}};
 const nav = performance.getEntriesByType('navigation').map(e => ({{
   type: 'navigation',
-  name: e.name,
+  name: cleanUrl(e.name),
   duration_ms: Math.round(e.duration * 10) / 10,
   transfer_size: e.transferSize || 0,
   response_status: e.responseStatus || null,
 }}));
 const res = performance.getEntriesByType('resource').slice(-{max(1, min(200, int(limit)))}).map(e => ({{
   type: e.initiatorType || 'resource',
-  name: e.name,
+  name: cleanUrl(e.name),
   duration_ms: Math.round(e.duration * 10) / 10,
   transfer_size: e.transferSize || 0,
   response_status: e.responseStatus || null,
@@ -3332,9 +3362,25 @@ return {{ navigation: nav, resources: res }};
     if not res.get("ok"):
         return res
     val = res.pop("value") or {}
-    res["navigation"] = val.get("navigation", [])
-    res["resources"] = val.get("resources", [])
-    res["count"] = len(res["resources"])
+    nav_list = val.get("navigation", []) or []
+    res_list = val.get("resources", []) or []
+    if not include_query:
+        for entry in nav_list:
+            if isinstance(entry, dict) and "name" in entry:
+                entry["name"] = _strip_url_query(entry["name"])
+        for entry in res_list:
+            if isinstance(entry, dict) and "name" in entry:
+                entry["name"] = _strip_url_query(entry["name"])
+    else:
+        for entry in nav_list:
+            if isinstance(entry, dict) and "name" in entry:
+                entry["name"] = re.sub(r"^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/?#]+@", r"\1", str(entry["name"] or ""))
+        for entry in res_list:
+            if isinstance(entry, dict) and "name" in entry:
+                entry["name"] = re.sub(r"^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/?#]+@", r"\1", str(entry["name"] or ""))
+    res["navigation"] = nav_list
+    res["resources"] = res_list
+    res["count"] = len(res_list)
     return res
 
 

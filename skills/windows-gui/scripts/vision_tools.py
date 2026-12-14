@@ -34,6 +34,13 @@ except Exception:
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+try:
+    _dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+    _dwm_get_window_attr = _dwmapi.DwmGetWindowAttribute
+    _dwm_get_window_attr.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+    _dwm_get_window_attr.restype = ctypes.c_long
+except Exception:
+    _dwm_get_window_attr = None
 
 # Prefer Per-Monitor V2 DPI awareness so all screen coordinates are exact physical pixels.
 try:
@@ -299,11 +306,30 @@ def capture_region_pil(x: int, y: int, width: int, height: int) -> Image.Image:
 PW_RENDERFULLCONTENT = 0x00000002
 
 
-def capture_window_pil(hwnd: int) -> Image.Image:
-    """Capture a single window via Win32 PrintWindow(PW_RENDERFULLCONTENT) to include DWM/GPU surfaces even in background."""
+def _dwm_extended_frame_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    """Return (left, top, right, bottom) from DWMWA_EXTENDED_FRAME_BOUNDS (attr 9), or None if unavailable."""
+    if _dwm_get_window_attr is None or not hwnd:
+        return None
+    er = wintypes.RECT()
+    try:
+        if _dwm_get_window_attr(wintypes.HWND(int(hwnd)), 9, ctypes.byref(er), ctypes.sizeof(er)) == 0:
+            if er.right > er.left and er.bottom > er.top:
+                return int(er.left), int(er.top), int(er.right), int(er.bottom)
+    except Exception:
+        pass
+    return None
+
+
+def capture_window_pil(hwnd: int, *, crop_dwm: bool = True) -> Image.Image:
+    """
+    Capture a single window via Win32 PrintWindow(PW_RENDERFULLCONTENT) to include DWM/GPU surfaces even in background.
+    When `crop_dwm=True` (default), trims invisible Win10/11 DWM shadow/resize borders using DWMWA_EXTENDED_FRAME_BOUNDS
+    and stores the exact physical capture rectangle in `im.info["screen_bounds"] = [x, y, width, height]`.
+    """
     rect = wintypes.RECT()
     if not user32.GetWindowRect(wintypes.HWND(int(hwnd)), ctypes.byref(rect)):
         raise ctypes.WinError(ctypes.get_last_error())
+    ext = _dwm_extended_frame_rect(int(hwnd)) if crop_dwm else None
     w = max(1, int(rect.right - rect.left))
     h = max(1, int(rect.bottom - rect.top))
     hdc_screen = user32.GetDC(None)
@@ -338,7 +364,21 @@ def capture_window_pil(hwnd: int) -> Image.Image:
         lines = gdi32.GetDIBits(hdc_mem, hbmp, 0, h, buf, ctypes.byref(bmi), DIB_RGB_COLORS)
         if not lines:
             raise RuntimeError("PrintWindow GetDIBits returned 0 scanlines.")
-        return Image.frombuffer("RGB", (w, h), buf, "raw", "BGRX", 0, 1).copy()
+        im = Image.frombuffer("RGB", (w, h), buf, "raw", "BGRX", 0, 1).copy()
+        sx, sy, sw, sh = int(rect.left), int(rect.top), int(w), int(h)
+        if crop_dwm and ext is not None:
+            er_l, er_t, er_r, er_b = ext
+            il = max(0, er_l - int(rect.left))
+            it = max(0, er_t - int(rect.top))
+            ir = max(0, int(rect.right) - er_r)
+            ib = max(0, int(rect.bottom) - er_b)
+            cw = w - il - ir
+            ch = h - it - ib
+            if (il or it or ir or ib) and cw >= 32 and ch >= 32:
+                im = im.crop((il, it, w - ir, h - ib))
+                sx, sy, sw, sh = int(rect.left + il), int(rect.top + it), int(cw), int(ch)
+        im.info["screen_bounds"] = [sx, sy, sw, sh]
+        return im
     finally:
         if old_obj and hdc_mem:
             gdi32.SelectObject(hdc_mem, old_obj)
@@ -352,17 +392,18 @@ def capture_window_pil(hwnd: int) -> Image.Image:
 def is_blank_window_frame(im: Image.Image) -> bool:
     """
     Detect an unpainted/solid-color GPU client area (e.g. background Chromium/Edge PrintWindow blank frame).
-    Ignores the top titlebar strip (~64px) and outer borders (16px) so a painted titlebar over a solid blank
-    client surface is accurately flagged.
+    Ignores the top titlebar strip (~64px), outer borders (16px), and DPI-scaled right scrollbars
+    (max(24, w // 40)) so a painted titlebar or scrollbar over a solid blank GPU surface is accurately flagged.
     """
     w, h = im.size
     if w < 160 or h < 160:
         return False
     top = min(64, max(40, h // 10))
     margin = 16
-    if w - margin * 2 < 64 or h - top - margin < 64:
+    right_margin = max(24, w // 40)
+    if w - margin - right_margin < 64 or h - top - margin < 64:
         return False
-    client_l = im.crop((margin, top, w - margin, h - margin)).convert("L")
+    client_l = im.crop((margin, top, w - right_margin, h - margin)).convert("L")
     hist = client_l.histogram()
     total = sum(hist)
     if total <= 0:

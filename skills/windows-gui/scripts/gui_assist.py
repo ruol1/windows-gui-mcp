@@ -154,12 +154,40 @@ MEMORY_CLIPBOARD_FORMATS = {
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.windll.kernel32
 
-# Enable DPI awareness so Win32 coordinate APIs (ScreenToClient / WindowFromPoint)
-# match physical coordinates on 125% / 150% / 200% Windows displays.
-try:
-    user32.SetProcessDPIAware()
-except Exception:
-    pass
+# Enable Per-Monitor V2 DPI awareness first (falling back cleanly on older Windows) so Win32
+# coordinate APIs match physical pixels across mixed-DPI multi-monitor displays.
+def _enable_per_monitor_dpi() -> None:
+    try:
+        fn = user32.SetProcessDpiAwarenessContext
+        fn.argtypes = [ctypes.c_void_p]
+        fn.restype = wintypes.BOOL
+        if fn(ctypes.c_void_p(-4)):  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+            return
+    except Exception:
+        pass
+    try:
+        shcore = ctypes.WinDLL("shcore", use_last_error=True)
+        fn2 = shcore.SetProcessDpiAwareness
+        fn2.argtypes = [ctypes.c_int]
+        fn2.restype = ctypes.c_long
+        if fn2(2) in (0, -2147024891):  # PROCESS_PER_MONITOR_DPI_AWARE or E_ACCESSDENIED
+            return
+    except Exception:
+        pass
+    try:
+        user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+_enable_per_monitor_dpi()
+
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsWindow.restype = wintypes.BOOL
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.IsIconic.restype = wintypes.BOOL
 
 user32.OpenClipboard.argtypes = [wintypes.HWND]
 user32.OpenClipboard.restype = wintypes.BOOL
@@ -681,6 +709,21 @@ def run_agent_desktop(args: list[str], timeout: float = 30.0) -> dict:
 
 
 def resolve_window(window_id: str | None, app: str | None) -> dict | None:
+    # Fast (<0.3ms) pure-Win32 path when a live `w-<hwnd>` is already known, avoiding a
+    # redundant `agent-desktop list-windows` subprocess spawn on every screenshot/annotate/OCR call.
+    if window_id:
+        try:
+            if str(SCRIPT_DIR) not in sys.path:
+                sys.path.insert(0, str(SCRIPT_DIR))
+            import desktop_scope
+
+            fast_win = desktop_scope.inspect_window_by_id(window_id)
+            if fast_win is not None:
+                if app and not desktop_scope.matches_app_filter(fast_win, str(fast_win.get("app") or ""), app):
+                    return None
+                return fast_win
+        except Exception:
+            pass
     args = ["list-windows"]
     if app:
         args += ["--app", app]
@@ -712,24 +755,35 @@ def resolve_window(window_id: str | None, app: str | None) -> dict | None:
     return windows[0] if windows else None
 
 
-def _run_win_ocr_single(image_path: Path, lang: str, mode: str = "normal") -> dict:
+def _run_win_ocr_single(
+    image_path: Path,
+    lang: str,
+    mode: str = "normal",
+    pil_image: Image.Image | None = None,
+) -> dict:
     """
     Run a single WinRT OCR pass at native 1x resolution.
     mode='normal': original image (best for dark-on-light and general UI).
-    mode='white_text': isolates bright/white text (L > 210) as crisp black-on-white
-                       (excels on solid colored buttons and dark-mode UI).
+    mode='white_text' / 'inverted': luminance inversion + gentle autocontrast saved as
+      uncompressed BMP (preserves anti-aliasing while recovering light-on-dark, muted gray
+      dark-mode text, and colored buttons without PNG compression overhead).
     """
     ocr_target = image_path
     tmp_img = None
 
-    if mode == "white_text":
-        im = Image.open(image_path).convert("RGB").convert("L")
-        work = im.point(lambda p: 0 if p > 210 else 255)
-        tmp_img = TEMP_DIR / f"ocr_tmp_{os.getpid()}_{int(time.time()*1000)}_wt.png"
-        work.save(tmp_img)
-        ocr_target = tmp_img
-
     try:
+        if mode in ("white_text", "inverted"):
+            if pil_image is not None:
+                gray = pil_image.convert("L")
+            else:
+                with Image.open(image_path) as opened:
+                    gray = opened.convert("L")
+            # cutoff=0 preserves sparse (<1% area) dark-mode text and single colored buttons on light pages
+            work = ImageOps.autocontrast(ImageOps.invert(gray), cutoff=0)
+            tmp_img = TEMP_DIR / f"ocr_tmp_{os.getpid()}_{int(time.time()*1000)}_{threading.get_ident()}_inv.bmp"
+            work.save(tmp_img, format="BMP")
+            ocr_target = tmp_img
+
         worker = _get_ps_worker()
         if worker is not None:
             w_res = worker.call("ocr", {"image_path": str(ocr_target), "lang": lang}, timeout=20.0)
@@ -793,19 +847,32 @@ def run_win_ocr(
     lang: str = "zh-Hans-CN",
     dual_pass: bool = True,
     dedup_overlap: bool = False,
+    pil_image: Image.Image | None = None,
+    query: str | None = None,
+    min_exact_hits: int = 1,
 ) -> dict:
     """
     Run native Windows WinRT OCR at 1x native resolution.
-    Pass 1: normal image; Pass 2 (optional): bright-white text isolation for colored/dark buttons.
+    Pass 1: normal image; Pass 2 (optional, lazy): luminance-inverted image for dark-mode/colored buttons.
+    When `query` is provided and Pass 1 already yields at least `min_exact_hits` exact matches,
+    Pass 2 is short-circuited to cut latency ~2x while preserving `index > 0` lookup recall.
     When dedup_overlap=False (query search), both passes' differing variants are kept for recall.
-    When dedup_overlap=True (full-page text extraction), overlapping white_text boxes are dropped
+    When dedup_overlap=True (full-page text extraction), overlapping second-pass boxes are dropped
     so dark-mode windows are never duplicated with garbled second-pass lines.
     """
-    primary = _run_win_ocr_single(image_path, lang=lang, mode="normal")
+    primary = _run_win_ocr_single(image_path, lang=lang, mode="normal", pil_image=pil_image)
     if not primary.get("ok") or not dual_pass:
         return primary
 
-    secondary = _run_win_ocr_single(image_path, lang=lang, mode="white_text")
+    if query and str(query).strip():
+        needed = max(1, int(min_exact_hits or 1))
+        if len(match_ocr_query(primary, str(query), allow_fuzzy=False)) >= needed:
+            primary["dual_pass"] = False
+            primary["pass2_skipped_exact_hit"] = True
+            primary["dedup_overlap"] = dedup_overlap
+            return primary
+
+    secondary = _run_win_ocr_single(image_path, lang=lang, mode="white_text", pil_image=pil_image)
     if not secondary.get("ok"):
         return primary
 
@@ -813,7 +880,7 @@ def run_win_ocr(
     primary_entries = []
     for ln in merged_lines:
         nt, _ = normalize_ocr_line(ln.get("words", []))
-        primary_entries.append(([ln["x"], ln["y"], ln["w"], ln["h"]], nt.lower()))
+        primary_entries.append(([ln["x"], ln["y"], ln["w"], ln["h"]], nt.strip().lower()))
 
     for ln in secondary.get("lines", []):
         box = [ln["x"], ln["y"], ln["w"], ln["h"]]
@@ -832,15 +899,15 @@ def run_win_ocr(
             if overlaps_primary:
                 continue
         else:
-            # Deduplicate only if overlapping AND identical normalized text; if text differs on a colored button,
-            # keep the white_text variant as an alternate candidate for ocr-find (and deduplicate by IoU in annotate)
+            # Deduplicate only if overlapping (true IoU > 0.50) AND identical normalized text;
+            # preserves distinct smaller dark-mode hits inside wider Pass-1 merged lines.
             duplicate_same_text = any(
-                _box_iou(box, pb) > 0.50 and pt == nt_clean.lower()
+                _true_iou(box, pb) > 0.50 and pt == nt_clean.lower()
                 for pb, pt in primary_entries
             )
             if duplicate_same_text:
                 continue
-        ln["pass"] = "white_text"
+        ln["pass"] = "inverted"
         merged_lines.append(ln)
         primary_entries.append((box, nt_clean.lower()))
 
@@ -898,11 +965,105 @@ def normalize_query(q: str) -> str:
     return "".join(out)
 
 
-def match_ocr_query(ocr_data: dict, query: str | None, allow_fuzzy: bool = True) -> list[dict]:
+def split_ocr_line_segments(words: list[dict]) -> list[list[dict]]:
+    """
+    Split a single WinRT OcrLine's words into horizontally distinct control/label segments
+    whenever adjacent word gap exceeds max(1.5 * median_word_height, 24px).
+    Prevents horizontally separated buttons (e.g. '确定      取消') from merging into one wide box
+    whose click center lands in empty space between controls.
+    """
+    valid = [
+        w
+        for w in words
+        if isinstance(w, dict) and str(w.get("text") or "").strip() and float(w.get("w", 0) or 0) > 0 and float(w.get("h", 0) or 0) > 0
+    ]
+    if len(valid) <= 1:
+        return [valid] if valid else []
+    ordered = sorted(valid, key=lambda w: float(w.get("x", 0) or 0))
+    heights = sorted(float(w.get("h", 0) or 0) for w in ordered)
+    median_h = heights[len(heights) // 2]
+    gap_thresh = max(1.5 * median_h, 24.0)
+
+    segments: list[list[dict]] = [[ordered[0]]]
+    prev_right = float(ordered[0].get("x", 0) or 0) + float(ordered[0].get("w", 0) or 0)
+    for w in ordered[1:]:
+        wx = float(w.get("x", 0) or 0)
+        ww = float(w.get("w", 0) or 0)
+        if wx - prev_right > gap_thresh:
+            segments.append([w])
+            prev_right = wx + ww
+        else:
+            segments[-1].append(w)
+            prev_right = max(prev_right, wx + ww)
+    return segments
+
+
+def _is_latin_dominant_ocr(matches: list[dict]) -> bool:
+    """Return True when full-page OCR output is overwhelmingly Latin/English (>=25 Latin chars, <3% CJK)."""
+    cjk_chars = 0
+    latin_chars = 0
+    for m in matches:
+        for ch in str(m.get("text") or ""):
+            if CJK_RE.match(ch):
+                cjk_chars += 1
+            elif ("A" <= ch <= "Z") or ("a" <= ch <= "z"):
+                latin_chars += 1
+    total = cjk_chars + latin_chars
+    return latin_chars >= 25 and total > 0 and (cjk_chars / float(total)) < 0.03
+
+
+def _union_rect_area(rects: list[list[float]]) -> float:
+    """Compute exact 2D union area of [x, y, w, h] rectangles via X-coordinate sweep (zero deps)."""
+    clean: list[tuple[float, float, float, float]] = []
+    xs: list[float] = []
+    for r in rects:
+        if not r or len(r) < 4:
+            continue
+        x1, y1, w, h = float(r[0]), float(r[1]), float(r[2]), float(r[3])
+        if w <= 0 or h <= 0:
+            continue
+        x2, y2 = x1 + w, y1 + h
+        clean.append((x1, y1, x2, y2))
+        xs.append(x1)
+        xs.append(x2)
+    if not clean:
+        return 0.0
+    xs_sorted = sorted(set(xs))
+    area = 0.0
+    for i in range(len(xs_sorted) - 1):
+        sx1, sx2 = xs_sorted[i], xs_sorted[i + 1]
+        dx = sx2 - sx1
+        if dx <= 0:
+            continue
+        y_intervals = sorted((y1, y2) for x1, y1, x2, y2 in clean if x1 < sx2 and x2 > sx1)
+        if not y_intervals:
+            continue
+        cur_y1, cur_y2 = y_intervals[0]
+        covered_y = 0.0
+        for ny1, ny2 in y_intervals[1:]:
+            if ny1 <= cur_y2:
+                if ny2 > cur_y2:
+                    cur_y2 = ny2
+            else:
+                covered_y += cur_y2 - cur_y1
+                cur_y1, cur_y2 = ny1, ny2
+        covered_y += cur_y2 - cur_y1
+        area += dx * covered_y
+    return area
+
+
+def match_ocr_query(
+    ocr_data: dict,
+    query: str | None,
+    allow_fuzzy: bool = True,
+    split_horizontal: bool = False,
+) -> list[dict]:
     """
     Find OCR line/substring matches with exact pixel bounding boxes.
     Falls back to high-threshold sliding-window fuzzy matching when exact match yields 0 hits
     (handles occasional 1-char WinRT OCR splits on small/dark-mode Chinese text).
+    When `query` is omitted and `split_horizontal=True` (used by `gui_annotate`), splits wide
+    lines with large horizontal gaps into separate clickable segments.
     """
     matches = []
     norm_q = normalize_query(query).lower() if query else None
@@ -912,18 +1073,42 @@ def match_ocr_query(ocr_data: dict, query: str | None, allow_fuzzy: bool = True)
         words = line.get("words", [])
         if not words:
             continue
-        norm_text, c2w = normalize_ocr_line(words)
         if not norm_q:
-            matches.append(
-                {
-                    "text": norm_text,
-                    "raw_text": line.get("text", ""),
-                    "pixel_box": [line["x"], line["y"], line["w"], line["h"]],
-                    "fuzzy": False,
-                    "score": 1.0,
-                }
-            )
+            if split_horizontal:
+                for seg_words in split_ocr_line_segments(words):
+                    seg_text, _ = normalize_ocr_line(seg_words)
+                    seg_text = seg_text.strip()
+                    if not seg_text:
+                        continue
+                    xs1 = [float(w["x"]) for w in seg_words]
+                    ys1 = [float(w["y"]) for w in seg_words]
+                    xs2 = [float(w["x"]) + float(w["w"]) for w in seg_words]
+                    ys2 = [float(w["y"]) + float(w["h"]) for w in seg_words]
+                    bx, by = min(xs1), min(ys1)
+                    bw, bh = max(xs2) - bx, max(ys2) - by
+                    matches.append(
+                        {
+                            "text": seg_text,
+                            "raw_text": " ".join(str(w.get("text") or "") for w in seg_words),
+                            "pixel_box": [round(bx, 1), round(by, 1), round(bw, 1), round(bh, 1)],
+                            "fuzzy": False,
+                            "score": 1.0,
+                        }
+                    )
+            else:
+                norm_text, _ = normalize_ocr_line(words)
+                matches.append(
+                    {
+                        "text": norm_text,
+                        "raw_text": line.get("text", ""),
+                        "pixel_box": [line["x"], line["y"], line["w"], line["h"]],
+                        "fuzzy": False,
+                        "score": 1.0,
+                    }
+                )
             continue
+
+        norm_text, c2w = normalize_ocr_line(words)
 
         lower_text = norm_text.lower()
         parsed_lines.append((words, norm_text, lower_text, c2w))
@@ -950,6 +1135,14 @@ def match_ocr_query(ocr_data: dict, query: str | None, allow_fuzzy: bool = True)
                 }
             )
             start = idx + 1
+
+    if norm_q and len(matches) > 1:
+        deduped_exact = []
+        for hit in matches:
+            if any(_true_iou(hit["pixel_box"], d["pixel_box"]) > 0.50 for d in deduped_exact):
+                continue
+            deduped_exact.append(hit)
+        matches = deduped_exact
 
     if matches or not norm_q or not allow_fuzzy or len(norm_q) < 2:
         return matches
@@ -1957,13 +2150,54 @@ def _fast_capture_screen(
     return im, float(mx), float(my), float(mw), float(mh), None
 
 
+_NATURALLY_BLANK_CLASSES = frozenset({
+    "notepad",
+    "mspaintapp",
+    "consolewindowclass",
+    "cascadia_hosting_window_class",
+})
+_NATURALLY_BLANK_APPS = frozenset({
+    "notepad",
+    "paint",
+    "mspaint",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "windowsterminal",
+    "wt",
+})
+
+
+def _is_naturally_blank_window(win: dict | None, hwnd: int | None = None) -> bool:
+    """Return True for apps whose legitimate client canvas is often solid-colored (Notepad/Paint/Terminals)."""
+    if isinstance(win, dict):
+        for key in ("app", "app_name"):
+            raw = str(win.get(key) or "").strip().casefold()
+            if raw.endswith(".exe"):
+                raw = raw[:-4]
+            if raw in _NATURALLY_BLANK_APPS:
+                return True
+    if hwnd and int(hwnd) > 0:
+        try:
+            if str(SCRIPT_DIR) not in sys.path:
+                sys.path.insert(0, str(SCRIPT_DIR))
+            import desktop_scope
+
+            cls = desktop_scope._hwnd_class(int(hwnd)).strip().casefold()
+            if cls in _NATURALLY_BLANK_CLASSES:
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def _fast_capture_foreground_window(
     win: dict, region_str: str | None = None
 ) -> tuple[Image.Image, float, float, float, float, list[int] | None] | None:
     """
     Fast in-process Win32 GDI BitBlt cropped to a currently foreground window's visible physical bounds (~20-35ms).
-    Captures Qt/Fluent/Chromium popups & dropdowns painted over the window at crisp 1:1 resolution while preserving
-    exact full-screen physical coordinates for 4-edge rulers and OCR click centers.
+    Uses DWMWA_EXTENDED_FRAME_BOUNDS to trim invisible 7-14px Win10/11 shadow borders while preserving exact 1:1
+    full-screen physical coordinates for 4-edge rulers, UIA overlays, and OCR click centers.
     Returns None when the window is not foreground/visible (caller falls back cleanly to agent-desktop).
     """
     if str(SCRIPT_DIR) not in sys.path:
@@ -1989,7 +2223,7 @@ def _fast_capture_foreground_window(
             if not (fg and desktop_scope.is_popup_or_menu_hwnd(fg) and desktop_scope.window_pid(fg) == desktop_scope.window_pid(hwnd) > 0):
                 return None
 
-    rect = desktop_scope._hwnd_rect(hwnd)
+    rect = desktop_scope.hwnd_visible_rect(hwnd)
     if rect is not None:
         wx, wy, ww, wh = rect
     else:
@@ -2023,7 +2257,7 @@ def _fast_capture_foreground_window(
     if cw < 16 or ch < 16:
         return None
     im = vision_tools.capture_region_pil(cx1, cy1, cw, ch)
-    if vision_tools.is_blank_window_frame(im):
+    if applied_region is None and not _is_naturally_blank_window(win, hwnd) and vision_tools.is_blank_window_frame(im):
         return None
     return im, float(cx1), float(cy1), float(cw), float(ch), applied_region
 
@@ -2031,33 +2265,42 @@ def _fast_capture_foreground_window(
 def _recover_blank_window_capture(im: Image.Image, win: dict) -> tuple[Image.Image, str, bool]:
     """
     If agent-desktop returned an unpainted solid-color GPU client area (common on background Chromium/Edge
-    windows before first composite), retry with Win32 PrintWindow(PW_RENDERFULLCONTENT), then foreground
-    GDI BitBlt when the window is active. Returns (image, engine_name, blank_client_warning).
+    windows before first composite), retry with Win32 PrintWindow(PW_RENDERFULLCONTENT) (DWM-cropped),
+    then foreground GDI BitBlt when the window is active. Returns (image, engine_name, blank_client_warning).
     """
     try:
         if str(SCRIPT_DIR) not in sys.path:
             sys.path.insert(0, str(SCRIPT_DIR))
+        import desktop_scope
         import vision_tools
+
+        hwnd = int(str(win.get("id") or "").removeprefix("w-"))
+        if _is_naturally_blank_window(win, hwnd):
+            return im, "agent_desktop", False
         if not vision_tools.is_blank_window_frame(im):
             return im, "agent_desktop", False
 
-        hwnd = int(str(win.get("id") or "").removeprefix("w-"))
         try:
-            pw_im = vision_tools.capture_window_pil(hwnd)
+            pw_im = vision_tools.capture_window_pil(hwnd, crop_dwm=True)
             if not vision_tools.is_blank_window_frame(pw_im):
                 return pw_im, "win32_printwindow_dwm", False
         except Exception:
             pass
 
         if user32.GetForegroundWindow() == hwnd:
-            wb = win.get("bounds") or {}
-            wx = int(round(float(wb.get("x", 0))))
-            wy = int(round(float(wb.get("y", 0))))
-            ww = int(round(float(wb.get("width", im.width))))
-            wh = int(round(float(wb.get("height", im.height))))
+            vis_rc = desktop_scope.hwnd_visible_rect(hwnd)
+            if vis_rc is not None:
+                wx, wy, ww, wh = vis_rc
+            else:
+                wb = win.get("bounds") or {}
+                wx = int(round(float(wb.get("x", 0))))
+                wy = int(round(float(wb.get("y", 0))))
+                ww = int(round(float(wb.get("width", im.width))))
+                wh = int(round(float(wb.get("height", im.height))))
             if ww > 10 and wh > 10:
                 try:
                     gdi_im = vision_tools.capture_region_pil(wx, wy, ww, wh)
+                    gdi_im.info["screen_bounds"] = [wx, wy, ww, wh]
                     if not vision_tools.is_blank_window_frame(gdi_im):
                         return gdi_im, "win32_gdi_foreground_fallback", False
                 except Exception:
@@ -2081,7 +2324,8 @@ def cmd_annotate(args):
             return _finish({"ok": False, "error": "Target window not found. Run agent-desktop list-windows first."}, 1)
 
     ts = int(time.time() * 1000)
-    raw_png = TEMP_DIR / f"raw_{ts}.png"
+    tid = threading.get_ident()
+    raw_png = TEMP_DIR / f"raw_{ts}_{tid}.png"
     out_img = Path(args.out) if args.out else (TEMP_DIR / f"annotated_{ts}.jpg")
     out_img.parent.mkdir(parents=True, exist_ok=True)
 
@@ -2092,186 +2336,214 @@ def cmd_annotate(args):
     capture_engine = "agent_desktop"
     blank_client_warning = False
 
-    # 1. Capture screenshot (fast GDI path when --screen; agent-desktop when capturing a specific window)
-    if args.screen:
-        try:
-            im, wx, wy, ww, wh, applied_region = _fast_capture_screen(
-                getattr(args, "screen_index", 0), getattr(args, "region", None)
-            )
-            img_w, img_h = im.size
-            scale_x = (img_w / ww) if ww > 0 else 1.0
-            scale_y = (img_h / wh) if wh > 0 else 1.0
-            capture_engine = "win32_gdi"
-        except ValueError as exc:
-            return _finish({"ok": False, "error": str(exc)}, 1)
-        except Exception:
-            im = None
-    elif win is not None:
-        try:
-            fg_fast = _fast_capture_foreground_window(win, getattr(args, "region", None))
-            if fg_fast is not None:
-                im, wx, wy, ww, wh, applied_region = fg_fast
+    try:
+        # 1. Capture screenshot (fast GDI path when --screen; agent-desktop when capturing a specific window)
+        if args.screen:
+            try:
+                im, wx, wy, ww, wh, applied_region = _fast_capture_screen(
+                    getattr(args, "screen_index", 0), getattr(args, "region", None)
+                )
                 img_w, img_h = im.size
                 scale_x = (img_w / ww) if ww > 0 else 1.0
                 scale_y = (img_h / wh) if wh > 0 else 1.0
-                capture_engine = "win32_gdi_window"
-        except ValueError as exc:
-            return _finish({"ok": False, "error": str(exc)}, 1)
-        except Exception:
-            im = None
+                capture_engine = "win32_gdi"
+            except ValueError as exc:
+                return _finish({"ok": False, "error": str(exc)}, 1)
+            except Exception:
+                im = None
+        elif win is not None:
+            try:
+                fg_fast = _fast_capture_foreground_window(win, getattr(args, "region", None))
+                if fg_fast is not None:
+                    im, wx, wy, ww, wh, applied_region = fg_fast
+                    img_w, img_h = im.size
+                    scale_x = (img_w / ww) if ww > 0 else 1.0
+                    scale_y = (img_h / wh) if wh > 0 else 1.0
+                    capture_engine = "win32_gdi_window"
+            except ValueError as exc:
+                return _finish({"ok": False, "error": str(exc)}, 1)
+            except Exception:
+                im = None
 
-    if im is None:
-        shot_cmd = ["screenshot"]
-        if args.screen:
-            shot_cmd += ["--screen", str(args.screen_index)]
-        else:
-            shot_cmd += ["--window-id", win["id"]]
-        shot_cmd.append(str(raw_png))
-        shot_res = run_agent_desktop(shot_cmd)
-        if not shot_res.get("ok") or not raw_png.exists():
-            return _finish({"ok": False, "stage": "screenshot", "detail": shot_res}, 1)
+        if im is None:
+            shot_cmd = ["screenshot"]
+            if args.screen:
+                shot_cmd += ["--screen", str(args.screen_index)]
+            else:
+                shot_cmd += ["--window-id", win["id"]]
+            shot_cmd.append(str(raw_png))
+            shot_res = run_agent_desktop(shot_cmd)
+            if not shot_res.get("ok") or not raw_png.exists():
+                return _finish({"ok": False, "stage": "screenshot", "detail": shot_res}, 1)
 
-        im = Image.open(raw_png).convert("RGB")
-        ocr_source_png = raw_png
-        if win:
-            im, capture_engine, blank_client_warning = _recover_blank_window_capture(im, win)
-            if capture_engine != "agent_desktop":
-                ocr_source_png = None
-        img_w, img_h = im.size
+            with Image.open(raw_png) as opened:
+                im = opened.convert("RGB")
+            ocr_source_png = raw_png
+            if win:
+                im, capture_engine, blank_client_warning = _recover_blank_window_capture(im, win)
+                if capture_engine != "agent_desktop":
+                    ocr_source_png = None
+            img_w, img_h = im.size
 
-        if win:
-            wb = win["bounds"]
-            wx, wy, ww, wh = float(wb["x"]), float(wb["y"]), float(wb["width"]), float(wb["height"])
-        else:
-            wx, wy, ww, wh = _screen_origin_bounds(getattr(args, "screen_index", 0), img_w, img_h)
+            cap_sb = im.info.get("screen_bounds") if capture_engine != "agent_desktop" else None
+            if isinstance(cap_sb, list) and len(cap_sb) == 4:
+                wx, wy, ww, wh = float(cap_sb[0]), float(cap_sb[1]), float(cap_sb[2]), float(cap_sb[3])
+            elif win:
+                wb = win["bounds"]
+                wx, wy, ww, wh = float(wb["x"]), float(wb["y"]), float(wb["width"]), float(wb["height"])
+            else:
+                wx, wy, ww, wh = _screen_origin_bounds(getattr(args, "screen_index", 0), img_w, img_h)
 
-        scale_x = (img_w / ww) if ww > 0 else 1.0
-        scale_y = (img_h / wh) if wh > 0 else 1.0
+            scale_x = (img_w / ww) if ww > 0 else 1.0
+            scale_y = (img_h / wh) if wh > 0 else 1.0
 
-        if getattr(args, "region", None):
-            rx, ry, rw, rh = [float(v) for v in args.region.split(",")]
-            if rw <= 0 or rh <= 0:
-                return _finish({"ok": False, "error": "Region width and height must be positive."}, 1)
-            cx1 = max(0, min(img_w - 1, int(round((rx - wx) * scale_x))))
-            cy1 = max(0, min(img_h - 1, int(round((ry - wy) * scale_y))))
-            cx2 = max(cx1 + 1, min(img_w, int(round((rx + rw - wx) * scale_x))))
-            cy2 = max(cy1 + 1, min(img_h, int(round((ry + rh - wy) * scale_y))))
-            im = im.crop((cx1, cy1, cx2, cy2))
-            wx = wx + cx1 / scale_x
-            wy = wy + cy1 / scale_y
-            ww = (cx2 - cx1) / scale_x
-            wh = (cy2 - cy1) / scale_y
+            if getattr(args, "region", None):
+                rx, ry, rw, rh = [float(v) for v in args.region.split(",")]
+                if rw <= 0 or rh <= 0:
+                    return _finish({"ok": False, "error": "Region width and height must be positive."}, 1)
+                cx1 = max(0, min(img_w - 1, int(round((rx - wx) * scale_x))))
+                cy1 = max(0, min(img_h - 1, int(round((ry - wy) * scale_y))))
+                cx2 = max(cx1 + 1, min(img_w, int(round((rx + rw - wx) * scale_x))))
+                cy2 = max(cy1 + 1, min(img_h, int(round((ry + rh - wy) * scale_y))))
+                im = im.crop((cx1, cy1, cx2, cy2))
+                wx = wx + cx1 / scale_x
+                wy = wy + cy1 / scale_y
+                ww = (cx2 - cx1) / scale_x
+                wh = (cy2 - cy1) / scale_y
+                img_w, img_h = im.size
+                scale_x = (img_w / ww) if ww > 0 else 1.0
+                scale_y = (img_h / wh) if wh > 0 else 1.0
+                applied_region = [int(round(wx)), int(round(wy)), int(round(ww)), int(round(wh))]
+                crop_ocr_png = TEMP_DIR / f"crop_{ts}_{tid}.bmp"
+                im.save(crop_ocr_png, format="BMP")
+                ocr_source_png = crop_ocr_png
+
+        ocr_base_im = im
+        ocr_src_w, ocr_src_h = img_w, img_h
+        zoom = float(getattr(args, "zoom", 1.0) or 1.0)
+        if zoom < 1.0 or zoom > 4.0:
+            zoom = max(1.0, min(4.0, zoom))
+        if zoom != 1.0:
+            im = im.resize((int(round(img_w * zoom)), int(round(img_h * zoom))), Image.Resampling.LANCZOS)
             img_w, img_h = im.size
             scale_x = (img_w / ww) if ww > 0 else 1.0
             scale_y = (img_h / wh) if wh > 0 else 1.0
-            applied_region = [int(round(wx)), int(round(wy)), int(round(ww)), int(round(wh))]
-            crop_ocr_png = TEMP_DIR / f"crop_{ts}.png"
-            im.save(crop_ocr_png)
-            ocr_source_png = crop_ocr_png
 
-    ocr_base_im = im if ocr_source_png is None else None
-    ocr_src_w, ocr_src_h = img_w, img_h
-    zoom = float(getattr(args, "zoom", 1.0) or 1.0)
-    if zoom < 1.0 or zoom > 4.0:
-        zoom = max(1.0, min(4.0, zoom))
-    if zoom != 1.0:
-        im = im.resize((int(round(img_w * zoom)), int(round(img_h * zoom))), Image.Resampling.LANCZOS)
-        img_w, img_h = im.size
-        scale_x = (img_w / ww) if ww > 0 else 1.0
-        scale_y = (img_h / wh) if wh > 0 else 1.0
+        max_width = getattr(args, "max_width", None)
+        if max_width and max_width > 0 and img_w > max_width:
+            ratio = max_width / float(img_w)
+            im = im.resize((int(max_width), max(1, int(round(img_h * ratio)))), Image.Resampling.LANCZOS)
+            img_w, img_h = im.size
+            scale_x = (img_w / ww) if ww > 0 else 1.0
+            scale_y = (img_h / wh) if wh > 0 else 1.0
 
-    max_width = getattr(args, "max_width", None)
-    if max_width and max_width > 0 and img_w > max_width:
-        ratio = max_width / float(img_w)
-        im = im.resize((int(max_width), max(1, int(round(img_h * ratio)))), Image.Resampling.LANCZOS)
-        img_w, img_h = im.size
-        scale_x = (img_w / ww) if ww > 0 else 1.0
-        scale_y = (img_h / wh) if wh > 0 else 1.0
+        # 2. Capture UIA snapshot with bounds (unless --screen without window)
+        uia_items = []
+        snapshot_id = None
+        uia_error = None
+        if win:
+            snap_cmd = ["snapshot", "--window-id", win["id"], "--include-bounds", "--interactive-only", "--compact"]
+            if args.max_depth:
+                snap_cmd += ["--max-depth", str(args.max_depth)]
+            snap_res = run_agent_desktop(snap_cmd)
+            if not snap_res.get("ok"):
+                uia_error = snap_res.get("error") or {"code": "UIA_FAILED", "message": "UIA snapshot failed."}
+            else:
+                sdata = snap_res.get("data", {})
+                snapshot_id = sdata.get("snapshot_id")
 
-    # 2. Capture UIA snapshot with bounds (unless --screen without window)
-    uia_items = []
-    snapshot_id = None
-    uia_error = None
-    if win:
-        snap_cmd = ["snapshot", "--window-id", win["id"], "--include-bounds", "--interactive-only", "--compact"]
-        if args.max_depth:
-            snap_cmd += ["--max-depth", str(args.max_depth)]
-        snap_res = run_agent_desktop(snap_cmd)
-        if not snap_res.get("ok"):
-            uia_error = snap_res.get("error") or {"code": "UIA_FAILED", "message": "UIA snapshot failed."}
-        else:
-            sdata = snap_res.get("data", {})
-            snapshot_id = sdata.get("snapshot_id")
+                def walk(node):
+                    if isinstance(node, dict):
+                        ref = node.get("ref_id")
+                        b = node.get("bounds")
+                        if ref and isinstance(b, dict) and b.get("width", 0) > 2 and b.get("height", 0) > 2:
+                            # Convert screen bounds to image pixel coordinates
+                            px = (float(b["x"]) - wx) * scale_x
+                            py = (float(b["y"]) - wy) * scale_y
+                            pw = float(b["width"]) * scale_x
+                            ph = float(b["height"]) * scale_y
+                            # Only keep controls visible inside this window image
+                            if px + pw > 0 and py + ph > 0 and px < img_w and py < img_h:
+                                cx = int(round(float(b["x"]) + float(b["width"]) / 2))
+                                cy = int(round(float(b["y"]) + float(b["height"]) / 2))
+                                nid = node.get("native_id")
+                                bx1 = max(0.0, px)
+                                by1 = max(0.0, py)
+                                bx2 = min(float(img_w), px + pw)
+                                by2 = min(float(img_h), py + ph)
+                                uia_items.append(
+                                    {
+                                        "ref_id": ref,
+                                        "role": node.get("role", ""),
+                                        "name": node.get("name", ""),
+                                        "automation_id": nid.get("value") if isinstance(nid, dict) else None,
+                                        "actions": node.get("available_actions", []),
+                                        "screen_center": [cx, cy],
+                                        "screen_bounds": [int(round(b["x"])), int(round(b["y"])), int(round(b["width"])), int(round(b["height"]))],
+                                        "_pixel_box": [bx1, by1, max(1.0, bx2 - bx1), max(1.0, by2 - by1)],
+                                    }
+                                )
+                        for child in node.get("children", []):
+                            walk(child)
 
-            def walk(node):
-                if isinstance(node, dict):
-                    ref = node.get("ref_id")
-                    b = node.get("bounds")
-                    if ref and isinstance(b, dict) and b.get("width", 0) > 2 and b.get("height", 0) > 2:
-                        # Convert screen bounds to image pixel coordinates
-                        px = (float(b["x"]) - wx) * scale_x
-                        py = (float(b["y"]) - wy) * scale_y
-                        pw = float(b["width"]) * scale_x
-                        ph = float(b["height"]) * scale_y
-                        # Only keep controls visible inside this window image
-                        if px + pw > 0 and py + ph > 0 and px < img_w and py < img_h:
-                            cx = int(round(float(b["x"]) + float(b["width"]) / 2))
-                            cy = int(round(float(b["y"]) + float(b["height"]) / 2))
-                            nid = node.get("native_id")
-                            bx1 = max(0.0, px)
-                            by1 = max(0.0, py)
-                            bx2 = min(float(img_w), px + pw)
-                            by2 = min(float(img_h), py + ph)
-                            uia_items.append(
-                                {
-                                    "ref_id": ref,
-                                    "role": node.get("role", ""),
-                                    "name": node.get("name", ""),
-                                    "automation_id": nid.get("value") if isinstance(nid, dict) else None,
-                                    "actions": node.get("available_actions", []),
-                                    "screen_center": [cx, cy],
-                                    "screen_bounds": [int(round(b["x"])), int(round(b["y"])), int(round(b["width"])), int(round(b["height"]))],
-                                    "_pixel_box": [bx1, by1, max(1.0, bx2 - bx1), max(1.0, by2 - by1)],
-                                }
-                            )
-                    for child in node.get("children", []):
-                        walk(child)
+                walk(sdata.get("tree"))
 
-            walk(sdata.get("tree"))
+        raw_uia_count = len(uia_items)
+        uia_items, dedup_dropped_count = deduplicate_uia_elements(uia_items, img_w, img_h)
 
-    raw_uia_count = len(uia_items)
-    uia_items, dedup_dropped_count = deduplicate_uia_elements(uia_items, img_w, img_h)
+        # Count non-titlebar client controls & client UIA area coverage to trigger auto-OCR on zero-UIA and hybrid Canvas/Qt apps
+        chrome_aids = {"Minimize-Restore", "Maximize-Restore", "Close", "SystemMenuBar", "TitleBar"}
+        client_uia_items = [
+            it for it in uia_items
+            if it.get("automation_id") not in chrome_aids and it.get("name") not in ("系统", "最小化", "最大化", "关闭", "Minimize", "Maximize", "Close")
+        ]
+        client_uia_count = len(client_uia_items)
+        client_uia_coverage = (
+            _union_rect_area([it["_pixel_box"] for it in client_uia_items]) / max(1.0, float(img_w * img_h))
+            if client_uia_items
+            else 0.0
+        )
 
-    # Count non-titlebar client controls to decide whether auto-OCR should kick in
-    chrome_aids = {"Minimize-Restore", "Maximize-Restore", "Close", "SystemMenuBar", "TitleBar"}
-    client_uia_count = sum(
-        1 for it in uia_items
-        if it.get("automation_id") not in chrome_aids and it.get("name") not in ("系统", "最小化", "最大化", "关闭", "Minimize", "Maximize", "Close")
-    )
-
-    should_ocr = args.ocr or (args.auto_ocr and client_uia_count <= 2)
-    ocr_items = []
-    ocr_lang_used = None
-    if should_ocr:
-        if ocr_source_png is None and ocr_base_im is not None:
-            crop_ocr_png = TEMP_DIR / f"gdi_ocr_{ts}.png"
-            ocr_base_im.save(crop_ocr_png)
-            ocr_source_png = crop_ocr_png
-        ocr_res = run_win_ocr(ocr_source_png, lang=args.lang)
-        if ocr_res.get("ok"):
-            ocr_lang_used = ocr_res.get("lang")
-            ocr_sx = (img_w / float(ocr_src_w)) if ocr_src_w > 0 else 1.0
-            ocr_sy = (img_h / float(ocr_src_h)) if ocr_src_h > 0 else 1.0
-            raw_matches = match_ocr_query(ocr_res, None)
-            drawn_ocr_boxes = []
-            idx_t = 1
-            for m in raw_matches:
-                mpb = m["pixel_box"]
-                pb = [mpb[0] * ocr_sx, mpb[1] * ocr_sy, mpb[2] * ocr_sx, mpb[3] * ocr_sy]
-                ocx, ocy = pb[0] + pb[2] / 2.0, pb[1] + pb[3] / 2.0
-                m_norm = re.sub(r"\s+", "", str(m.get("text") or "")).casefold()
-                # Skip OCR lines that duplicate an already-kept UIA control (true IoU >= 0.60 or same-name inside UIA)
-                if not args.ocr:
+        should_ocr = bool(
+            args.ocr
+            or (
+                args.auto_ocr
+                and (
+                    client_uia_count <= 2
+                    or (client_uia_count <= 8 and client_uia_coverage < 0.08)
+                )
+            )
+        )
+        ocr_items = []
+        ocr_lang_used = None
+        if should_ocr:
+            if ocr_source_png is None and ocr_base_im is not None:
+                crop_ocr_png = TEMP_DIR / f"gdi_ocr_{ts}_{tid}.bmp"
+                ocr_base_im.save(crop_ocr_png, format="BMP")
+                ocr_source_png = crop_ocr_png
+            req_lang = getattr(args, "lang", "zh-Hans-CN") or "zh-Hans-CN"
+            if req_lang == "both":
+                ocr_res = run_win_ocr(ocr_source_png, lang="zh-Hans-CN", pil_image=ocr_base_im)
+                zh_matches = match_ocr_query(ocr_res, None, split_horizontal=True) if ocr_res.get("ok") else []
+                if (not ocr_res.get("ok")) or (not zh_matches) or _is_latin_dominant_ocr(zh_matches):
+                    en_res = run_win_ocr(ocr_source_png, lang="en-US", pil_image=ocr_base_im)
+                    if en_res.get("ok") and ((not ocr_res.get("ok")) or match_ocr_query(en_res, None, split_horizontal=True)):
+                        ocr_res = en_res
+            else:
+                ocr_res = run_win_ocr(ocr_source_png, lang=req_lang, pil_image=ocr_base_im)
+            if ocr_res.get("ok"):
+                ocr_lang_used = ocr_res.get("lang")
+                ocr_sx = (img_w / float(ocr_src_w)) if ocr_src_w > 0 else 1.0
+                ocr_sy = (img_h / float(ocr_src_h)) if ocr_src_h > 0 else 1.0
+                raw_matches = match_ocr_query(ocr_res, None, split_horizontal=True)
+                drawn_ocr_boxes: list[tuple[list[float], str]] = []
+                idx_t = 1
+                for m in raw_matches:
+                    mpb = m["pixel_box"]
+                    pb = [mpb[0] * ocr_sx, mpb[1] * ocr_sy, mpb[2] * ocr_sx, mpb[3] * ocr_sy]
+                    ocx, ocy = pb[0] + pb[2] / 2.0, pb[1] + pb[3] / 2.0
+                    m_norm = re.sub(r"\s+", "", str(m.get("text") or "")).casefold()
+                    # Always skip OCR segments that duplicate an already-kept UIA control (even when ocr=True)
                     dup_uia = False
                     for u_it in uia_items:
                         ub = u_it["_pixel_box"]
@@ -2285,68 +2557,72 @@ def cmd_annotate(args):
                                 break
                     if dup_uia:
                         continue
-                # Avoid drawing two overlapping OCR boxes for the same button from dual passes
-                if any(_box_iou(pb, ob) > 0.50 for ob in drawn_ocr_boxes):
-                    continue
-                drawn_ocr_boxes.append(pb)
-                sx1 = wx + pb[0] / scale_x
-                sy1 = wy + pb[1] / scale_y
-                sw = pb[2] / scale_x
-                sh = pb[3] / scale_y
-                ocr_items.append(
-                    {
-                        "id": f"T{idx_t}",
-                        "text": m["text"],
-                        "screen_center": [int(round(sx1 + sw / 2)), int(round(sy1 + sh / 2))],
-                        "screen_bounds": [int(round(sx1)), int(round(sy1)), int(round(sw)), int(round(sh))],
-                        "_pixel_box": pb,
-                    }
-                )
-                idx_t += 1
+                    # Avoid drawing overlapping OCR boxes from dual passes using true IoU (preserves clean sub-boxes)
+                    if any(
+                        _true_iou(pb, ob) > 0.50
+                        or (m_norm and m_norm == o_norm and (_box_center_inside(pb, ob) or _box_center_inside(ob, pb)))
+                        for ob, o_norm in drawn_ocr_boxes
+                    ):
+                        continue
+                    drawn_ocr_boxes.append((pb, m_norm))
+                    sx1 = wx + pb[0] / scale_x
+                    sy1 = wy + pb[1] / scale_y
+                    sw = pb[2] / scale_x
+                    sh = pb[3] / scale_y
+                    ocr_items.append(
+                        {
+                            "id": f"T{idx_t}",
+                            "text": m["text"],
+                            "screen_center": [int(round(sx1 + sw / 2)), int(round(sy1 + sh / 2))],
+                            "screen_bounds": [int(round(sx1)), int(round(sy1)), int(round(sw)), int(round(sh))],
+                            "_pixel_box": pb,
+                        }
+                    )
+                    idx_t += 1
 
-    # 3. Draw zero-occlusion smart annotations FIRST on content coords, then apply external margin ruler (Mode B default ON, grid_lines=False)
-    grid_font = _load_font(11)
-    draw_boxes = getattr(args, "draw_boxes", True)
-    ruler_meta = None
-    dense_clusters: list[dict] = []
-    omitted_crowded_ids: list[str] = []
+        # 3. Draw zero-occlusion smart annotations FIRST on content coords, then apply external margin ruler (Mode B default ON, grid_lines=False)
+        grid_font = _load_font(11)
+        draw_boxes = getattr(args, "draw_boxes", True)
+        ruler_meta = None
+        dense_clusters: list[dict] = []
+        omitted_crowded_ids: list[str] = []
 
-    if draw_boxes:
-        im, dense_clusters, omitted_crowded_ids = _draw_smart_annotations(im, uia_items, ocr_items, grid_font)
-        for it in uia_items:
-            it.pop("_pixel_box", None)
-        for it in ocr_items:
-            it.pop("_pixel_box", None)
-    else:
-        for i, it in enumerate(uia_items, 1):
-            it["id"] = str(i)
-            it.pop("_pixel_box", None)
-        for it in ocr_items:
-            it.pop("_pixel_box", None)
+        if draw_boxes:
+            im, dense_clusters, omitted_crowded_ids = _draw_smart_annotations(im, uia_items, ocr_items, grid_font)
+            for it in uia_items:
+                it.pop("_pixel_box", None)
+            for it in ocr_items:
+                it.pop("_pixel_box", None)
+        else:
+            for i, it in enumerate(uia_items, 1):
+                it["id"] = str(i)
+                it.pop("_pixel_box", None)
+            for it in ocr_items:
+                it.pop("_pixel_box", None)
 
-    if getattr(args, "grid", True):
-        im, ruler_meta = _draw_external_ruler(
-            im,
-            grid_font,
-            wx,
-            wy,
-            scale_x,
-            scale_y,
-            grid_lines=bool(getattr(args, "grid_lines", False)),
-        )
-        img_w, img_h = im.size
+        if getattr(args, "grid", True):
+            im, ruler_meta = _draw_external_ruler(
+                im,
+                grid_font,
+                wx,
+                wy,
+                scale_x,
+                scale_y,
+                grid_lines=bool(getattr(args, "grid_lines", False)),
+            )
+            img_w, img_h = im.size
 
-    if out_img.suffix.lower() in (".jpg", ".jpeg"):
-        im.save(out_img, format="JPEG", quality=88)
-    else:
-        im.save(out_img, format="PNG")
-
-    for p_clean in (raw_png, crop_ocr_png):
-        if p_clean and p_clean.exists():
-            try:
-                p_clean.unlink()
-            except Exception:
-                pass
+        if out_img.suffix.lower() in (".jpg", ".jpeg"):
+            im.save(out_img, format="JPEG", quality=88)
+        else:
+            im.save(out_img, format="PNG")
+    finally:
+        for p_clean in (raw_png, crop_ocr_png):
+            if p_clean and p_clean.exists():
+                try:
+                    p_clean.unlink()
+                except Exception:
+                    pass
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
     result = {
@@ -2371,6 +2647,7 @@ def cmd_annotate(args):
         "raw_uia_count": raw_uia_count,
         "dedup_dropped_count": dedup_dropped_count,
         "client_uia_count": client_uia_count,
+        "client_uia_coverage": round(client_uia_coverage, 4),
         "dense_clusters": dense_clusters,
         "omitted_crowded_ids": omitted_crowded_ids,
         "ocr_triggered": should_ocr,
@@ -2396,109 +2673,186 @@ def cmd_ocr_find(args):
     t0 = time.perf_counter()
     _maybe_sweep_temp_files()
     win = None
-    tmp_shot = None
+    temp_files: list[Path] = []
     gdi_captured = False
+    capture_engine = "image"
+    blank_client_warning = False
 
-    if args.image:
-        img_path = Path(args.image)
-        if not img_path.exists():
-            return _finish({"ok": False, "error": f"Image not found: {img_path}"}, 1)
-        im = Image.open(img_path)
-        img_w, img_h = im.size
-        if args.offset:
-            ox, oy = [float(v) for v in args.offset.split(",")]
+    try:
+        if args.image:
+            img_path = Path(args.image)
+            if not img_path.exists():
+                return _finish({"ok": False, "error": f"Image not found: {img_path}"}, 1)
+            with Image.open(img_path) as opened:
+                im = opened.convert("RGB")
+            img_w, img_h = im.size
+            if args.offset:
+                ox, oy = [float(v) for v in args.offset.split(",")]
+            else:
+                ox, oy = 0.0, 0.0
+            wx, wy, ww, wh = ox, oy, float(img_w), float(img_h)
+        elif args.screen:
+            ts = int(time.time() * 1000)
+            tid = threading.get_ident()
+            try:
+                im, wx, wy, ww, wh, _ = _fast_capture_screen(
+                    getattr(args, "screen_index", 0), getattr(args, "region", None)
+                )
+                tmp_shot = TEMP_DIR / f"ocr_shot_{ts}_{tid}.bmp"
+                temp_files.append(tmp_shot)
+                im.save(tmp_shot, format="BMP")
+                img_path = tmp_shot
+                img_w, img_h = im.size
+                gdi_captured = True
+                capture_engine = "win32_gdi"
+            except ValueError as exc:
+                return _finish({"ok": False, "error": str(exc)}, 1)
+            except Exception:
+                tmp_shot = TEMP_DIR / f"ocr_shot_{ts}_{tid}.png"
+                temp_files.append(tmp_shot)
+                shot_res = run_agent_desktop(["screenshot", "--screen", str(args.screen_index), str(tmp_shot)])
+                if not shot_res.get("ok") or not tmp_shot.exists():
+                    return _finish({"ok": False, "stage": "screenshot", "detail": shot_res}, 1)
+                img_path = tmp_shot
+                with Image.open(img_path) as opened:
+                    im = opened.convert("RGB")
+                img_w, img_h = im.size
+                wx, wy, ww, wh = _screen_origin_bounds(getattr(args, "screen_index", 0), img_w, img_h)
+                capture_engine = "agent_desktop"
         else:
-            ox, oy = 0.0, 0.0
-        wx, wy, ww, wh = ox, oy, float(img_w), float(img_h)
-    elif args.screen:
-        ts = int(time.time() * 1000)
-        tmp_shot = TEMP_DIR / f"ocr_shot_{ts}.png"
-        try:
-            im, wx, wy, ww, wh, _ = _fast_capture_screen(
-                getattr(args, "screen_index", 0), getattr(args, "region", None)
-            )
-            im.save(tmp_shot)
-            img_path = tmp_shot
-            img_w, img_h = im.size
-            gdi_captured = True
-        except ValueError as exc:
-            return _finish({"ok": False, "error": str(exc)}, 1)
-        except Exception:
-            shot_res = run_agent_desktop(["screenshot", "--screen", str(args.screen_index), str(tmp_shot)])
-            if not shot_res.get("ok") or not tmp_shot.exists():
-                return _finish({"ok": False, "stage": "screenshot", "detail": shot_res}, 1)
-            img_path = tmp_shot
-            im = Image.open(img_path)
-            img_w, img_h = im.size
-            wx, wy, ww, wh = _screen_origin_bounds(getattr(args, "screen_index", 0), img_w, img_h)
-    else:
-        ts = int(time.time() * 1000)
-        tmp_shot = TEMP_DIR / f"ocr_shot_{ts}.png"
-        win = resolve_window(args.window_id, args.app)
-        if not win:
-            return _finish({"ok": False, "error": "Target window not found."}, 1)
-        fg_fast = None
-        try:
-            fg_fast = _fast_capture_foreground_window(win, getattr(args, "region", None))
-        except ValueError as exc:
-            return _finish({"ok": False, "error": str(exc)}, 1)
-        except Exception:
+            ts = int(time.time() * 1000)
+            tid = threading.get_ident()
+            win = resolve_window(args.window_id, args.app)
+            if not win:
+                return _finish({"ok": False, "error": "Target window not found."}, 1)
             fg_fast = None
-        if fg_fast is not None:
-            im, wx, wy, ww, wh, _ = fg_fast
-            im.save(tmp_shot)
-            img_path = tmp_shot
-            img_w, img_h = im.size
-            gdi_captured = True
-        else:
-            shot_res = run_agent_desktop(["screenshot", "--window-id", win["id"], str(tmp_shot)])
-            if not shot_res.get("ok") or not tmp_shot.exists():
-                return _finish({"ok": False, "stage": "screenshot", "detail": shot_res}, 1)
-            img_path = tmp_shot
-            im = Image.open(img_path)
-            img_w, img_h = im.size
-            wb = win["bounds"]
-            wx, wy, ww, wh = float(wb["x"]), float(wb["y"]), float(wb["width"]), float(wb["height"])
+            try:
+                fg_fast = _fast_capture_foreground_window(win, getattr(args, "region", None))
+            except ValueError as exc:
+                return _finish({"ok": False, "error": str(exc)}, 1)
+            except Exception:
+                fg_fast = None
+            if fg_fast is not None:
+                im, wx, wy, ww, wh, _ = fg_fast
+                tmp_shot = TEMP_DIR / f"ocr_shot_{ts}_{tid}.bmp"
+                temp_files.append(tmp_shot)
+                im.save(tmp_shot, format="BMP")
+                img_path = tmp_shot
+                img_w, img_h = im.size
+                gdi_captured = True
+                capture_engine = "win32_gdi_window"
+            else:
+                tmp_shot = TEMP_DIR / f"ocr_shot_{ts}_{tid}.png"
+                temp_files.append(tmp_shot)
+                shot_res = run_agent_desktop(["screenshot", "--window-id", win["id"], str(tmp_shot)])
+                if not shot_res.get("ok") or not tmp_shot.exists():
+                    return _finish({"ok": False, "stage": "screenshot", "detail": shot_res}, 1)
+                with Image.open(tmp_shot) as opened:
+                    im = opened.convert("RGB")
+                im, capture_engine, blank_client_warning = _recover_blank_window_capture(im, win)
+                if capture_engine != "agent_desktop" and not getattr(args, "region", None):
+                    recovered_tmp = TEMP_DIR / f"ocr_rec_{ts}_{tid}.bmp"
+                    temp_files.append(recovered_tmp)
+                    im.save(recovered_tmp, format="BMP")
+                    img_path = recovered_tmp
+                else:
+                    img_path = tmp_shot
+                img_w, img_h = im.size
+                cap_sb = im.info.get("screen_bounds") if capture_engine != "agent_desktop" else None
+                if isinstance(cap_sb, list) and len(cap_sb) == 4:
+                    wx, wy, ww, wh = float(cap_sb[0]), float(cap_sb[1]), float(cap_sb[2]), float(cap_sb[3])
+                else:
+                    wb = win["bounds"]
+                    wx, wy, ww, wh = float(wb["x"]), float(wb["y"]), float(wb["width"]), float(wb["height"])
 
-    scale_x = (img_w / ww) if ww > 0 else 1.0
-    scale_y = (img_h / wh) if wh > 0 else 1.0
-
-    crop_ocr_tmp = None
-    if getattr(args, "region", None) and not gdi_captured:
-        rx, ry, rw, rh = [float(v) for v in args.region.split(",")]
-        if rw <= 0 or rh <= 0:
-            return _finish({"ok": False, "error": "Region width and height must be positive."}, 1)
-        cx1 = max(0, min(img_w - 1, int(round((rx - wx) * scale_x))))
-        cy1 = max(0, min(img_h - 1, int(round((ry - wy) * scale_y))))
-        cx2 = max(cx1 + 1, min(img_w, int(round((rx + rw - wx) * scale_x))))
-        cy2 = max(cy1 + 1, min(img_h, int(round((ry + rh - wy) * scale_y))))
-        cropped = im.convert("RGB").crop((cx1, cy1, cx2, cy2))
-        wx = wx + cx1 / scale_x
-        wy = wy + cy1 / scale_y
-        ww = (cx2 - cx1) / scale_x
-        wh = (cy2 - cy1) / scale_y
-        img_w, img_h = cropped.size
-        crop_ocr_tmp = TEMP_DIR / f"ocr_crop_{int(time.time()*1000)}.png"
-        cropped.save(crop_ocr_tmp)
-        img_path = crop_ocr_tmp
         scale_x = (img_w / ww) if ww > 0 else 1.0
         scale_y = (img_h / wh) if wh > 0 else 1.0
 
-    try:
+        ocr_pil_im = im
+        if getattr(args, "region", None) and not gdi_captured:
+            rx, ry, rw, rh = [float(v) for v in args.region.split(",")]
+            if rw <= 0 or rh <= 0:
+                return _finish({"ok": False, "error": "Region width and height must be positive."}, 1)
+            cx1 = max(0, min(img_w - 1, int(round((rx - wx) * scale_x))))
+            cy1 = max(0, min(img_h - 1, int(round((ry - wy) * scale_y))))
+            cx2 = max(cx1 + 1, min(img_w, int(round((rx + rw - wx) * scale_x))))
+            cy2 = max(cy1 + 1, min(img_h, int(round((ry + rh - wy) * scale_y))))
+            cropped = im.convert("RGB").crop((cx1, cy1, cx2, cy2))
+            wx = wx + cx1 / scale_x
+            wy = wy + cy1 / scale_y
+            ww = (cx2 - cx1) / scale_x
+            wh = (cy2 - cy1) / scale_y
+            img_w, img_h = cropped.size
+            crop_ocr_tmp = TEMP_DIR / f"ocr_crop_{int(time.time()*1000)}_{threading.get_ident()}.bmp"
+            temp_files.append(crop_ocr_tmp)
+            cropped.save(crop_ocr_tmp, format="BMP")
+            img_path = crop_ocr_tmp
+            ocr_pil_im = cropped
+            scale_x = (img_w / ww) if ww > 0 else 1.0
+            scale_y = (img_h / wh) if wh > 0 else 1.0
+
         langs = ["zh-Hans-CN", "en-US"] if args.lang == "both" else [args.lang]
         dedup_overlap = bool(getattr(args, "dedup_overlap", False) or not args.query)
+        needed_hits = max(1, int(getattr(args, "index", 0) or 0) + 1) if args.query else 1
         matches = []
         used_lang = None
         last_ocr = None
-        for lg in langs:
-            ocr_res = run_win_ocr(img_path, lang=lg, dedup_overlap=dedup_overlap)
+        last_ok_lang = None
+        any_ocr_ok = False
+        best_exact_matches = []
+        best_exact_lang = None
+        best_exact_count = 0
+        best_fuzzy_matches = []
+        best_fuzzy_lang = None
+        for idx_lg, lg in enumerate(langs):
+            ocr_res = run_win_ocr(
+                img_path,
+                lang=lg,
+                dedup_overlap=dedup_overlap,
+                pil_image=ocr_pil_im,
+                query=args.query,
+                min_exact_hits=needed_hits,
+            )
             last_ocr = ocr_res
             if not ocr_res.get("ok"):
                 continue
-            used_lang = ocr_res.get("lang")
-            matches = match_ocr_query(ocr_res, args.query)
-            if matches:
-                break
+            any_ocr_ok = True
+            cur_lang = ocr_res.get("lang") or lg
+            last_ok_lang = cur_lang
+            cur_matches = match_ocr_query(ocr_res, args.query)
+            if args.query:
+                exact_count = sum(1 for m in cur_matches if not m.get("fuzzy"))
+                if exact_count >= needed_hits:
+                    matches = cur_matches
+                    used_lang = cur_lang
+                    break
+                if exact_count > best_exact_count:
+                    best_exact_count = exact_count
+                    best_exact_matches = cur_matches
+                    best_exact_lang = cur_lang
+                elif exact_count == 0 and cur_matches and (
+                    not best_fuzzy_matches
+                    or float(cur_matches[0].get("score", 0.0)) > float(best_fuzzy_matches[0].get("score", 0.0))
+                ):
+                    best_fuzzy_matches = cur_matches
+                    best_fuzzy_lang = cur_lang
+            else:
+                if cur_matches:
+                    matches = cur_matches
+                    used_lang = cur_lang
+                    # On full-page extraction with lang='both', if zh-Hans-CN found English/Latin-only text,
+                    # also run en-US so English word spacing & punctuation aren't degraded by the CJK recognizer.
+                    if idx_lg == 0 and len(langs) > 1 and _is_latin_dominant_ocr(cur_matches):
+                        continue
+                    break
+        if not matches and best_exact_matches:
+            matches = best_exact_matches
+            used_lang = best_exact_lang
+        elif not matches and best_fuzzy_matches:
+            matches = best_fuzzy_matches
+            used_lang = best_fuzzy_lang
+        if used_lang is None and last_ok_lang is not None:
+            used_lang = last_ok_lang
 
         enriched = []
         for m in matches:
@@ -2533,18 +2887,22 @@ def cmd_ocr_find(args):
         out = {
             "ok": True,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+            "capture_engine": capture_engine,
             "lang": used_lang,
             "query": args.query,
             "match_count": len(enriched),
             "matches": enriched,
             "click_result": click_result,
         }
-        if last_ocr and not last_ocr.get("ok"):
+        if blank_client_warning:
+            out["blank_client_warning"] = True
+            out["blank_client_hint"] = "Window client area appears unpainted/solid; focus the window or use screen=True if it is a background hardware-accelerated window."
+        if not any_ocr_ok and last_ocr and not last_ocr.get("ok"):
             out["ok"] = False
             out["error"] = last_ocr.get("error")
         return _finish(out, 0 if out["ok"] else 1)
     finally:
-        for p_clean in (tmp_shot, crop_ocr_tmp):
+        for p_clean in temp_files:
             if p_clean and p_clean.exists():
                 try:
                     p_clean.unlink()
@@ -2908,7 +3266,8 @@ def cmd_screenshot(args):
         highlight_center = (cx, cy)
 
     ts = int(time.time() * 1000)
-    raw_png = TEMP_DIR / f"shot_raw_{ts}.png"
+    tid = threading.get_ident()
+    raw_png = TEMP_DIR / f"shot_raw_{ts}_{tid}.png"
     out_img = Path(args.out) if args.out else (TEMP_DIR / f"shot_{ts}.jpg")
     out_img.parent.mkdir(parents=True, exist_ok=True)
 
@@ -2957,11 +3316,15 @@ def cmd_screenshot(args):
             if not shot_res.get("ok") or not raw_png.exists():
                 return _finish({"ok": False, "stage": "screenshot", "detail": shot_res}, 1)
 
-            im = Image.open(raw_png).convert("RGB")
+            with Image.open(raw_png) as opened:
+                im = opened.convert("RGB")
             if win:
                 im, capture_engine, blank_client_warning = _recover_blank_window_capture(im, win)
             img_w, img_h = im.size
-            if win:
+            cap_sb = im.info.get("screen_bounds") if capture_engine != "agent_desktop" else None
+            if isinstance(cap_sb, list) and len(cap_sb) == 4:
+                wx, wy, ww, wh = float(cap_sb[0]), float(cap_sb[1]), float(cap_sb[2]), float(cap_sb[3])
+            elif win:
                 wb = win["bounds"]
                 wx, wy, ww, wh = float(wb["x"]), float(wb["y"]), float(wb["width"]), float(wb["height"])
             else:
@@ -3272,7 +3635,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ann.add_argument("--out", help="Output annotated JPEG/PNG path")
     p_ann.add_argument("--ocr", action="store_true", help="Always overlay Windows Native OCR boxes")
     p_ann.add_argument("--no-auto-ocr", dest="auto_ocr", action="store_false", default=True, help="Disable auto-OCR fallback when UIA tree is sparse")
-    p_ann.add_argument("--lang", default="zh-Hans-CN", help="WinRT OCR language tag (default: zh-Hans-CN)")
+    p_ann.add_argument("--lang", default="zh-Hans-CN", help="WinRT OCR language tag: zh-Hans-CN, en-US, or both (default: zh-Hans-CN)")
     p_ann.add_argument("--grid", dest="grid", action="store_true", default=True, help="Frame image with external zero-occlusion physical coordinate ruler (default: on)")
     p_ann.add_argument("--no-grid", dest="grid", action="store_false", help="Disable external physical coordinate ruler")
     p_ann.add_argument("--grid-lines", dest="grid_lines", action="store_true", default=False, help="Enable faint internal guide lines when --grid is enabled (default: off)")

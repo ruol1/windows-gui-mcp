@@ -81,6 +81,7 @@ _OFFICE_PROCESS_TOKENS: frozenset[str] = frozenset(
 _HEX_COLOR_RE = re.compile(r"^#?(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 _WORD_POSITIONS = frozenset({"start", "end", "after_text", "before_text"})
 _PPT_TARGETS = frozenset({"", "title", "body", "notes"})
+_EXCEL_VALUE_MODES = frozenset({"typed", "raw", "formatted"})
 
 _SUITE_CACHE_LOCK = threading.Lock()
 _SUITE_CACHE: dict[str, Any] | None = None
@@ -165,6 +166,8 @@ def _validate_hex_color(value: Any, field_name: str) -> str:
 
 
 def _validate_positive_int(value: Any, field_name: str, lo: int, hi: int) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be an integer between {lo} and {hi}.")
     try:
         iv = int(value)
     except (TypeError, ValueError) as exc:
@@ -178,17 +181,17 @@ _ACTION_ALLOWED_KEYS: dict[str, frozenset[str]] = {
     "status": frozenset(),
     "list": frozenset(),
     "excel_list": frozenset(),
-    "excel_read": frozenset({"workbook", "sheet", "range", "include_formulas", "max_rows", "max_cols"}),
+    "excel_read": frozenset({"workbook", "sheet", "range", "include_formulas", "max_rows", "max_cols", "value_mode", "start_row", "visible_only"}),
     "excel_write": frozenset({"workbook", "sheet", "range", "values", "create_sheet", "autofit"}),
     "excel_format": frozenset({"workbook", "sheet", "range", "bold", "italic", "font_size", "font_color", "bg_color", "number_format", "autofit"}),
     "excel_save": frozenset({"workbook"}),
     "word_list": frozenset(),
-    "word_read": frozenset({"document", "include_tables", "max_paragraphs", "max_chars"}),
+    "word_read": frozenset({"document", "include_tables", "max_paragraphs", "max_chars", "start_paragraph"}),
     "word_replace": frozenset({"document", "find_text", "replace_text", "match_case", "replace_all"}),
     "word_insert": frozenset({"document", "text", "table_data", "values", "position", "anchor_text", "style", "bold_header"}),
     "word_save": frozenset({"document"}),
     "ppt_list": frozenset(),
-    "ppt_read": frozenset({"presentation", "slide_index"}),
+    "ppt_read": frozenset({"presentation", "slide_index", "start_slide", "max_slides"}),
     "ppt_write": frozenset({"presentation", "slide_index", "target", "shape_index", "shape_name", "text", "title", "body", "notes", "find_text", "replace_text"}),
     "ppt_add_slide": frozenset({"presentation", "title", "body", "text", "notes", "layout", "position"}),
     "ppt_save": frozenset({"presentation"}),
@@ -254,12 +257,30 @@ def validate_office_request(action: str, params: dict[str, Any] | None = None) -
         cleaned["max_rows"] = _validate_positive_int(cleaned["max_rows"], "max_rows", 1, 2000)
     if "max_cols" in cleaned:
         cleaned["max_cols"] = _validate_positive_int(cleaned["max_cols"], "max_cols", 1, 200)
+    if "start_row" in cleaned:
+        cleaned["start_row"] = _validate_positive_int(cleaned["start_row"], "start_row", 1, 1048576)
+    if "value_mode" in cleaned:
+        vm = str(cleaned["value_mode"]).strip().lower()
+        if vm not in _EXCEL_VALUE_MODES:
+            raise ValueError(
+                f"Invalid value_mode '{cleaned['value_mode']}': expected one of 'typed', 'raw', 'formatted'."
+            )
+        cleaned["value_mode"] = vm
+    if "visible_only" in cleaned:
+        if not isinstance(cleaned["visible_only"], bool):
+            raise ValueError("visible_only must be a boolean (True or False).")
     if "max_paragraphs" in cleaned:
         cleaned["max_paragraphs"] = _validate_positive_int(cleaned["max_paragraphs"], "max_paragraphs", 1, 2000)
+    if "start_paragraph" in cleaned:
+        cleaned["start_paragraph"] = _validate_positive_int(cleaned["start_paragraph"], "start_paragraph", 1, 1000000)
     if "max_chars" in cleaned:
         cleaned["max_chars"] = _validate_positive_int(cleaned["max_chars"], "max_chars", 100, 200000)
     if "slide_index" in cleaned:
         cleaned["slide_index"] = _validate_positive_int(cleaned["slide_index"], "slide_index", 1, 10000)
+    if "start_slide" in cleaned:
+        cleaned["start_slide"] = _validate_positive_int(cleaned["start_slide"], "start_slide", 1, 10000)
+    if "max_slides" in cleaned:
+        cleaned["max_slides"] = _validate_positive_int(cleaned["max_slides"], "max_slides", 1, 200)
     if "shape_index" in cleaned:
         cleaned["shape_index"] = _validate_positive_int(cleaned["shape_index"], "shape_index", 1, 10000)
 
@@ -409,8 +430,20 @@ def _merge_status_lists(primary: dict[str, Any], secondary: dict[str, Any]) -> d
                 p_items.append(item)
         merged[key] = p_items
     merged["running"] = bool(primary.get("running") or secondary.get("running"))
-    pv = list(primary.get("protected_view") or []) + list(secondary.get("protected_view") or [])
-    merged["protected_view"] = pv
+    pv_out: list[Any] = []
+    pv_seen: set[tuple[str, str, str]] = set()
+    for item in list(primary.get("protected_view") or []) + list(secondary.get("protected_view") or []):
+        if isinstance(item, dict):
+            sig = (
+                str(item.get("app") or "").lower(),
+                str(item.get("caption") or "").lower(),
+                str(item.get("source") or "").lower(),
+            )
+            if sig in pv_seen:
+                continue
+            pv_seen.add(sig)
+        pv_out.append(item)
+    merged["protected_view"] = pv_out
     return merged
 
 
@@ -437,16 +470,15 @@ def execute(
         return {"ok": False, "error_code": "WORKER_ERROR", "error": "Invalid response from Office COM worker."}
 
     # If the daemon runs elevated and the user happened to launch an Admin Office instance,
-    # fall back to the elevated worker ONLY when Medium-Integrity did not find a running app
-    # and the caller was trying to attach to an already-open app (no file_path).
+    # fall back to the elevated worker even when the main worker has not yet been lazy-started
+    # (only when attaching to an already-open app without file_path).
     if (
         desktop_scope.is_elevated()
         and not payload.get("file_path")
-        and res.get("error_code") == "OFFICE_NOT_RUNNING"
-        and ps_worker.status().get("alive")
+        and res.get("error_code") in ("OFFICE_NOT_RUNNING", "OFFICE_DOC_NOT_FOUND", "OFFICE_NO_DOCUMENT")
     ):
         alt = ps_worker.call("office", payload, timeout=min(eff_timeout, 12.0))
-        if isinstance(alt, dict) and alt.get("ok"):
+        if isinstance(alt, dict) and (alt.get("ok") or alt.get("error_code") == "OFFICE_PROTECTED_VIEW"):
             alt["integrity_note"] = "attached_elevated_office"
             return alt
 
@@ -455,11 +487,21 @@ def execute(
         and desktop_scope.is_elevated()
         and res.get("ok")
         and not res.get("running")
-        and ps_worker.status().get("alive")
     ):
         alt = ps_worker.call("office", payload, timeout=min(eff_timeout, 6.0))
-        if isinstance(alt, dict) and alt.get("ok") and alt.get("running"):
+        if isinstance(alt, dict) and alt.get("ok") and (alt.get("running") or alt.get("protected_view")):
             res = _merge_status_lists(res, alt)
+    elif (
+        act in ("excel_list", "word_list", "ppt_list")
+        and desktop_scope.is_elevated()
+        and res.get("ok")
+        and int(res.get("count") or 0) == 0
+        and not (res.get("protected_view") or [])
+    ):
+        alt = ps_worker.call("office", payload, timeout=min(eff_timeout, 6.0))
+        if isinstance(alt, dict) and alt.get("ok") and (int(alt.get("count") or 0) > 0 or (alt.get("protected_view") or [])):
+            alt["integrity_note"] = "attached_elevated_office"
+            return alt
 
     return res
 

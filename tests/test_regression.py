@@ -16,6 +16,7 @@ Run via:
 from __future__ import annotations
 
 import ast
+import atexit
 import base64
 import hashlib
 import json
@@ -30,7 +31,9 @@ import sys
 import tempfile
 import threading
 import time
+from typing import Any
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from PIL import Image, ImageDraw, ImageFont
@@ -39,6 +42,22 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = PLUGIN_ROOT / "skills" / "windows-gui" / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
+
+# Isolate runtime state (audit.jsonl, preferences.json, focus_session.json, snapshots)
+# BEFORE importing gui_overlay / mcp_server so running either `tests/run_tests.py` or
+# `python -m unittest tests.test_regression` never pollutes the repo's real `state/` dir.
+_OWN_ISOLATED_STATE_TMP: tempfile.TemporaryDirectory[str] | None = None
+_ORIG_MODULE_ENV: dict[str, str | None] = {}
+if os.environ.get("WGUI_TEST_STATE_ISOLATED") != "1":
+    _ORIG_MODULE_ENV = {
+        "PLUGIN_DATA": os.environ.get("PLUGIN_DATA"),
+        "AGENT_DESKTOP_HOME": os.environ.get("AGENT_DESKTOP_HOME"),
+        "WGUI_TEST_STATE_ISOLATED": os.environ.get("WGUI_TEST_STATE_ISOLATED"),
+    }
+    _OWN_ISOLATED_STATE_TMP = tempfile.TemporaryDirectory(prefix="wgui-regression-state-")
+    os.environ["PLUGIN_DATA"] = _OWN_ISOLATED_STATE_TMP.name
+    os.environ["AGENT_DESKTOP_HOME"] = str(Path(_OWN_ISOLATED_STATE_TMP.name) / "state")
+    os.environ["WGUI_TEST_STATE_ISOLATED"] = "1"
 
 import browser_ext_bridge
 import cdp_bridge
@@ -56,6 +75,164 @@ import win_office
 import win_system
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+_HUD_SHOW_PATCHER: Any = None
+
+
+def _install_hud_no_show_patch(overlay_mod: Any = None) -> None:
+    """Suppress SetWindowPos(SWP_SHOWWINDOW) on overlay HWNDs during automated tests
+    (unless WGUI_SHOW_TEST_HUD=1), keeping the full Win32 UI thread, WDA_EXCLUDEFROMCAPTURE,
+    UpdateLayeredWindow, WM_TIMER, and low-level hooks active with zero desktop flicker.
+    """
+    global _HUD_SHOW_PATCHER
+    if _HUD_SHOW_PATCHER is not None:
+        try:
+            _HUD_SHOW_PATCHER.stop()
+        except Exception:
+            pass
+        _HUD_SHOW_PATCHER = None
+    if os.getenv("WGUI_SHOW_TEST_HUD", "").strip().lower() in ("1", "true", "yes"):
+        return
+    mod = overlay_mod if overlay_mod is not None else gui_overlay
+    patcher = mock.patch.object(mod.SafetyOverlayManager, "_show_topmost_noactivate", return_value=None)
+    patcher.start()
+    _HUD_SHOW_PATCHER = patcher
+
+
+def _mcp_on_cancel_cb(_reason: str) -> None:
+    mcp_server._kill_tracked_children()
+
+
+def _rebind_mcp_overlay_callbacks(overlay_mod: Any = None) -> None:
+    """Restore mcp_server's exact focus_restorer and on_cancel callbacks on `gui_overlay`
+    (prevents callback loss after `importlib.reload(gui_overlay)` without duplicating entries).
+    """
+    mod = overlay_mod if overlay_mod is not None else gui_overlay
+    mgr = getattr(mod, "_MANAGER", None)
+    if mgr is not None:
+        with mgr._lock:
+            mgr._on_cancel_callbacks = [_mcp_on_cancel_cb]
+    mod.register_focus_restorer(mcp_server._restore_hwnd_focus)
+
+
+def _reset_gui_overlay_defaults(*, shutdown_ui: bool = True) -> None:
+    """Clear all active/suspended sessions, timers, toast cooldowns, and pauses without triggering
+    real OS focus restores, and restore all 15 `gui_overlay` defaults + mcp_server callbacks.
+    """
+    mgr = getattr(gui_overlay, "_MANAGER", None)
+    if mgr is not None:
+        with mgr._lock:
+            if mgr._idle_restore_timer is not None:
+                try:
+                    mgr._idle_restore_timer.cancel()
+                except Exception:
+                    pass
+                mgr._idle_restore_timer = None
+            mgr._cancel_orphan_listener_timer_locked()
+            mgr._paused = False
+            mgr._pause_reason = None
+            mgr._paused_at_mono = 0.0
+            mgr._pause_expires_at = 0.0
+            mgr._pause_banner_until = 0.0
+            mgr._resumed_banner_until = 0.0
+            mgr._preview_until = 0.0
+            mgr._preview_label = ""
+            mgr._fade_out_until = 0.0
+            mgr._fade_caption = ""
+            mgr._bg_toast_until = 0.0
+            mgr._bg_toast_start = 0.0
+            mgr._bg_toast_label = ""
+            mgr._bg_toast_last_shown.clear()
+            mgr._ripple_queue.clear()
+            mgr._active_ripple = None
+            mgr._esc_press_times.clear()
+            mgr._phys_mouse_samples.clear()
+            mgr.thinking_delay_s = 1.5
+            mgr.border_idle_fade_s = 9.0
+            mgr._cancel_event.clear()
+            mgr._sessions.clear()
+            mgr._lease_holder = None
+            mgr._lease_active_ops = 0
+            mgr._lease_acquired_mono = 0.0
+            mgr._lease_last_touch_mono = 0.0
+            mgr._handoff_origin_profile = None
+            mgr._handoff_origin_expires = 0.0
+            mgr._active_ops = 0
+            mgr._active_mutating_ops = 0
+            mgr._last_activity_ts = 0.0
+            mgr._current_action = ""
+            mgr._clear_focus_snapshot()
+            mgr._lease_cond.notify_all()
+    if shutdown_ui:
+        try:
+            gui_overlay.shutdown()
+        except Exception:
+            pass
+    gui_overlay.set_task("")
+    _rebind_mcp_overlay_callbacks(gui_overlay)
+    gui_overlay.configure(
+        hud_enabled=True,
+        border_enabled=True,
+        click_ripple=True,
+        smooth_cursor=True,
+        restore_focus=True,
+        cancel_mode="esc",
+        mouse_override=False,
+        mouse_override_px=180,
+        idle_hide_ms=2200,
+        session_watchdog_s=30.0,
+        orphan_listener_timeout_s=1800.0,
+        cancel_window_s=6.0,
+        resume_cooldown_s=2.0,
+        lease_wait_ms=4000,
+        lease_ttl_s=35.0,
+        persist=False,
+    )
+
+
+def _cleanup_module_isolated_state() -> None:
+    global _OWN_ISOLATED_STATE_TMP
+    if _OWN_ISOLATED_STATE_TMP is not None:
+        tmp = _OWN_ISOLATED_STATE_TMP
+        _OWN_ISOLATED_STATE_TMP = None
+        try:
+            gui_overlay.shutdown()
+        except Exception:
+            pass
+        try:
+            ps_worker.reset()
+        except Exception:
+            pass
+        for k, v in _ORIG_MODULE_ENV.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        try:
+            tmp.cleanup()
+        except Exception:
+            pass
+
+
+atexit.register(_cleanup_module_isolated_state)
+
+
+def setUpModule() -> None:
+    _install_hud_no_show_patch(gui_overlay)
+
+
+def tearDownModule() -> None:
+    global _HUD_SHOW_PATCHER
+    try:
+        gui_overlay.shutdown()
+    except Exception:
+        pass
+    if _HUD_SHOW_PATCHER is not None:
+        try:
+            _HUD_SHOW_PATCHER.stop()
+        except Exception:
+            pass
+        _HUD_SHOW_PATCHER = None
 
 
 # ---------------------------------------------------------------------------
@@ -681,6 +858,9 @@ class _MockCDPServer:
 
 
 class TestGroup6CDPBridge(unittest.TestCase):
+    def tearDown(self):
+        _reset_gui_overlay_defaults()
+
     def test_loopback_security_and_unavailable_port(self):
         with self.assertRaises(ValueError):
             cdp_bridge._validate_loopback_ws("ws://192.168.1.10:9222/devtools/page/1")
@@ -742,24 +922,10 @@ class TestGroup7SafetyOverlay(unittest.TestCase):
         self._tmp_home = tempfile.TemporaryDirectory(prefix="wgui-g7-state-")
         self._orig_home = os.environ.get("AGENT_DESKTOP_HOME")
         os.environ["AGENT_DESKTOP_HOME"] = self._tmp_home.name
+        _reset_gui_overlay_defaults()
 
     def tearDown(self):
-        gui_overlay.resume(force=True)
-        gui_overlay.set_task("")
-        gui_overlay.configure(
-            hud_enabled=True,
-            border_enabled=True,
-            click_ripple=True,
-            smooth_cursor=True,
-            restore_focus=True,
-            cancel_mode="esc",
-            mouse_override=False,
-            mouse_override_px=180,
-            idle_hide_ms=2200,
-            cancel_window_s=6.0,
-            resume_cooldown_s=2.0,
-            persist=False,
-        )
+        _reset_gui_overlay_defaults()
         if self._orig_home is None:
             os.environ.pop("AGENT_DESKTOP_HOME", None)
         else:
@@ -866,7 +1032,7 @@ class TestGroup7SafetyOverlay(unittest.TestCase):
             gui_overlay.resume(force=True)
 
             def cancel_batch():
-                time.sleep(0.08)
+                time.sleep(0.15)
                 gui_overlay.trigger_cancel("esc", release_inputs=False)
 
             t1 = time.perf_counter()
@@ -924,7 +1090,9 @@ class TestGroup7SafetyOverlay(unittest.TestCase):
         import importlib
         gui_overlay.shutdown()
         reloaded = importlib.reload(gui_overlay)
-        reloaded.configure(idle_hide_ms=500, cancel_window_s=0.45)
+        _install_hud_no_show_patch(reloaded)
+        _rebind_mcp_overlay_callbacks(reloaded)
+        reloaded.configure(idle_hide_ms=500, cancel_window_s=0.45, persist=False)
         reloaded.preview_hud(label="Post-Reload HUD", duration_ms=450)
         time.sleep(0.18)
         self.assertTrue(reloaded.status()["hud_visible"])
@@ -1012,25 +1180,7 @@ class TestGroup8V22UXUpgrades(unittest.TestCase):
         os.environ["AGENT_DESKTOP_HOME"] = self._tmp_home.name
 
     def tearDown(self):
-        gui_overlay.end_task(restore_focus=False)
-        gui_overlay.resume(force=True)
-        gui_overlay.set_task("")
-        gui_overlay.register_focus_restorer(mcp_server._restore_hwnd_focus)
-        gui_overlay.configure(
-            hud_enabled=True,
-            border_enabled=True,
-            click_ripple=True,
-            smooth_cursor=True,
-            restore_focus=True,
-            cancel_mode="esc",
-            mouse_override=False,
-            mouse_override_px=180,
-            idle_hide_ms=2200,
-            session_watchdog_s=30.0,
-            cancel_window_s=6.0,
-            resume_cooldown_s=2.0,
-            persist=False,
-        )
+        _reset_gui_overlay_defaults()
         if self._orig_home is None:
             os.environ.pop("AGENT_DESKTOP_HOME", None)
         else:
@@ -1067,6 +1217,7 @@ class TestGroup8V22UXUpgrades(unittest.TestCase):
 
         fg_state = {"hwnd": 55555}
         with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(desktop_scope, "window_pid", return_value=0), \
             mock.patch.object(gui_overlay.user32, "GetForegroundWindow", side_effect=lambda: fg_state["hwnd"]), \
             mock.patch.object(gui_overlay.user32, "IsWindow", return_value=1), \
             mock.patch.object(gui_overlay.user32, "IsWindowVisible", return_value=1), \
@@ -1317,6 +1468,7 @@ class TestGroup8V22UXUpgrades(unittest.TestCase):
         with mock.patch.object(mcp_server, "_require_desktop", return_value=None):
             res = mcp_server.gui_batch(
                 task="审计回归任务",
+                restore_focus=False,
                 steps=[{"action": "wait", "ms": 20}, {"action": "wait", "ms": 20}],
             )
             obj = json.loads(res[0].text)
@@ -1469,10 +1621,7 @@ class TestGroup9V23FocusReturnAndOptimizations(unittest.TestCase):
         )
 
     def tearDown(self):
-        gui_overlay.register_focus_restorer(None)
-        gui_overlay.end_task(restore_focus=False)
-        gui_overlay.resume(force=True)
-        gui_overlay.shutdown()
+        _reset_gui_overlay_defaults()
         if self._orig_home is None:
             os.environ.pop("AGENT_DESKTOP_HOME", None)
         else:
@@ -1872,10 +2021,7 @@ class TestGroup10V24R1MultiSessionLeaseAndGlobalState(unittest.TestCase):
         )
 
     def tearDown(self):
-        gui_overlay.register_focus_restorer(None)
-        gui_overlay.trigger_cancel("esc", release_inputs=False)
-        gui_overlay.resume(force=True)
-        gui_overlay.shutdown()
+        _reset_gui_overlay_defaults()
         if self._orig_home is None:
             os.environ.pop("AGENT_DESKTOP_HOME", None)
         else:
@@ -1929,6 +2075,7 @@ class TestGroup10V24R1MultiSessionLeaseAndGlobalState(unittest.TestCase):
         fg_state = {"hwnd": 55555}
 
         with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(desktop_scope, "window_pid", return_value=0), \
             mock.patch.object(gui_overlay.user32, "GetForegroundWindow", side_effect=lambda: fg_state["hwnd"]), \
             mock.patch.object(gui_overlay.user32, "IsWindow", return_value=1), \
             mock.patch.object(gui_overlay.user32, "IsWindowVisible", return_value=1), \
@@ -2005,13 +2152,13 @@ class TestGroup10V24R1MultiSessionLeaseAndGlobalState(unittest.TestCase):
         fg_state = {"hwnd": 55555}
 
         with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(desktop_scope, "window_pid", return_value=0), \
             mock.patch.object(gui_overlay.user32, "GetForegroundWindow", side_effect=lambda: fg_state["hwnd"]), \
             mock.patch.object(gui_overlay.user32, "IsWindow", return_value=1), \
             mock.patch.object(gui_overlay.user32, "IsWindowVisible", return_value=1), \
             mock.patch.object(gui_overlay.user32, "IsIconic", return_value=0), \
-            mock.patch.object(win32_input, "ms_since_last_real_user_input", return_value=None):
-
-            # Session A starts from 55555 and suspends -> immediately releases lease!
+            mock.patch.object(win32_input, "ms_since_last_real_user_input", return_value=None), \
+            mock.patch.object(win32_input, "has_real_user_input_since", return_value=(False, 0, 0)):
             mcp_server.gui_control(action="start_task", session_id="conv-a", task="外部安装器")
             susp_a = mcp_server.gui_control(action="suspend_task", session_id="conv-a", handoff_mode="external")
             self.assertTrue(susp_a["task_suspended"] and susp_a["lease_released"])
@@ -2056,7 +2203,7 @@ class TestGroup10V24R1MultiSessionLeaseAndGlobalState(unittest.TestCase):
 
         with mock.patch.object(mcp_server, "_require_desktop", return_value=None):
             # 1. Non-holder heartbeat must NOT renew holder's expiring lease; expired lease auto-reclaims!
-            gui_overlay.configure(lease_ttl_s=0.5, session_watchdog_s=5.0, persist=False)
+            gui_overlay.configure(lease_ttl_s=0.5, session_watchdog_s=5.0, restore_focus=False, persist=False)
             st_a = mcp_server.gui_control(action="start_task", session_id="conv-a", task="卡死会话")
             self.assertEqual(st_a["lease"]["holder_session_id"], "conv-a")
             time.sleep(0.25)
@@ -2675,11 +2822,7 @@ class TestGroup12V24R3StatefulScriptAndBatchTolerance(unittest.TestCase):
 
     def tearDown(self):
         gui_script.clear_all_sessions()
-        gui_overlay.resume(force=True)
-        try:
-            gui_overlay.release_lease(force=True)
-        except Exception:
-            pass
+        _reset_gui_overlay_defaults()
 
     @staticmethod
     def _parse_mcp_json(res_list) -> dict:
@@ -3042,7 +3185,12 @@ return {
 
         # Session A holds exclusive Desktop Lease
         holder = gui_overlay.operation(
-            "holder-op", mutating=True, show_hud=False, task="Holder Task", session_id="sess-r3-holder"
+            "holder-op",
+            mutating=True,
+            show_hud=False,
+            suppress_focus_restore=True,
+            task="Holder Task",
+            session_id="sess-r3-holder",
         )
         holder.__enter__()
         try:
@@ -3079,6 +3227,7 @@ return {
             self.assertEqual(r_mut.get("holder_session_id"), "sess-r3-holder")
         finally:
             holder.__exit__(None, None, None)
+            gui_overlay.end_task(restore_focus=False, session_id="sess-r3-holder")
             gui_overlay.release_lease(session_id="sess-r3-holder", force=True)
 
         # Redacted audit log: raw code & typed secrets MUST NEVER leak into audit.jsonl
@@ -3239,11 +3388,7 @@ class TestGroup13V24R4NativeOfficeChannel(unittest.TestCase):
 
     def tearDown(self):
         gui_script.clear_all_sessions()
-        gui_overlay.resume(force=True)
-        try:
-            gui_overlay.release_lease(force=True)
-        except Exception:
-            pass
+        _reset_gui_overlay_defaults()
 
     @staticmethod
     def _parse_mcp_json(res_list) -> dict:
@@ -3665,6 +3810,7 @@ class TestGroup14V25R6BrowserExtensionAndPackaging(unittest.TestCase):
 
     def tearDown(self):
         browser_ext_bridge.reset()
+        _reset_gui_overlay_defaults()
 
     @staticmethod
     def _asgi_request(
@@ -3753,6 +3899,439 @@ class TestGroup14V25R6BrowserExtensionAndPackaging(unittest.TestCase):
         self.assertEqual(st["tab_count"], 1)
         self.assertEqual(st["tabs"][0]["url"], "https://example.com/app")
         self.assertNotIn("supersecret", json.dumps(st))
+
+    def test_extension_fast_handshake_abort_reconnect_and_popup_states(self):
+        """Verify MV3 extension fast wait_ms=0 handshake on cold wake/reconnect, AbortController
+        cancellation of in-flight 20s long-polls & 3s backoff, stale /ext/reply suppression,
+        prevCfg.token disconnect fallback, server-side poll/disconnect epoch superseding
+        (zero command theft & zero ghost resurrection), and popup.js 4-state + uiEpoch handlers.
+        """
+        import shutil
+
+        # --- Part A: Server-side browser_ext_bridge superseding & non-resurrection ---
+        browser_ext_bridge.reset()
+
+        # A1. Reconnect with same client_id supersedes old long-poll -> live poll receives command, old poll steals NOTHING
+        dead_out: dict[str, Any] = {}
+        live_out: dict[str, Any] = {}
+        call_out: dict[str, Any] = {}
+
+        def _run_dead_poll():
+            dead_out["res"] = browser_ext_bridge.handle_poll(
+                client_info={"client_id": "prof-1", "browser": "Chrome", "extension_version": "2.6.4", "tabs": []},
+                wait_ms=8000,
+            )
+
+        def _run_live_poll():
+            live_out["res"] = browser_ext_bridge.handle_poll(
+                client_info={"client_id": "prof-1", "browser": "Chrome", "extension_version": "2.6.4", "tabs": []},
+                wait_ms=8000,
+            )
+            cmd = (live_out["res"] or {}).get("command")
+            if isinstance(cmd, dict) and cmd.get("id"):
+                browser_ext_bridge.handle_reply(cmd["id"], {"ok": True, "value": "live-ok"})
+
+        t_dead = threading.Thread(target=_run_dead_poll, daemon=True)
+        t_dead.start()
+        time.sleep(0.06)
+
+        # Fast handshake wait_ms=0 immediately retires t_dead with superseded=True
+        hs = browser_ext_bridge.handle_poll(
+            client_info={"client_id": "prof-1", "browser": "Chrome", "extension_version": "2.6.4", "tabs": []},
+            wait_ms=0,
+        )
+        self.assertTrue(hs["ok"] and hs["command"] is None)
+        t_dead.join(timeout=1.0)
+        self.assertFalse(t_dead.is_alive(), "Superseded long-poll thread did not exit promptly")
+        self.assertTrue(dead_out["res"].get("superseded"), dead_out)
+        self.assertIsNone(dead_out["res"].get("command"))
+
+        # Now start live long-poll and dispatch a command -> live poll gets it cleanly!
+        t_live = threading.Thread(target=_run_live_poll, daemon=True)
+        t_live.start()
+        time.sleep(0.06)
+        call_out["res"] = browser_ext_bridge.call("get_text", {}, timeout_s=3.0)
+        t_live.join(timeout=1.0)
+        self.assertTrue(call_out["res"]["ok"], call_out)
+        self.assertEqual(call_out["res"].get("value"), "live-ok")
+
+        # A2. Explicit disconnect immediately wakes long-poll without resurrecting is_connected(),
+        #     and a late orphaned handle_reply after disconnect also does NOT resurrect is_connected().
+        disc_poll_out: dict[str, Any] = {}
+
+        def _run_disc_poll():
+            disc_poll_out["res"] = browser_ext_bridge.handle_poll(
+                client_info={"client_id": "prof-1", "browser": "Chrome", "extension_version": "2.6.4", "tabs": []},
+                wait_ms=5000,
+            )
+
+        t_disc = threading.Thread(target=_run_disc_poll, daemon=True)
+        t_disc.start()
+        time.sleep(0.06)
+        self.assertTrue(browser_ext_bridge.is_connected())
+        browser_ext_bridge.handle_disconnect()
+        t_disc.join(timeout=1.0)
+        self.assertFalse(t_disc.is_alive(), "Long-poll thread did not exit immediately on disconnect")
+        self.assertTrue(disc_poll_out["res"].get("superseded"), disc_poll_out)
+        self.assertFalse(browser_ext_bridge.is_connected(), "Old long-poll resurrected connection after disconnect!")
+
+        late_rep = browser_ext_bridge.handle_reply("orphan-cmd-1", {"ok": True}, tabs=[{"id": "1", "title": "Late", "url": "https://x.local"}])
+        self.assertFalse(late_rep["delivered"])
+        self.assertFalse(browser_ext_bridge.is_connected(), "Orphaned late handle_reply resurrected connection after disconnect!")
+
+        # --- Part B: Client-side background.js & popup.js in Node.js VM ---
+        if not shutil.which("node"):
+            self.skipTest("node not installed")
+
+        ext_dir = PLUGIN_ROOT / "extensions" / "browser-bridge"
+        harness_js = r"""
+const fs = require('fs');
+const vm = require('vm');
+
+const bgSrc = fs.readFileSync(process.argv[1], 'utf8');
+const popupSrc = fs.readFileSync(process.argv[2], 'utf8');
+
+let stored = { enabled: true, baseUrl: 'http://127.0.0.1:18765', token: 'tok-initial' };
+let onMessageHandler = null;
+const badges = [];
+const pollLog = [];
+const disconnectLog = [];
+const replyLog = [];
+let abortedLongPolls = 0;
+let fetchMode = 'normal'; // 'normal' | 'fail_once' | 'command_slow'
+let failNextPoll = false;
+
+const chromeMock = {
+  runtime: {
+    onInstalled: { addListener() {} },
+    onStartup: { addListener() {} },
+    onMessage: { addListener(fn) { onMessageHandler = fn; } },
+  },
+  alarms: { create() {}, onAlarm: { addListener() {} } },
+  action: {
+    setBadgeText(o) { badges.push(o.text); },
+    setBadgeBackgroundColor() {},
+  },
+  storage: {
+    local: {
+      get: async (defaults) => ({ ...defaults, ...stored }),
+      set: async (next) => { stored = { ...stored, ...next }; },
+    },
+  },
+  tabs: {
+    onUpdated: { addListener() {} },
+    onRemoved: { addListener() {} },
+    query: async () => [{ id: 1, title: 'Demo', url: 'https://example.com/', active: true, discarded: false, windowId: 1 }],
+  },
+  debugger: {
+    onDetach: { addListener() {} },
+    onEvent: { addListener() {} },
+  },
+};
+
+function fakeFetch(url, opts = {}) {
+  const auth = (opts.headers && opts.headers.Authorization) || '';
+  if (url.endsWith('/ext/disconnect')) {
+    disconnectLog.push({ url, auth });
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  }
+  if (url.endsWith('/ext/reply')) {
+    replyLog.push({ url, auth, body: JSON.parse(opts.body || '{}') });
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  }
+  const body = JSON.parse(opts.body || '{}');
+  pollLog.push({
+    wait_ms: body.wait_ms,
+    auth,
+    client_id: body.client_info && body.client_info.client_id,
+  });
+  if (failNextPoll) {
+    failNextPoll = false;
+    return Promise.resolve({ ok: false, status: 503, json: async () => ({}) });
+  }
+  if (fetchMode === 'command_slow' && body.wait_ms === 0) {
+    fetchMode = 'normal';
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, command: { id: 'cmd-slow-1', action: 'console_logs', params: {} } }),
+    });
+  }
+  if (body.wait_ms === 0) {
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true, command: null }) });
+  }
+  return new Promise((_resolve, reject) => {
+    const sig = opts.signal;
+    const onAb = () => {
+      abortedLongPolls += 1;
+      const e = new Error('Aborted');
+      e.name = 'AbortError';
+      reject(e);
+    };
+    if (sig && sig.aborted) { onAb(); return; }
+    if (sig) sig.addEventListener('abort', onAb, { once: true });
+  });
+}
+
+const bgCtx = {
+  chrome: chromeMock,
+  fetch: fakeFetch,
+  navigator: { userAgent: 'Chrome/130.0' },
+  URL,
+  AbortController,
+  Promise,
+  Set,
+  Map,
+  Symbol,
+  Number,
+  String,
+  Boolean,
+  Array,
+  Object,
+  Math,
+  Date,
+  JSON,
+  Error,
+  RegExp,
+  setTimeout,
+  clearTimeout,
+};
+vm.createContext(bgCtx);
+vm.runInContext(bgSrc, bgCtx);
+
+function sendMsg(msg) {
+  return new Promise((resolve) => {
+    onMessageHandler(msg, {}, (resp) => resolve(resp));
+  });
+}
+
+(async () => {
+  // 1. Cold wake via get_state auto-starts pollLoop -> immediate wait_ms=0 handshake (with client_id) -> wait_ms=20000
+  const stWake = await sendMsg({ type: 'get_state' });
+  await new Promise((r) => setTimeout(r, 40));
+  const stAfterWake = await sendMsg({ type: 'get_state' });
+
+  // 2. save_config with updated token aborts in-flight 20s long-poll and immediately runs new wait_ms=0 handshake
+  const saveRes = await sendMsg({
+    type: 'save_config',
+    enabled: true,
+    baseUrl: 'http://127.0.0.1:18765',
+    token: 'tok-updated',
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  const stAfterSave = await sendMsg({ type: 'get_state' });
+
+  // 3. Error backoff (3000ms) is aborted immediately when user clicks Save & Connect
+  failNextPoll = true;
+  await sendMsg({ type: 'save_config', enabled: true, baseUrl: 'http://127.0.0.1:18765', token: 'tok-err' });
+  await new Promise((r) => setTimeout(r, 40));
+  const stInBackoff = await sendMsg({ type: 'get_state' });
+  const t0 = Date.now();
+  await sendMsg({ type: 'save_config', enabled: true, baseUrl: 'http://127.0.0.1:18765', token: 'tok-recovered' });
+  await new Promise((r) => setTimeout(r, 40));
+  const backoffAbortMs = Date.now() - t0;
+  const stRecovered = await sendMsg({ type: 'get_state' });
+
+  // 4. Stale executeCommand suppressed from posting /ext/reply after disable
+  const origExec = bgCtx.executeCommand;
+  bgCtx.executeCommand = async () => {
+    await new Promise((r) => setTimeout(r, 80));
+    return { ok: true };
+  };
+  fetchMode = 'command_slow';
+  await sendMsg({ type: 'save_config', enabled: true, baseUrl: 'http://127.0.0.1:18765', token: 'tok-slow' });
+  await new Promise((r) => setTimeout(r, 20));
+  // Disable with empty token while slow command is in flight -> must use prevCfg.token for /ext/disconnect and block late /ext/reply!
+  const offRes = await sendMsg({
+    type: 'save_config',
+    enabled: false,
+    baseUrl: 'http://127.0.0.1:18765',
+    token: '',
+  });
+  await new Promise((r) => setTimeout(r, 110));
+  const stAfterOff = await sendMsg({ type: 'get_state' });
+  bgCtx.executeCommand = origExec;
+
+  // 5. Missing token & non-loopback rejection in save_config / get_state
+  const noTokRes = await sendMsg({
+    type: 'save_config',
+    enabled: true,
+    baseUrl: 'http://127.0.0.1:18765',
+    token: '',
+  });
+  const stNoTok = await sendMsg({ type: 'get_state' });
+  const badUrlRes = await sendMsg({
+    type: 'save_config',
+    enabled: true,
+    baseUrl: 'http://192.168.1.9:18765',
+    token: 'tok-x',
+  });
+
+  // 6. Exercise real popup.js handlers: initial get_state, saveBtn (missing-token instant err, no 200ms flash), testBtn dot update, uiEpoch stale callback drop, chrome.runtime.lastError
+  const listeners = {};
+  const els = {
+    enabled: { checked: false },
+    baseUrl: { value: '' },
+    token: { value: '' },
+    dot: { className: 'dot' },
+    msg: { textContent: '' },
+    saveBtn: { addEventListener(ev, fn) { listeners['save_' + ev] = fn; } },
+    testBtn: { addEventListener(ev, fn) { listeners['test_' + ev] = fn; } },
+  };
+  const pendingSendCallbacks = [];
+  const popRuntime = {
+    lastError: null,
+    sendMessage(msg, cb) { pendingSendCallbacks.push({ msg, cb }); },
+  };
+  const popCtx = {
+    document: { getElementById: (id) => els[id] },
+    window: { addEventListener(ev, fn) { listeners['win_' + ev] = fn; } },
+    chrome: { runtime: popRuntime },
+    setTimeout,
+    clearTimeout,
+    Boolean,
+    String,
+  };
+  vm.createContext(popCtx);
+  vm.runInContext(popupSrc, popCtx);
+
+  const states = {};
+  // Stale initial get_state callback arrives AFTER user clicks testBtn -> uiEpoch must drop stale callback!
+  const initCall = pendingSendCallbacks.shift();
+  els.enabled.checked = true;
+  listeners.test_click();
+  const testCall = pendingSendCallbacks.shift();
+  const dotWhileTesting = els.dot.className;
+  // Fire stale init callback -> must be ignored!
+  initCall.cb({ enabled: false, baseUrl: 'http://127.0.0.1:18765', token: '', connected: false, connecting: false, lastError: '' });
+  const msgAfterStale = els.msg.textContent;
+  // Now fire test response -> updates both dot and message!
+  testCall.cb({ ok: true, status: { connected: true, tab_count: 5 } });
+  states.afterTestOk = { dot: els.dot.className, msg: els.msg.textContent };
+
+  // saveBtn with empty token gets immediate lastError from save_config response (zero amber flash!)
+  els.enabled.checked = true;
+  els.baseUrl.value = 'http://127.0.0.1:18765';
+  els.token.value = '';
+  listeners.save_click();
+  const saveCall = pendingSendCallbacks.shift();
+  saveCall.cb({ ok: true, connected: false, connecting: false, lastError: 'Missing Bearer token (copy from http_token.txt).' });
+  states.afterSaveNoTok = { dot: els.dot.className, msg: els.msg.textContent };
+
+  // chrome.runtime.lastError handling in testBtn
+  listeners.test_click();
+  const testErrCall = pendingSendCallbacks.shift();
+  popRuntime.lastError = { message: 'SW sleeping' };
+  testErrCall.cb(undefined);
+  popRuntime.lastError = null;
+  states.afterLastErr = { dot: els.dot.className, msg: els.msg.textContent };
+
+  // Direct 4-state renderStatus verification
+  popCtx.renderStatus(true, true, '', false);
+  states.connected = { dot: els.dot.className, msg: els.msg.textContent };
+  popCtx.renderStatus(false, false, '', false);
+  states.disabled = { dot: els.dot.className, msg: els.msg.textContent };
+  popCtx.renderStatus(false, true, '', true);
+  states.connecting = { dot: els.dot.className, msg: els.msg.textContent };
+  popCtx.renderStatus(false, true, 'HTTP 401', false);
+  states.error = { dot: els.dot.className, msg: els.msg.textContent };
+
+  listeners.win_unload();
+  bgCtx.stopPollLoop();
+  console.log(JSON.stringify({
+    stWake,
+    stAfterWake,
+    saveRes,
+    stAfterSave,
+    stInBackoff,
+    backoffAbortMs,
+    stRecovered,
+    offRes,
+    stAfterOff,
+    noTokRes,
+    stNoTok,
+    badUrlRes,
+    pollLog,
+    disconnectLog,
+    replyLog,
+    abortedLongPolls,
+    badges,
+    dotWhileTesting,
+    msgAfterStale,
+    states,
+  }));
+  process.exit(0);
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            ["node", "-e", harness_js, str(ext_dir / "background.js"), str(ext_dir / "popup.js")],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        data = json.loads(proc.stdout.strip().splitlines()[-1])
+
+        # 1. Cold wake initiates connecting -> wait_ms=0 handshake with stable client_id -> connected=True + wait_ms=20000
+        self.assertTrue(data["stWake"]["connecting"], data["stWake"])
+        self.assertTrue(data["stAfterWake"]["connected"], data["stAfterWake"])
+        self.assertEqual(data["stAfterWake"]["lastError"], "")
+        self.assertEqual(data["pollLog"][0]["wait_ms"], 0)
+        self.assertEqual(data["pollLog"][0]["auth"], "Bearer tok-initial")
+        self.assertTrue(str(data["pollLog"][0]["client_id"] or "").startswith("ext-"))
+        self.assertEqual(data["pollLog"][1]["wait_ms"], 20000)
+        self.assertEqual(data["pollLog"][1]["client_id"], data["pollLog"][0]["client_id"])
+
+        # 2. save_config aborted in-flight 20s long-poll and performed fresh wait_ms=0 handshake with new token
+        self.assertTrue(data["saveRes"]["ok"])
+        self.assertTrue(data["stAfterSave"]["connected"], data["stAfterSave"])
+        self.assertGreaterEqual(data["abortedLongPolls"], 2)
+        self.assertTrue(any(p["wait_ms"] == 0 and p["auth"] == "Bearer tok-updated" for p in data["pollLog"]))
+        self.assertTrue(any(p["wait_ms"] == 20000 and p["auth"] == "Bearer tok-updated" for p in data["pollLog"]))
+
+        # 3. 3000ms error backoff aborted immediately on reconnect
+        self.assertIn("HTTP 503", data["stInBackoff"]["lastError"])
+        self.assertLess(data["backoffAbortMs"], 1000, f"Expected immediate backoff abort, got {data['backoffAbortMs']}ms")
+        self.assertTrue(data["stRecovered"]["connected"], data["stRecovered"])
+
+        # 4. Disabling during slow command suppresses late /ext/reply AND falls back to prevCfg.token for /ext/disconnect
+        self.assertTrue(data["offRes"]["ok"])
+        self.assertFalse(data["stAfterOff"]["connected"])
+        self.assertFalse(data["stAfterOff"]["enabled"])
+        self.assertEqual(data["stAfterOff"]["lastError"], "")
+        self.assertEqual(data["replyLog"], [], f"Stale /ext/reply leaked after disable: {data['replyLog']}")
+        self.assertTrue(any(d["auth"] == "Bearer tok-slow" for d in data["disconnectLog"]), data["disconnectLog"])
+
+        # 5. Missing token & non-loopback rejection + badge transitions
+        self.assertTrue(data["noTokRes"]["ok"])
+        self.assertIn("Missing Bearer token", data["noTokRes"]["lastError"])
+        self.assertIn("Missing Bearer token", data["stNoTok"]["lastError"])
+        self.assertFalse(data["badUrlRes"]["ok"])
+        self.assertIn("loopback", data["badUrlRes"]["error"])
+        for expected_badge in ("...", "ON", "", "!"):
+            self.assertIn(expected_badge, data["badges"], data["badges"])
+
+        # 6. popup.js handlers & 4-state rendering
+        self.assertEqual(data["dotWhileTesting"], "dot pending")
+        self.assertIn("Testing", data["msgAfterStale"])
+        self.assertEqual(data["states"]["afterTestOk"]["dot"], "dot on")
+        self.assertIn("Connected=true", data["states"]["afterTestOk"]["msg"])
+        self.assertEqual(data["states"]["afterSaveNoTok"]["dot"], "dot err")
+        self.assertIn("Missing Bearer token", data["states"]["afterSaveNoTok"]["msg"])
+        self.assertEqual(data["states"]["afterLastErr"]["dot"], "dot err")
+        self.assertIn("SW sleeping", data["states"]["afterLastErr"]["msg"])
+        self.assertEqual(data["states"]["connected"]["dot"], "dot on")
+        self.assertIn("Connected", data["states"]["connected"]["msg"])
+        self.assertEqual(data["states"]["disabled"]["dot"], "dot")
+        self.assertIn("disabled", data["states"]["disabled"]["msg"])
+        self.assertEqual(data["states"]["connecting"]["dot"], "dot pending")
+        self.assertIn("Connecting", data["states"]["connecting"]["msg"])
+        self.assertNotIn("disabled", data["states"]["connecting"]["msg"])
+        self.assertEqual(data["states"]["error"]["dot"], "dot err")
+        self.assertIn("HTTP 401", data["states"]["error"]["msg"])
 
     def test_extension_http_asgi_auth_origin_and_cors(self):
         token = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0"
@@ -4123,7 +4702,7 @@ class TestGroup14V25R6BrowserExtensionAndPackaging(unittest.TestCase):
         from unittest import mock
 
         orig_hud = bool(gui_overlay.status().get("hud_enabled", True))
-        gui_overlay.configure(hud_enabled=True)
+        gui_overlay.configure(hud_enabled=True, persist=False)
         gui_overlay.resume(force=True)
         gui_overlay.reset_background_toast_cooldown()
         try:
@@ -4196,7 +4775,7 @@ class TestGroup14V25R6BrowserExtensionAndPackaging(unittest.TestCase):
         finally:
             gui_overlay.resume(force=True)
             gui_overlay.reset_background_toast_cooldown()
-            gui_overlay.configure(hud_enabled=orig_hud)
+            gui_overlay.configure(hud_enabled=orig_hud, persist=False)
 
 
 class TestGroup15V26BrowserSpaAndApiConsistency(unittest.TestCase):
@@ -4204,7 +4783,8 @@ class TestGroup15V26BrowserSpaAndApiConsistency(unittest.TestCase):
 
     def tearDown(self):
         browser_ext_bridge.reset()
-        gui_overlay.resume(force=True)
+        gui_script.clear_all_sessions()
+        _reset_gui_overlay_defaults()
 
     def test_extension_manifest_debugger_and_background_js_async_eval_promise(self):
         """Verify manifest.json has 'debugger' permission and background.js pageEvalJs awaits Promises."""
@@ -4316,7 +4896,11 @@ vm.runInContext(m[0], ctx);
             self.assertTrue(m_ocr.call_args.kwargs["screen"])
             self.assertIsNone(m_ocr.call_args.kwargs["window_id"])
 
-            b_raw = mcp_server.gui_batch(task="等待上传完成", steps=[{"action": "wait", "ocr_gone": "上传中", "screen": True, "timeout_ms": 1000}])
+            b_raw = mcp_server.gui_batch(
+                task="等待上传完成",
+                restore_focus=False,
+                steps=[{"action": "wait", "ocr_gone": "上传中", "screen": True, "timeout_ms": 1000}],
+            )
             b_res = json.loads(b_raw[0].text)
             self.assertTrue(b_res["ok"], b_res)
 
@@ -4339,6 +4923,7 @@ vm.runInContext(m[0], ctx);
         with mock.patch.object(mcp_server, "_require_desktop", return_value=None):
             missing_raw = mcp_server.gui_batch(
                 task="校验缺失文件",
+                restore_focus=False,
                 steps=[{"action": "handle_file_dialog", "file_path": r"C:\definitely\nonexistent_resume_xyz.pdf"}],
             )
         missing_res = json.loads(missing_raw[0].text)
@@ -4355,6 +4940,7 @@ vm.runInContext(m[0], ctx);
                 mock.patch.object(desktop_scope, "is_window_visible", return_value=False):
                 ok_raw = mcp_server.gui_batch(
                     task="上传本地简历",
+                    restore_focus=False,
                     steps=[{"action": "handle_file_dialog", "file_path": str(pdf), "timeout_ms": 1500}],
                 )
                 ok_res = json.loads(ok_raw[0].text)
@@ -4654,29 +5240,12 @@ class TestGroup16V26Wave2LiveFeedbackUpgrades(unittest.TestCase):
     def setUp(self):
         browser_ext_bridge.reset()
         gui_script.clear_all_sessions()
-        gui_overlay.resume(force=True)
-        try:
-            gui_overlay.end_task(restore_focus=False)
-            gui_overlay.release_lease(force=True)
-        except Exception:
-            pass
+        _reset_gui_overlay_defaults()
 
     def tearDown(self):
         browser_ext_bridge.reset()
         gui_script.clear_all_sessions()
-        gui_overlay.resume(force=True)
-        mgr = gui_overlay._MANAGER
-        mgr.thinking_delay_s = 1.5
-        mgr.border_idle_fade_s = 9.0
-        with mgr._lock:
-            mgr._bg_toast_until = 0.0
-            mgr._bg_toast_start = 0.0
-            mgr._bg_toast_label = ""
-        try:
-            gui_overlay.end_task(restore_focus=False)
-            gui_overlay.release_lease(force=True)
-        except Exception:
-            pass
+        _reset_gui_overlay_defaults()
 
     def test_p0_1_p0_2_schema_slimming_thinking_border_downgrade_and_bg_activate_tab(self):
         """P0 #1 + P0 #2: slim 7-param gui_script, required task, gui.set_task/status, thinking & 9s border downgrade, zero-lease activate_tab."""
@@ -4738,7 +5307,23 @@ class TestGroup16V26Wave2LiveFeedbackUpgrades(unittest.TestCase):
         self.assertEqual(gui_overlay.status(session_id="sess-w2-bg").get("status_text"), "切换招聘标签页")
 
         # Explicit focus_window=True on activate_tab DOES escalate to foreground Desktop Lease
-        with mock.patch.object(browser_ext_bridge, "call", return_value={"ok": True, "bridge": "extension", "extension_connected": True, "tab_id": "11", "activated": True, "window_focused": True}):
+        fake_w2_chrome = [{"id": "w-9911", "app": "chrome", "title": "Jobs - Google Chrome", "is_focused": False}]
+        with mock.patch.object(
+            browser_ext_bridge,
+            "call",
+            return_value={
+                "ok": True,
+                "bridge": "extension",
+                "extension_connected": True,
+                "tab_id": "11",
+                "activated": True,
+                "tab_title": "Jobs",
+                "window_focused": True,
+            },
+        ), mock.patch.object(mcp_server, "_list_live_windows", return_value=(True, fake_w2_chrome, None)), \
+            mock.patch.object(desktop_scope, "foreground_window", return_value=55555), \
+            mock.patch.object(desktop_scope, "is_minimized", return_value=False), \
+            mock.patch.object(desktop_scope, "force_focus_window", return_value=True) as m_ff_w2:
             r_fg = json.loads(
                 mcp_server.gui_script(
                     session_id="sess-w2-fg",
@@ -4749,6 +5334,7 @@ class TestGroup16V26Wave2LiveFeedbackUpgrades(unittest.TestCase):
             )
         self.assertTrue(r_fg["ok"] and r_fg["result"] is True)
         self.assertEqual(r_fg["mutating_count"], 1)
+        m_ff_w2.assert_called_once_with("w-9911")
 
         # keep_session=True thinking echo (1.5s) + border idle auto-fade (9s) -> verify with accelerated timers
         mgr = gui_overlay._MANAGER
@@ -5613,6 +6199,8 @@ class TestGroup17V263AntdV3CspAndTopModal(unittest.TestCase):
 
     def tearDown(self):
         browser_ext_bridge.reset()
+        gui_script.clear_all_sessions()
+        _reset_gui_overlay_defaults()
 
     @staticmethod
     def _extract_js_function(source: str, signature_prefix: str) -> str:
@@ -6586,6 +7174,8 @@ class TestGroup18V264WakeTabDebuggerManager(unittest.TestCase):
     def tearDown(self):
         browser_ext_bridge.reset()
         cdp_bridge.release_wake_all_silent()
+        gui_script.clear_all_sessions()
+        _reset_gui_overlay_defaults()
 
     def test_extension_tab_debugger_manager_wake_reuse_ack_ttl_and_detach_unit(self):
         """Run real background.js in Node.js verifying TabDebuggerManager session reuse across all 5 debugger ops, Page.screencastFrameAck, restricted URL guard, onDetach/onRemoved cleanup, release_wake, alarm sweep, and navigate(wake=True)."""
@@ -6880,7 +7470,13 @@ return w
             # 3. gui_batch(..., end_task=True) also triggers best-effort release_wake
             ext_calls.clear()
             with mock.patch.object(mcp_server, "_require_desktop", return_value=None):
-                mcp_server.gui_batch(steps=[{"action": "wait", "ms": 1}], task="批处理结束释放", end_task=True, session_id="sess-wake-bg")
+                mcp_server.gui_batch(
+                    steps=[{"action": "wait", "ms": 1}],
+                    task="批处理结束释放",
+                    end_task=True,
+                    restore_focus=False,
+                    session_id="sess-wake-bg",
+                )
             self.assertIn("release_wake", [c[0] for c in ext_calls])
 
         # 4. P2: gui_window_action(action="launch", app="chrome", args=["--no-occlusion"]) expands to 4 official Chromium flags
@@ -7036,6 +7632,2434 @@ return w
                     proc.wait(timeout=3)
                 except Exception:
                     proc.kill()
+
+
+# ---------------------------------------------------------------------------
+# Group 19: v2.6.5-r1 Security Redaction, Concurrency Guards & Win32/UIA Base
+# ---------------------------------------------------------------------------
+class TestGroup19V265SecurityGuardsAndWin32Base(unittest.TestCase):
+    def setUp(self):
+        self._tmp_home = tempfile.TemporaryDirectory(prefix="wgui-g19-state-")
+        self._orig_home = os.environ.get("AGENT_DESKTOP_HOME")
+        os.environ["AGENT_DESKTOP_HOME"] = self._tmp_home.name
+        gui_overlay.shutdown()
+        gui_overlay.release_lease(force=True)
+        gui_overlay.resume(force=True)
+        gui_audit.clear()
+        gui_overlay.configure(
+            hud_enabled=False,
+            border_enabled=False,
+            click_ripple=False,
+            smooth_cursor=False,
+            cancel_mode="off",
+            mouse_override=False,
+            resume_cooldown_s=0.05,
+            lease_wait_ms=120,
+            persist=False,
+        )
+
+    def tearDown(self):
+        try:
+            win_system.shutdown_keep_awake(clear_state=True)
+        except Exception:
+            pass
+        gui_script.clear_all_sessions()
+        _reset_gui_overlay_defaults()
+        if self._orig_home is None:
+            os.environ.pop("AGENT_DESKTOP_HOME", None)
+        else:
+            os.environ["AGENT_DESKTOP_HOME"] = self._orig_home
+        self._tmp_home.cleanup()
+
+    def test_cdp_password_redaction_and_network_query_stripping(self):
+        from unittest import mock
+
+        # 1. query_selector masks password values (including whitespace-padded type) in JS and Python
+        seen_exprs: list[str] = []
+
+        def fake_eval_qs(expr, **_kwargs):
+            seen_exprs.append(expr)
+            return {
+                "ok": True,
+                "cdp_available": True,
+                "port": 9222,
+                "tab_id": "T1",
+                "value": {
+                    "total": 4,
+                    "elements": [
+                        {"index": 0, "tag": "input", "type": "password", "value": "SuperSecret123", "visible": True},
+                        {"index": 1, "tag": "input", "type": " password ", "value": "TrimmedSecret", "visible": True},
+                        {"index": 2, "tag": "input", "type": "password", "value": "", "visible": True},
+                        {"index": 3, "tag": "input", "type": "text", "value": "alice", "visible": True},
+                    ],
+                },
+            }
+
+        with mock.patch.object(cdp_bridge, "eval_js", side_effect=fake_eval_qs):
+            qs = cdp_bridge.query_selector("input", port=9222)
+        self.assertTrue(qs["ok"])
+        self.assertIn("isPassword", seen_exprs[0])
+        self.assertIn("parseFloat(cs.opacity", seen_exprs[0])
+        self.assertEqual(qs["elements"][0]["value"], "***")
+        self.assertEqual(qs["elements"][1]["value"], "***")
+        self.assertEqual(qs["elements"][2]["value"], "")
+        self.assertEqual(qs["elements"][3]["value"], "alice")
+
+        # 2. network_entries strips userinfo (user:pass@), ?query, and #hash secrets by default (include_query=True keeps query but still strips userinfo)
+        def fake_eval_net(expr, **_kwargs):
+            return {
+                "ok": True,
+                "cdp_available": True,
+                "port": 9222,
+                "tab_id": "T1",
+                "value": {
+                    "navigation": [
+                        {"type": "navigation", "name": "https://alice:pw123@app.example.com/oauth?code=SECRET_CODE#access_token=xyz", "duration_ms": 10.0, "transfer_size": 100, "response_status": 200}
+                    ],
+                    "resources": [
+                        {"type": "fetch", "name": "https://user:sec@api.example.com/v1/me?access_token=TOK999#frag", "duration_ms": 5.0, "transfer_size": 50, "response_status": 200}
+                    ],
+                },
+            }
+
+        with mock.patch.object(cdp_bridge, "eval_js", side_effect=fake_eval_net):
+            net_clean = cdp_bridge.network_entries(port=9222)
+            net_raw = cdp_bridge.network_entries(port=9222, include_query=True)
+        self.assertTrue(net_clean["ok"])
+        self.assertEqual(net_clean["navigation"][0]["name"], "https://app.example.com/oauth")
+        self.assertEqual(net_clean["resources"][0]["name"], "https://api.example.com/v1/me")
+        self.assertNotIn("alice:pw123", net_raw["navigation"][0]["name"])
+        self.assertNotIn("user:sec", net_raw["resources"][0]["name"])
+        self.assertIn("access_token=TOK999", net_raw["resources"][0]["name"])
+
+        # 3. RFC 3986 authority boundary edge cases (?email=a@b, #sec@2, password with @) across CDP, compact_tab_url & background.js
+        self.assertEqual(cdp_bridge._strip_url_query("https://example.com?email=alice@corp.com"), "https://example.com")
+        self.assertEqual(cdp_bridge._strip_url_query("https://example.com#sec@2"), "https://example.com")
+        self.assertEqual(cdp_bridge._strip_url_query("https://u:p@ss@host.com/path?k=1#f"), "https://host.com/path")
+
+        net_exprs: list[str] = []
+
+        def fake_eval_rfc(expr, **_kwargs):
+            net_exprs.append(expr)
+            return {
+                "ok": True,
+                "cdp_available": True,
+                "port": 9222,
+                "tab_id": "T1",
+                "value": {
+                    "navigation": [{"type": "navigation", "name": "https://example.com?email=alice@corp.com", "duration_ms": 1.0, "transfer_size": 0, "response_status": 200}],
+                    "resources": [
+                        {"type": "fetch", "name": "https://example.com#sec@2", "duration_ms": 1.0, "transfer_size": 0, "response_status": 200},
+                        {"type": "fetch", "name": "https://u:p@ss@host.com/path?k=1", "duration_ms": 1.0, "transfer_size": 0, "response_status": 200},
+                    ],
+                },
+            }
+
+        with mock.patch.object(cdp_bridge, "eval_js", side_effect=fake_eval_rfc):
+            rfc_clean = cdp_bridge.network_entries(port=9222, include_query=False)
+            rfc_raw = cdp_bridge.network_entries(port=9222, include_query=True)
+        self.assertIn("[^/?#]+@", net_exprs[0])
+        self.assertEqual(rfc_clean["navigation"][0]["name"], "https://example.com")
+        self.assertEqual(rfc_clean["resources"][0]["name"], "https://example.com")
+        self.assertEqual(rfc_clean["resources"][1]["name"], "https://host.com/path")
+        self.assertEqual(rfc_raw["navigation"][0]["name"], "https://example.com?email=alice@corp.com")
+        self.assertEqual(rfc_raw["resources"][1]["name"], "https://host.com/path?k=1")
+
+        bg_src = (PLUGIN_ROOT / "extensions" / "browser-bridge" / "background.js").read_text(encoding="utf-8")
+        self.assertIn("split(/[?#]/)[0]", bg_src)
+        self.assertIn("[^/?#]+@", bg_src)
+        clean_tab_u, trunc_tab = browser_ext_bridge.compact_tab_url("https://bob:p@ss@app.example.com/#/login?token=abc")
+        self.assertEqual(clean_tab_u, "https://app.example.com/#/login")
+        self.assertTrue(trunc_tab)
+        self.assertEqual(browser_ext_bridge.compact_tab_url("https://example.com?email=alice@corp.com")[0], "https://example.com")
+        self.assertEqual(browser_ext_bridge.compact_tab_url("https://example.com#sec@2")[0], "https://example.com#sec@2")
+
+    def test_safety_guards_inspect_point_headed_notifications_wait_lease_and_keep_awake_reload(self):
+        import importlib
+        from unittest import mock
+
+        gui_overlay.configure(hud_enabled=False, cancel_mode="off", lease_wait_ms=120, resume_cooldown_s=0.05, persist=False)
+
+        # Hold Desktop Lease in conv-a while testing concurrent conv-b calls
+        lease_ready = threading.Event()
+        release_lease = threading.Event()
+
+        def hold_lease():
+            with gui_overlay.operation(
+                "持锁任务", mutating=True, show_hud=False, suppress_focus_restore=True, session_id="conv-a"
+            ):
+                lease_ready.set()
+                release_lease.wait(timeout=5.0)
+
+        holder = threading.Thread(target=hold_lease, daemon=True)
+        holder.start()
+        self.assertTrue(lease_ready.wait(timeout=2.0))
+        try:
+            with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+                mock.patch.object(vision_tools, "inspect_point", return_value={"ok": True, "hex": "#FFFFFF"}), \
+                mock.patch.object(win32_input, "mouse_move") as m_move, \
+                mock.patch.object(mcp_server, "_resolve_session_id", return_value="conv-b"):
+                # 1a. Pure read gui_inspect_point(move_to=False) runs concurrently without lease collision
+                ro_pt = mcp_server.gui_inspect_point(x=10, y=20, move_to=False)
+                self.assertTrue(ro_pt["ok"], ro_pt)
+                m_move.assert_not_called()
+
+                # 1b. Mutating gui_inspect_point(move_to=True) respects Desktop Lease (returns DESKTOP_BUSY)
+                mut_pt = mcp_server.gui_inspect_point(x=10, y=20, move_to=True)
+                self.assertFalse(mut_pt["ok"])
+                self.assertEqual(mut_pt.get("error_code"), "DESKTOP_BUSY")
+                m_move.assert_not_called()
+
+                # 2. Passive gui_wait runs concurrently without blocking behind conv-a's Desktop Lease
+                w_res = mcp_server.gui_wait(ms=40)
+                self.assertTrue(w_res["ok"], w_res)
+
+                # 3. gui_system(list_notifications): headless succeeds concurrently; headed fallback acquires lease
+                with mock.patch.object(win_system, "list_notifications_headless", return_value={"ok": True, "notifications": []}):
+                    n_ok = mcp_server.gui_system(action="list_notifications")
+                    self.assertTrue(n_ok["ok"], n_ok)
+
+                with mock.patch.object(win_system, "list_notifications_headless", return_value={"ok": False, "error": "denied"}), \
+                    mock.patch.object(mcp_server, "_driver") as m_drv:
+                    n_busy = mcp_server.gui_system(action="list_notifications")
+                    self.assertFalse(n_busy["ok"])
+                    self.assertEqual(n_busy.get("error_code"), "DESKTOP_BUSY")
+                    m_drv.assert_not_called()
+        finally:
+            release_lease.set()
+            holder.join(timeout=2.0)
+            gui_overlay.end_task(restore_focus=False, session_id="conv-a")
+
+        # 4. Headed list_notifications records audit.jsonl on both success and Esc rejection; gui_wait aborts on Esc
+        gui_audit.clear()
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(desktop_scope, "force_focus_window", return_value=True), \
+            mock.patch.object(win_system, "list_notifications_headless", return_value={"ok": False, "error": "denied"}), \
+            mock.patch.object(mcp_server, "_driver", return_value={"ok": True, "data": []}):
+            n_headed_ok = mcp_server.gui_system(action="list_notifications")
+            self.assertTrue(n_headed_ok["ok"], n_headed_ok)
+        entries_ok = gui_audit.read_recent(limit=5).get("entries") or []
+        self.assertTrue(any(e.get("tool") == "gui_system" and e.get("ok") is True and "headed_fallback" in str(e.get("summary")) for e in entries_ok), entries_ok)
+
+        gui_overlay.trigger_cancel("esc", release_inputs=False)
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(win32_input, "mouse_move") as m_move2, \
+            mock.patch.object(win_system, "list_notifications_headless", return_value={"ok": False, "error": "denied"}), \
+            mock.patch.object(mcp_server, "_driver") as m_drv2:
+            c_pt = mcp_server.gui_inspect_point(x=10, y=20, move_to=True)
+            self.assertFalse(c_pt["ok"])
+            self.assertEqual(c_pt.get("error_code"), "USER_CANCELLED_ESC")
+            m_move2.assert_not_called()
+
+            c_wait = mcp_server.gui_wait(ms=500)
+            self.assertFalse(c_wait["ok"])
+            self.assertEqual(c_wait.get("error_code"), "USER_CANCELLED_ESC")
+
+            c_notif = mcp_server.gui_system(action="list_notifications")
+            self.assertFalse(c_notif["ok"])
+            self.assertEqual(c_notif.get("error_code"), "USER_CANCELLED_ESC")
+            m_drv2.assert_not_called()
+        entries_esc = gui_audit.read_recent(limit=10).get("entries") or []
+        self.assertTrue(any(e.get("tool") == "gui_system" and e.get("ok") is False and e.get("error_code") == "USER_CANCELLED_ESC" for e in entries_esc), entries_esc)
+        gui_overlay.resume(force=True)
+
+        # 5. gui_script: inspect_point(move_to=True) & headed list_notifications escalate script lease properly
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(desktop_scope, "force_focus_window", return_value=True), \
+            mock.patch.object(vision_tools, "inspect_point", return_value={"ok": True, "hex": "#112233"}), \
+            mock.patch.object(win32_input, "mouse_move", return_value={"ok": True}) as m_mv_sc:
+            sc_pt = json.loads(
+                mcp_server.gui_script(
+                    session_id="sess-g19-pt",
+                    task="探针移动测试",
+                    code="return gui.inspect_point(10, 20, move_to=True)",
+                )[0].text
+            )
+            self.assertTrue(sc_pt["ok"], sc_pt)
+            self.assertGreaterEqual(int(sc_pt.get("mutating_count") or 0), 1)
+            m_mv_sc.assert_called_once()
+
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(desktop_scope, "force_focus_window", return_value=True), \
+            mock.patch.object(win_system, "list_notifications_headless", return_value={"ok": False, "error": "denied"}), \
+            mock.patch.object(mcp_server, "_driver", return_value={"ok": True, "data": []}):
+            sc_n = json.loads(
+                mcp_server.gui_script(
+                    session_id="sess-g19-notif",
+                    task="脚本通知降级",
+                    keep_session=True,
+                    code="return gui.system('list_notifications')",
+                )[0].text
+            )
+            self.assertTrue(sc_n["ok"], sc_n)
+            self.assertGreaterEqual(int(sc_n.get("mutating_count") or 0), 1)
+            self.assertTrue(gui_overlay.is_session_active(session_id="sess-g19-notif"))
+            gui_overlay.end_task(session_id="sess-g19-notif")
+
+            # One-shot gui_script (keep_session=False, restore_focus=True) must NOT clobber suppress_restore=True
+            sc_oneshot = json.loads(
+                mcp_server.gui_script(
+                    session_id="sess-g19-oneshot",
+                    task="单轮通知降级",
+                    keep_session=False,
+                    options={"restore_focus": True},
+                    code="return gui.system('list_notifications')",
+                )[0].text
+            )
+            self.assertTrue(sc_oneshot["ok"], sc_oneshot)
+            self.assertGreaterEqual(int(sc_oneshot.get("mutating_count") or 0), 1)
+            st_oneshot = (gui_overlay.export_session_state().get("sessions") or {}).get("sess-g19-oneshot") or {}
+            self.assertFalse(bool(st_oneshot.get("suppress_restore")), f"suppress_restore was clobbered: {st_oneshot}")
+
+            # One-shot gui_batch (restore_focus=True) with headed list_notifications preserves suppress_restore=False
+            b_oneshot = mcp_server.gui_batch(
+                task="批量通知降级",
+                session_id="sess-g19-batch",
+                restore_focus=True,
+                steps=[{"action": "list_notifications"}],
+            )
+            b_payload = json.loads(b_oneshot[0].text) if isinstance(b_oneshot, list) else b_oneshot
+            self.assertTrue(b_payload["ok"], b_payload)
+            st_batch = (gui_overlay.export_session_state().get("sessions") or {}).get("sess-g19-batch") or {}
+            self.assertFalse(bool(st_batch.get("suppress_restore")), f"batch suppress_restore clobbered: {st_batch}")
+
+            # gui_script headed list_notifications under Esc cancel returns structured USER_CANCELLED_ESC
+            gui_overlay.trigger_cancel("esc", release_inputs=False)
+            sc_esc = json.loads(
+                mcp_server.gui_script(
+                    session_id="sess-g19-esc",
+                    task="取消测试",
+                    code="return gui.system('list_notifications')",
+                )[0].text
+            )
+            self.assertFalse(sc_esc["ok"])
+            self.assertEqual(sc_esc.get("error_code"), "USER_CANCELLED_ESC")
+            gui_overlay.resume(force=True)
+
+        # 6. set_keep_awake uses one dedicated thread across callers AND cleanly shuts down/re-applies on importlib.reload(win_system)
+        tids: list[int] = []
+        callers: list[int] = []
+
+        def run_ka(enabled: bool):
+            callers.append(threading.get_ident())
+            res = win_system.set_keep_awake(enabled=enabled, keep_display=False)
+            self.assertTrue(res["ok"], res)
+            tids.append(int(res["worker_thread_id"]))
+
+        t1 = threading.Thread(target=run_ka, args=(True,))
+        t1.start()
+        t1.join(timeout=3.0)
+        old_worker_thread = win_system._KEEP_AWAKE_WORKER._thread
+        self.assertIsNotNone(old_worker_thread)
+        self.assertTrue(old_worker_thread.is_alive())
+
+        # Reload win_system while keep_awake is active: old thread MUST exit & release ES_CONTINUOUS, new worker re-applies
+        importlib.reload(win_system)
+        self.assertFalse(old_worker_thread.is_alive(), "Old keep_awake thread leaked across importlib.reload(win_system)")
+        self.assertEqual(
+            win_system._KEEP_AWAKE_WORKER._last_flags,
+            win_system.ES_CONTINUOUS | win_system.ES_SYSTEM_REQUIRED,
+        )
+
+        # Calling keep_awake(False) from another thread runs on the new worker thread and clears active flags
+        t2 = threading.Thread(target=run_ka, args=(False,))
+        t2.start()
+        t2.join(timeout=3.0)
+        self.assertIsNone(win_system._KEEP_AWAKE_WORKER._last_flags)
+        self.assertNotIn(tids[0], callers)
+        self.assertNotIn(tids[1], callers)
+
+    def test_dpi_per_monitor_v2_reload_cloaked_filter_and_hwnd_argtypes(self):
+        import ctypes
+        from ctypes import wintypes
+        import importlib
+        from unittest import mock
+
+        # 1. Verify Per-Monitor V2 DPI setup across desktop_scope, gui_assist, win_worker.ps1, and win_uia_text.ps1
+        self.assertEqual(desktop_scope.DPI_AWARENESS_MODE, "per_monitor_v2")
+        importlib.reload(desktop_scope)
+        self.assertEqual(
+            desktop_scope.DPI_AWARENESS_MODE,
+            "per_monitor_v2",
+            "importlib.reload(desktop_scope) must preserve 'per_monitor_v2' instead of misreporting 'per_monitor_v1'",
+        )
+
+        # Verify E_ACCESSDENIED queries actual mode rather than blindly reporting per_monitor_v1
+        fake_user32 = mock.MagicMock()
+        fake_user32.SetProcessDpiAwarenessContext.return_value = 0
+        with mock.patch.object(desktop_scope, "user32", fake_user32), \
+            mock.patch.object(desktop_scope, "_query_current_dpi_awareness", return_value="system_dpi"):
+            self.assertEqual(desktop_scope.enable_per_monitor_dpi_awareness(), "system_dpi")
+
+        ds_src = (SCRIPTS_DIR / "desktop_scope.py").read_text(encoding="utf-8")
+        ga_src = (SCRIPTS_DIR / "gui_assist.py").read_text(encoding="utf-8")
+        ps_src = (SCRIPTS_DIR / "win_worker.ps1").read_text(encoding="utf-8")
+        uia_ps_src = (SCRIPTS_DIR / "win_uia_text.ps1").read_text(encoding="utf-8")
+        for src in (ds_src, ga_src, ps_src, uia_ps_src):
+            self.assertIn("SetProcessDpiAwarenessContext", src)
+        self.assertLess(ds_src.index("SetProcessDpiAwarenessContext"), ds_src.index("SetProcessDPIAware"))
+        self.assertLess(ga_src.index("SetProcessDpiAwarenessContext"), ga_src.index("SetProcessDPIAware"))
+
+        # 2. Verify 64-bit HWND argtypes bound on gui_assist.user32 (without duplicate binding)
+        self.assertEqual(list(gui_assist.user32.IsWindowVisible.argtypes or []), [wintypes.HWND])
+        self.assertEqual(list(gui_assist.user32.IsIconic.argtypes or []), [wintypes.HWND])
+        self.assertEqual(list(gui_assist.user32.IsWindow.argtypes or []), [wintypes.HWND])
+        self.assertEqual(ga_src.count("user32.GetForegroundWindow.argtypes"), 1)
+
+        # 3. Verify DWMWA_CLOAKED (attr 14) filters both normalize_top_level_hwnd AND visible_top_windows directly
+        def fake_dwm_attr(hwnd, attr, ptr, _size):
+            if attr == 14:
+                val = 2 if int(hwnd) == 22222 else 0
+                ctypes.memmove(ptr, ctypes.byref(wintypes.DWORD(val)), ctypes.sizeof(wintypes.DWORD))
+                return 0
+            return 1
+
+        def fake_enum(cb, _lp):
+            cb(22222, 0)  # cloaked
+            cb(33333, 0)  # uncloaked
+            return 1
+
+        def fake_win_thread(hwnd, pid_ptr):
+            ctypes.memmove(pid_ptr, ctypes.byref(wintypes.DWORD(1000 + int(hwnd) % 100)), ctypes.sizeof(wintypes.DWORD))
+            return 1
+
+        with mock.patch.object(desktop_scope, "_dwm_get_window_attr", side_effect=fake_dwm_attr):
+            self.assertTrue(desktop_scope.is_window_cloaked(22222))
+            self.assertFalse(desktop_scope.is_window_cloaked(33333))
+
+            with mock.patch.object(desktop_scope, "enum_windows", side_effect=fake_enum), \
+                mock.patch.object(desktop_scope, "is_window_visible", return_value=True), \
+                mock.patch.object(desktop_scope, "_hwnd_rect", return_value=[0, 0, 800, 600]), \
+                mock.patch.object(desktop_scope, "get_window", return_value=0), \
+                mock.patch.object(desktop_scope, "window_thread", side_effect=fake_win_thread), \
+                mock.patch.object(desktop_scope, "_hwnd_title", side_effect=lambda h: f"Win-{h}"), \
+                mock.patch.object(desktop_scope, "_hwnd_class", return_value="Notepad"):
+                vis = desktop_scope.visible_top_windows()
+                self.assertEqual([w["hwnd"] for w in vis], [33333])
+
+            with mock.patch.object(desktop_scope, "is_window", return_value=True), \
+                mock.patch.object(desktop_scope, "is_window_visible", return_value=True), \
+                mock.patch.object(desktop_scope, "window_ancestor", return_value=22222), \
+                mock.patch.object(desktop_scope, "get_window", return_value=0), \
+                mock.patch.object(desktop_scope, "is_shell_or_transient_hwnd", return_value=False), \
+                mock.patch.object(desktop_scope, "_hwnd_rect", return_value=[0, 0, 800, 600]):
+                self.assertEqual(desktop_scope.normalize_top_level_hwnd(22222), 0)
+
+    def test_win32_fast_window_lookup_direct_and_launch_dedup(self):
+        import ctypes
+        from ctypes import wintypes
+        from unittest import mock
+
+        # 1. Direct execution tests of real desktop_scope.inspect_window_by_id()
+        def fake_wt(hwnd, pid_ptr):
+            ctypes.memmove(pid_ptr, ctypes.byref(wintypes.DWORD(4321)), ctypes.sizeof(wintypes.DWORD))
+            return 1
+
+        # 1a. Live visible top-level window
+        with mock.patch.object(desktop_scope, "is_window", return_value=True), \
+            mock.patch.object(desktop_scope, "window_ancestor", return_value=5001), \
+            mock.patch.object(desktop_scope, "is_window_visible", return_value=True), \
+            mock.patch.object(desktop_scope, "is_iconic", return_value=False), \
+            mock.patch.object(desktop_scope, "is_window_cloaked", return_value=False), \
+            mock.patch.object(desktop_scope, "window_thread", side_effect=fake_wt), \
+            mock.patch.object(desktop_scope, "_process_image_path", return_value=Path(r"C:\Windows\notepad.exe")), \
+            mock.patch.object(desktop_scope, "_hwnd_rect", return_value=[10, 20, 800, 600]), \
+            mock.patch.object(desktop_scope, "_hwnd_title", return_value="Notes.txt - Notepad"), \
+            mock.patch.object(desktop_scope, "foreground_window", return_value=5001):
+            w_live = desktop_scope.inspect_window_by_id("w-5001")
+            self.assertIsNotNone(w_live)
+            self.assertEqual(w_live["app"], "notepad")
+            self.assertEqual(w_live["bounds"], {"x": 10, "y": 20, "width": 800, "height": 600})
+            self.assertTrue(w_live["is_focused"])
+
+        # 1b. Minimized cloaked UWP ApplicationFrameHost window IS allowed and unwraps CalculatorApp.exe
+        with mock.patch.object(desktop_scope, "is_window", return_value=True), \
+            mock.patch.object(desktop_scope, "window_ancestor", return_value=5002), \
+            mock.patch.object(desktop_scope, "is_window_visible", return_value=True), \
+            mock.patch.object(desktop_scope, "is_iconic", return_value=True), \
+            mock.patch.object(desktop_scope, "is_window_cloaked", return_value=True), \
+            mock.patch.object(desktop_scope, "window_thread", side_effect=fake_wt), \
+            mock.patch.object(desktop_scope, "_uwp_child_pids", return_value=[8888]), \
+            mock.patch.object(
+                desktop_scope,
+                "_process_image_path",
+                side_effect=lambda p: Path(r"C:\Windows\System32\ApplicationFrameHost.exe") if p == 4321 else Path(r"C:\Program Files\WindowsApps\CalculatorApp.exe"),
+            ), \
+            mock.patch.object(desktop_scope, "_hwnd_rect", return_value=[-32000, -32000, 160, 28]), \
+            mock.patch.object(desktop_scope, "_hwnd_title", return_value="Calculator"), \
+            mock.patch.object(desktop_scope, "foreground_window", return_value=0):
+            w_uwp = desktop_scope.inspect_window_by_id("w-5002")
+            self.assertIsNotNone(w_uwp)
+            self.assertEqual(w_uwp["app"], "calculator")
+            self.assertTrue(w_uwp["minimized"])
+
+        # 1c. Non-minimized cloaked ghost window -> None
+        with mock.patch.object(desktop_scope, "is_window", return_value=True), \
+            mock.patch.object(desktop_scope, "window_ancestor", return_value=5003), \
+            mock.patch.object(desktop_scope, "is_window_visible", return_value=True), \
+            mock.patch.object(desktop_scope, "is_iconic", return_value=False), \
+            mock.patch.object(desktop_scope, "is_window_cloaked", return_value=True):
+            self.assertIsNone(desktop_scope.inspect_window_by_id("w-5003"))
+
+        # 1d. Non-top-level child HWND -> None
+        with mock.patch.object(desktop_scope, "is_window", return_value=True), \
+            mock.patch.object(desktop_scope, "window_ancestor", return_value=9999):
+            self.assertIsNone(desktop_scope.inspect_window_by_id("w-5004"))
+
+        # 1e. Inaccessible elevated/PPL process image -> None (falls back to agent-desktop)
+        with mock.patch.object(desktop_scope, "is_window", return_value=True), \
+            mock.patch.object(desktop_scope, "window_ancestor", return_value=5005), \
+            mock.patch.object(desktop_scope, "is_window_visible", return_value=True), \
+            mock.patch.object(desktop_scope, "is_iconic", return_value=False), \
+            mock.patch.object(desktop_scope, "is_window_cloaked", return_value=False), \
+            mock.patch.object(desktop_scope, "window_thread", side_effect=fake_wt), \
+            mock.patch.object(desktop_scope, "_process_image_path", return_value=None):
+            self.assertIsNone(desktop_scope.inspect_window_by_id("w-5005"))
+
+        fake_fast_win = {
+            "id": "w-777",
+            "hwnd": 777,
+            "title": "Notepad",
+            "app_name": "notepad.exe",
+            "app": "notepad",
+            "pid": 1234,
+            "visible": True,
+            "minimized": True,
+            "is_focused": False,
+            "bounds": {"x": -32000, "y": -32000, "width": 160, "height": 28},
+        }
+
+        # 2. _window uses fast Win32 lookup + SW_RESTORE; reports accurate minimized/auto_restored if restore fails
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(desktop_scope, "inspect_window_by_id", return_value=dict(fake_fast_win)), \
+            mock.patch.object(desktop_scope, "show_window", return_value=True) as m_sw, \
+            mock.patch.object(desktop_scope, "is_minimized", return_value=False), \
+            mock.patch.object(desktop_scope, "_hwnd_rect", return_value=[100, 120, 800, 600]), \
+            mock.patch.object(mcp_server, "_driver") as m_drv, \
+            mock.patch.object(gui_overlay, "interruptible_sleep", return_value=None):
+            w = mcp_server._window("w-777", auto_restore=True)
+            self.assertEqual(w["app"], "notepad")
+            self.assertFalse(w["minimized"])
+            self.assertTrue(w["_auto_restored"])
+            self.assertEqual(w["bounds"], {"x": 100, "y": 120, "width": 800, "height": 600})
+            m_sw.assert_called_once_with(777, 9)
+            m_drv.assert_not_called()
+
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(desktop_scope, "inspect_window_by_id", return_value=dict(fake_fast_win)), \
+            mock.patch.object(desktop_scope, "show_window", return_value=False), \
+            mock.patch.object(desktop_scope, "is_minimized", return_value=True), \
+            mock.patch.object(desktop_scope, "_hwnd_rect", return_value=[-32000, -32000, 160, 28]), \
+            mock.patch.object(mcp_server, "_driver", return_value={"ok": False}), \
+            mock.patch.object(gui_overlay, "interruptible_sleep", return_value=None):
+            w_fail = mcp_server._window("w-777", auto_restore=True)
+            self.assertTrue(w_fail["minimized"])
+            self.assertFalse(w_fail["_auto_restored"])
+
+        # 2b. Minimized READ tools under active Esc cancel fence must NOT call show_window and must return structured USER_CANCELLED_ESC
+        gui_overlay.trigger_cancel("esc", release_inputs=False)
+        try:
+            with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+                mock.patch.object(desktop_scope, "inspect_window_by_id", return_value=dict(fake_fast_win)), \
+                mock.patch.object(desktop_scope, "show_window") as m_sw_cancel:
+                sn_c = mcp_server.gui_snapshot(window_id="w-777")
+                self.assertFalse(sn_c["ok"])
+                self.assertEqual(sn_c.get("error_code"), "USER_CANCELLED_ESC")
+
+                fn_c = mcp_server.gui_find(window_id="w-777", name="OK")
+                self.assertFalse(fn_c["ok"])
+                self.assertEqual(fn_c.get("error_code"), "USER_CANCELLED_ESC")
+
+                sh_c = json.loads(mcp_server.gui_screenshot(window_id="w-777")[0].text)
+                self.assertFalse(sh_c["ok"])
+                self.assertEqual(sh_c.get("error_code"), "USER_CANCELLED_ESC")
+
+                an_c = json.loads(mcp_server.gui_annotate(window_id="w-777")[0].text)
+                self.assertFalse(an_c["ok"])
+                self.assertEqual(an_c.get("error_code"), "USER_CANCELLED_ESC")
+
+                m_sw_cancel.assert_not_called()
+        finally:
+            gui_overlay.resume(force=True)
+
+        # 3. gui_assist.resolve_window: fast Win32 hit, app mismatch returns None, and fallback when inspect returns None
+        with mock.patch.object(desktop_scope, "inspect_window_by_id", return_value=dict(fake_fast_win)), \
+            mock.patch.object(gui_assist, "run_agent_desktop") as m_rad:
+            rw = gui_assist.resolve_window("w-777", None)
+            self.assertEqual(rw["id"], "w-777")
+            self.assertIsNone(gui_assist.resolve_window("w-777", "chrome"))
+            m_rad.assert_not_called()
+
+        with mock.patch.object(desktop_scope, "inspect_window_by_id", return_value=None), \
+            mock.patch.object(gui_assist, "run_agent_desktop", return_value={"ok": True, "data": [{"id": "w-888", "visible": True}]}) as m_rad_fb:
+            rw_fb = gui_assist.resolve_window("w-888", None)
+            self.assertEqual(rw_fb["id"], "w-888")
+            m_rad_fb.assert_called_once()
+
+        # 4. launch calls _list_live_windows(app=None) once pre-launch + once per poll (never doubled)
+        calls: list[Any] = []
+
+        def fake_live(app=None):
+            calls.append(app)
+            if len(calls) >= 2:
+                return True, [{"id": "w-4242", "pid": 4242, "app": "notepad", "app_name": "notepad.exe", "title": "Untitled", "is_focused": True}], None
+            return True, [], None
+
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "_list_live_windows", side_effect=fake_live), \
+            mock.patch.object(mcp_server, "_launch_app_process", return_value=(4242, r"C:\Windows\notepad.exe", "direct_exe")), \
+            mock.patch.object(desktop_scope, "descendant_pids", return_value={4242}), \
+            mock.patch.object(mcp_server.time, "sleep", return_value=None):
+            lr = mcp_server.gui_window_action(action="launch", app="notepad", wait_ms=1000)
+            self.assertTrue(lr["ok"], lr)
+            self.assertEqual(lr["window_id"], "w-4242")
+            self.assertEqual(calls, [None, None])
+
+    def test_list_windows_app_filter_preserves_office_context_and_gui_find_wait_bugs(self):
+        from unittest import mock
+
+        # 1. gui_list_windows(app="chrome") filters `windows` while passing ALL windows to _build_global_context (Office stays visible!)
+        all_wins = [
+            {"id": "w-101", "pid": 101, "app": "chrome", "app_name": "chrome.exe", "title": "Google Chrome", "visible": True},
+            {"id": "w-202", "pid": 202, "app": "excel", "app_name": "EXCEL.EXE", "title": "Q4.xlsx - Excel", "visible": True},
+        ]
+        seen_office_targets: list[list[dict]] = []
+
+        def fake_office_overview(wins):
+            seen_office_targets.append(list(wins))
+            return {"available": True, "running": True, "excel": [{"name": "Q4.xlsx"}], "word": [], "powerpoint": []}
+
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "_list_live_windows", return_value=(True, all_wins, None)), \
+            mock.patch.object(win_office, "quick_overview", side_effect=fake_office_overview):
+            ov = mcp_server.gui_list_windows(app="chrome", include_context=True, include_cdp=False)
+        self.assertTrue(ov["ok"], ov)
+        self.assertEqual(len(ov["windows"]), 1)
+        self.assertEqual(ov["windows"][0]["app"], "chrome")
+        self.assertEqual(ov["window_count"], 2)
+        self.assertTrue(ov["channels"]["office"]["running"])
+        self.assertEqual(len(seen_office_targets[0]), 2)
+
+        # 2a. gui_find(region=..., root=..., limit=2) hydrates 20 deep refs directly from refmap.json with ZERO extra subprocesses
+        sid_rm = "sref99"
+        rm_dir = Path(os.environ["AGENT_DESKTOP_HOME"]) / "snapshots" / sid_rm
+        rm_dir.mkdir(parents=True, exist_ok=True)
+        inner_rm = {}
+        find_matches_20 = []
+        for idx in range(1, 21):
+            bx = 50 + idx * 10 if idx in (15, 18, 19) else 1500
+            inner_rm[f"@e{idx}"] = {
+                "role": "button",
+                "name": "Delete",
+                "bounds": {"x": float(bx), "y": 80.0, "width": 60.0, "height": 28.0},
+                "path": [0] * 25,  # Depth 25 Electron node!
+            }
+            find_matches_20.append({"ref_id": f"@{sid_rm}:e{idx}", "role": "button", "name": "Delete"})
+        (rm_dir / "refmap.json").write_text(json.dumps({"inner": inner_rm, "counter": 20}), encoding="utf-8")
+
+        rm_driver_calls: list[tuple] = []
+
+        def fake_find_refmap(*cmd, **_kwargs):
+            rm_driver_calls.append(cmd)
+            return {
+                "ok": True,
+                "data": {"snapshot_id": sid_rm, "matches": [dict(x) for x in find_matches_20], "count": 20},
+            }
+
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "_window", return_value={"id": "w-500", "pid": 500, "app": "antigravity"}), \
+            mock.patch.object(mcp_server, "_driver", side_effect=fake_find_refmap):
+            fr_rm = mcp_server.gui_find(
+                window_id="w-500",
+                root="@r0:e1",
+                role="button",
+                name="Delete",
+                region=[0, 0, 400, 200],
+                limit=2,
+            )
+        self.assertTrue(fr_rm["ok"], fr_rm)
+        self.assertEqual(len(rm_driver_calls), 1, f"Expected 0 extra get/snapshot spawns, got: {rm_driver_calls}")
+        self.assertNotIn("--limit", rm_driver_calls[0], "Small --limit must NOT be sent before region filtering")
+        self.assertEqual(fr_rm["data"]["snapshot_id"], sid_rm)
+        self.assertEqual(fr_rm["data"]["count"], 2)
+        self.assertEqual([m["ref_id"] for m in fr_rm["data"]["matches"]], [f"@{sid_rm}:e15", f"@{sid_rm}:e18"])
+
+        # 2b. gui_find(region=..., limit=1) when match #0 is outside region and match #1 is inside returns match #1
+        # AND unbounded fallback without refmap.json + window_id=None is strictly capped at <= 12 `get` spawns
+        get_count = {"n": 0}
+        many_unbounded = [{"ref_id": f"@nomap:e{i}", "role": "button", "name": "Item"} for i in range(1, 35)]
+
+        def fake_find_bounded_get(*cmd, **_kwargs):
+            if cmd[0] == "find":
+                self.assertNotIn("--limit", cmd)
+                return {"ok": True, "data": {"matches": [dict(x) for x in many_unbounded], "count": len(many_unbounded)}}
+            if cmd[0] == "get":
+                get_count["n"] += 1
+                # All outside except @nomap:e2 (inside on 2nd call)
+                if cmd[1] == "@nomap:e2":
+                    return {"ok": True, "data": {"value": {"x": 50, "y": 50, "width": 60, "height": 28}}}
+                return {"ok": True, "data": {"value": {"x": 1600, "y": 900, "width": 60, "height": 28}}}
+            return {"ok": False}
+
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "_driver", side_effect=fake_find_bounded_get):
+            fr_lim1 = mcp_server.gui_find(app="chrome", role="button", name="Item", region=[0, 0, 300, 200], limit=1, ocr_fallback=False)
+        self.assertTrue(fr_lim1["ok"], fr_lim1)
+        self.assertEqual(fr_lim1["data"]["count"], 1)
+        self.assertEqual(fr_lim1["data"]["matches"][0]["ref_id"], "@nomap:e2")
+        self.assertEqual(get_count["n"], 2, "Early-break should stop immediately after finding limit=1 overlapping hit")
+
+        # Also verify cap of <= 12 get spawns when 0 matches overlap among 34 unbounded refs
+        get_count_zero = {"n": 0}
+
+        def fake_find_all_outside(*cmd, **_kwargs):
+            if cmd[0] == "find":
+                return {"ok": True, "data": {"matches": [dict(x) for x in many_unbounded], "count": len(many_unbounded)}}
+            if cmd[0] == "get":
+                get_count_zero["n"] += 1
+                return {"ok": True, "data": {"value": {"x": 1600, "y": 900, "width": 60, "height": 28}}}
+            return {"ok": False}
+
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "_driver", side_effect=fake_find_all_outside):
+            fr_cap = mcp_server.gui_find(app="chrome", role="button", name="Item", region=[0, 0, 300, 200], limit=5, ocr_fallback=False)
+        self.assertTrue(fr_cap["ok"], fr_cap)
+        self.assertEqual(fr_cap["data"]["count"], 0)
+        self.assertLessEqual(get_count_zero["n"], 12)
+
+        # 2c. limit=0 (unlimited) with region forwards --limit 0 and keeps all matching refs; corrupt & path-traversal refmaps handled safely; Esc aborts get loop cleanly
+        bad_dir = Path(os.environ["AGENT_DESKTOP_HOME"]) / "snapshots" / "sbadjson"
+        bad_dir.mkdir(parents=True, exist_ok=True)
+        (bad_dir / "refmap.json").write_text("{corrupt", encoding="utf-8")
+        self.assertEqual(
+            mcp_server._hydrate_bounds_from_refmap([
+                {"ref_id": "@../escape:e1"},
+                {"ref_id": "@sbadjson:e1"},
+            ]),
+            0,
+        )
+
+        lim0_calls: list[tuple] = []
+
+        def fake_find_lim0(*cmd, **_kwargs):
+            lim0_calls.append(cmd)
+            return {
+                "ok": True,
+                "data": {"snapshot_id": sid_rm, "matches": [dict(x) for x in find_matches_20], "count": 20},
+            }
+
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "_driver", side_effect=fake_find_lim0):
+            fr_lim0 = mcp_server.gui_find(app="antigravity", role="button", name="Delete", region=[0, 0, 400, 200], limit=0, ocr_fallback=False)
+        self.assertTrue(fr_lim0["ok"], fr_lim0)
+        self.assertIn("--limit", lim0_calls[0])
+        self.assertEqual(fr_lim0["data"]["count"], 3)
+
+        gui_overlay.trigger_cancel("esc", release_inputs=False)
+        try:
+            with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+                mock.patch.object(mcp_server, "_driver", return_value={"ok": True, "data": {"matches": [{"ref_id": "@nomap:e1", "role": "button", "name": "Item"}], "count": 1}}):
+                fr_esc = mcp_server.gui_find(app="chrome", role="button", name="Item", region=[0, 0, 300, 200], ocr_fallback=False)
+            self.assertFalse(fr_esc["ok"])
+            self.assertEqual(fr_esc.get("error_code"), "USER_CANCELLED_ESC")
+        finally:
+            gui_overlay.resume(force=True)
+
+        # 3. _bounds_overlaps_region supports {left, top, right, bottom} AND _walk_snapshot_matches unwraps native_id + falls back to automation_id
+        self.assertTrue(mcp_server._bounds_overlaps_region({"left": 50, "top": 50, "right": 150, "bottom": 100}, [0, 0, 200, 200]))
+        self.assertFalse(mcp_server._bounds_overlaps_region({"left": 500, "top": 500, "right": 600, "bottom": 550}, [0, 0, 200, 200]))
+
+        fake_tree = {
+            "role": "window",
+            "name": "Editor",
+            "bounds": {"x": 0, "y": 0, "width": 1000, "height": 700},
+            "children": [
+                {
+                    "ref_id": "@nid:e1",
+                    "role": "button",
+                    "name": "Save",
+                    "native_id": {"value": "BtnSave"},
+                    "bounds": {"x": 20, "y": 20, "width": 80, "height": 30},
+                },
+                {
+                    "ref_id": "@nid:e2",
+                    "role": "button",
+                    "name": "Cancel",
+                    "native_id": {"value": None},
+                    "automation_id": "BtnCancel",
+                    "bounds": {"x": 120, "y": 20, "width": 80, "height": 30},
+                },
+            ],
+        }
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "_window", return_value={"id": "w-500", "pid": 500, "app": "notepad"}), \
+            mock.patch.object(mcp_server, "_driver", return_value={"ok": True, "data": {"snapshot_id": "nid", "tree": fake_tree}}):
+            nid_res = mcp_server.gui_find(window_id="w-500", native_id="BtnSave", exact=True, max_depth=5)
+            aid_res = mcp_server.gui_find(window_id="w-500", native_id="BtnCancel", exact=True, max_depth=5)
+        self.assertEqual(nid_res["data"]["matches"][0]["ref_id"], "@nid:e1")
+        self.assertEqual(aid_res["data"]["matches"][0]["ref_id"], "@nid:e2")
+
+        # 4. gui_wait(element_gone=True, region=...) forwards region AND sets ocr_fallback=False
+        seen_find_kwargs: list[dict] = []
+
+        def fake_gui_find_gone(**kwargs):
+            seen_find_kwargs.append(dict(kwargs))
+            return {"ok": True, "data": {"matches": [], "count": 0}}
+
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "gui_find", side_effect=fake_gui_find_gone):
+            wg = mcp_server.gui_wait(element_gone=True, window_id="w-888", name="加载中", region=[10, 20, 300, 150], timeout_ms=1000)
+        self.assertTrue(wg["ok"], wg)
+        self.assertEqual(seen_find_kwargs[0].get("ocr_fallback"), False)
+        self.assertEqual(seen_find_kwargs[0].get("region"), [10, 20, 300, 150])
+
+
+# ---------------------------------------------------------------------------
+# Group 20: v2.6.5-r2 Vision DWM Geometry, Fast/Dark OCR & Annotate Fusion
+# ---------------------------------------------------------------------------
+class TestGroup20V265VisionOcrAndAnnotate(unittest.TestCase):
+    def setUp(self):
+        self._tmp_dir = tempfile.TemporaryDirectory(prefix="wgui-g20-")
+
+    def tearDown(self):
+        _reset_gui_overlay_defaults()
+        self._tmp_dir.cleanup()
+
+    def test_ocr_lazy_pass2_shortcircuit_bmp_and_dark_mode_inversion(self):
+        from unittest import mock
+
+        # 1. Lazy Pass 2: exact Pass-1 hit short-circuits Pass 2 completely
+        img_p = Path(self._tmp_dir.name) / "sample.bmp"
+        im = Image.new("RGB", (320, 120), (25, 25, 28))
+        # Draw muted dark-mode gray bar (L=160, previously erased by L>210 binary threshold!)
+        ImageDraw.Draw(im).rectangle([40, 40, 180, 75], fill=(160, 160, 160))
+        im.save(img_p, format="BMP")
+
+        single_calls: list[tuple[str, str, bool]] = []
+
+        def fake_single(path, lang, mode="normal", pil_image=None):
+            single_calls.append((lang, mode, pil_image is not None))
+            return {
+                "ok": True,
+                "lang": lang,
+                "lines": [
+                    {
+                        "text": "Submit",
+                        "x": 40,
+                        "y": 40,
+                        "w": 80,
+                        "h": 24,
+                        "words": [{"text": "Submit", "x": 40, "y": 40, "w": 80, "h": 24}],
+                    }
+                ],
+            }
+
+        with mock.patch.object(gui_assist, "_run_win_ocr_single", side_effect=fake_single):
+            fast_hit = gui_assist.run_win_ocr(img_p, lang="en-US", pil_image=im, query="Submit")
+        self.assertTrue(fast_hit["ok"])
+        self.assertTrue(fast_hit.get("pass2_skipped_exact_hit"))
+        self.assertFalse(fast_hit.get("dual_pass"))
+        self.assertEqual(len(single_calls), 1)
+        self.assertEqual(single_calls[0], ("en-US", "normal", True))
+
+        # 2. Pass-1 miss runs Pass 2 with in-memory pil_image
+        single_calls.clear()
+        with mock.patch.object(gui_assist, "_run_win_ocr_single", side_effect=fake_single):
+            miss_res = gui_assist.run_win_ocr(img_p, lang="en-US", pil_image=im, query="MissingBtn")
+        self.assertTrue(miss_res["ok"])
+        self.assertTrue(miss_res.get("dual_pass"))
+        self.assertEqual([c[1] for c in single_calls], ["normal", "white_text"])
+        self.assertTrue(all(c[2] for c in single_calls))
+
+        # 3. Real _run_win_ocr_single(mode="white_text"): saves uncompressed .bmp, inverts dark bg -> bright,
+        #    and preserves muted gray (160,160,160) as dark crisp foreground (NOT erased to 255!)
+        captured: dict[str, Any] = {}
+
+        class FakeWorker:
+            def call(self, op, payload, timeout=20.0):
+                p = Path(payload["image_path"])
+                captured["suffix"] = p.suffix.lower()
+                with Image.open(p) as inv:
+                    captured["bg_px"] = inv.getpixel((5, 5))
+                    captured["text_px"] = inv.getpixel((min(100, inv.width - 1), min(55, inv.height - 1)))
+                return {"ok": True, "lang": payload["lang"], "lines": []}
+
+        with mock.patch.object(gui_assist, "_get_ps_worker", return_value=FakeWorker()):
+            r_inv = gui_assist._run_win_ocr_single(img_p, lang="en-US", mode="white_text", pil_image=im)
+        self.assertTrue(r_inv["ok"])
+        self.assertEqual(captured["suffix"], ".bmp")
+        self.assertGreaterEqual(captured["bg_px"], 230, f"Dark bg should invert to white: {captured}")
+        self.assertLessEqual(captured["text_px"], 80, f"Muted gray dark-mode text should invert to dark: {captured}")
+
+        # 4. Flat uniform image must not crash ImageOps.autocontrast
+        flat_im = Image.new("RGB", (100, 100), (43, 43, 43))
+        with mock.patch.object(gui_assist, "_get_ps_worker", return_value=FakeWorker()):
+            r_flat = gui_assist._run_win_ocr_single(img_p, lang="en-US", mode="inverted", pil_image=flat_im)
+        self.assertTrue(r_flat["ok"])
+
+        # 5. Blocker regression (cutoff=0): 2-tone dark-mode UI with <1% text area AND light-mode UI with <1% blue button
+        #    MUST preserve sharp foreground/background contrast (cutoff=1 previously clipped both to 0 or 255!)
+        dark2 = Image.new("RGB", (1000, 700), (30, 30, 34))
+        dd = ImageDraw.Draw(dark2)
+        dd.rectangle([0, 0, 220, 700], fill=(20, 20, 24))  # dark sidebar
+        dd.rectangle([300, 200, 360, 214], fill=(220, 220, 225))  # <0.2% bright text stroke
+        dd.rectangle([300, 260, 360, 274], fill=(150, 150, 155))  # <0.2% muted gray text stroke
+        dark2_samples: dict[str, int] = {}
+
+        class Dark2Worker:
+            def call(self, op, payload, timeout=20.0):
+                with Image.open(payload["image_path"]) as inv:
+                    dark2_samples["sidebar"] = inv.getpixel((50, 50))
+                    dark2_samples["canvas"] = inv.getpixel((600, 400))
+                    dark2_samples["bright_txt"] = inv.getpixel((330, 207))
+                    dark2_samples["muted_txt"] = inv.getpixel((330, 267))
+                return {"ok": True, "lang": payload["lang"], "lines": []}
+
+        with mock.patch.object(gui_assist, "_get_ps_worker", return_value=Dark2Worker()):
+            r_d2 = gui_assist._run_win_ocr_single(img_p, lang="en-US", mode="inverted", pil_image=dark2)
+        self.assertTrue(r_d2["ok"])
+        self.assertGreaterEqual(dark2_samples["canvas"], 220, f"Dark canvas must invert bright: {dark2_samples}")
+        self.assertLessEqual(dark2_samples["bright_txt"], 40, f"Sparse bright text must not be clipped: {dark2_samples}")
+        self.assertLessEqual(dark2_samples["muted_txt"], 120, f"Sparse muted text must preserve contrast: {dark2_samples}")
+
+        light_btn = Image.new("RGB", (1000, 700), (255, 255, 255))
+        ld = ImageDraw.Draw(light_btn)
+        ld.rectangle([0, 0, 1000, 48], fill=(240, 240, 240))  # light toolbar
+        ld.rectangle([400, 300, 500, 330], fill=(30, 100, 220))  # <0.5% blue button
+        ld.rectangle([420, 310, 480, 320], fill=(225, 235, 245))  # light text on blue button
+        light_samples: dict[str, int] = {}
+
+        class LightBtnWorker:
+            def call(self, op, payload, timeout=20.0):
+                with Image.open(payload["image_path"]) as inv:
+                    light_samples["btn_bg"] = inv.getpixel((405, 305))
+                    light_samples["btn_txt"] = inv.getpixel((450, 315))
+                return {"ok": True, "lang": payload["lang"], "lines": []}
+
+        with mock.patch.object(gui_assist, "_get_ps_worker", return_value=LightBtnWorker()):
+            r_lb = gui_assist._run_win_ocr_single(img_p, lang="en-US", mode="white_text", pil_image=light_btn)
+        self.assertTrue(r_lb["ok"])
+        self.assertGreaterEqual(
+            light_samples["btn_bg"] - light_samples["btn_txt"],
+            120,
+            f"Sparse colored button on light page must retain sharp contrast: {light_samples}",
+        )
+
+        # 6. min_exact_hits > 1 (used for index > 0): Pass 1 with only 1 exact hit MUST NOT skip Pass 2!
+        pass2_calls: list[str] = []
+
+        def fake_two_hits(_path, lang, mode="normal", pil_image=None):
+            pass2_calls.append(mode)
+            if mode == "normal":
+                return {
+                    "ok": True,
+                    "lang": lang,
+                    "lines": [{"text": "Submit", "x": 10, "y": 10, "w": 60, "h": 20, "words": [{"text": "Submit", "x": 10, "y": 10, "w": 60, "h": 20}]}],
+                }
+            return {
+                "ok": True,
+                "lang": lang,
+                "lines": [{"text": "Submit", "x": 10, "y": 80, "w": 60, "h": 20, "words": [{"text": "Submit", "x": 10, "y": 80, "w": 60, "h": 20}]}],
+            }
+
+        with mock.patch.object(gui_assist, "_run_win_ocr_single", side_effect=fake_two_hits):
+            res_idx1 = gui_assist.run_win_ocr(img_p, lang="en-US", pil_image=im, query="Submit", min_exact_hits=2)
+        self.assertTrue(res_idx1["ok"])
+        self.assertTrue(res_idx1.get("dual_pass"))
+        self.assertEqual(pass2_calls, ["normal", "white_text"])
+        self.assertEqual(len(res_idx1["lines"]), 2)
+
+        # 7. _run_win_ocr_single cleans up tmp BMP even if work.save raises partway
+        created_tmps: list[Path] = []
+        orig_save = Image.Image.save
+
+        def failing_save(self_im, fp, *a, **kw):
+            p = Path(fp)
+            if p.name.startswith("ocr_tmp_") and p.suffix.lower() == ".bmp":
+                created_tmps.append(p)
+                p.write_bytes(b"partial")
+                raise OSError("disk full simulated")
+            return orig_save(self_im, fp, *a, **kw)
+
+        with mock.patch.object(Image.Image, "save", failing_save):
+            with self.assertRaises(OSError):
+                gui_assist._run_win_ocr_single(img_p, lang="en-US", mode="inverted", pil_image=im)
+        self.assertTrue(created_tmps and all(not p.exists() for p in created_tmps))
+
+    def test_ocr_find_blank_recovery_and_english_page_lang_selection(self):
+        from unittest import mock
+
+        # 1. cmd_ocr_find recovers blank agent-desktop GPU window via _recover_blank_window_capture & maps DWM screen_bounds
+        blank_frame = Image.new("RGB", (616, 496), (43, 43, 43))
+        ImageDraw.Draw(blank_frame).rectangle([0, 0, 616, 36], fill=(10, 10, 12))
+        recovered_frame = Image.new("RGB", (600, 480), (255, 255, 255))
+        ImageDraw.Draw(recovered_frame).rectangle([50, 80, 250, 160], fill=(30, 120, 220))
+        recovered_frame.info["screen_bounds"] = [100, 50, 600, 480]
+
+        fake_win = {"id": "w-6601", "pid": 6601, "title": "Chrome", "app_name": "chrome.exe", "bounds": {"x": 92, "y": 42, "width": 616, "height": 496}}
+
+        def fake_ad_shot(cmd):
+            out_p = Path(cmd[-1])
+            blank_frame.save(out_p)
+            return {"ok": True}
+
+        def fake_ocr_rec(path, lang="zh-Hans-CN", **_kwargs):
+            self.assertEqual(Path(path).suffix.lower(), ".bmp")
+            return {
+                "ok": True,
+                "lang": lang,
+                "lines": [
+                    {
+                        "text": "Apply",
+                        "x": 50,
+                        "y": 80,
+                        "w": 100,
+                        "h": 30,
+                        "words": [{"text": "Apply", "x": 50, "y": 80, "w": 100, "h": 30}],
+                    }
+                ],
+            }
+
+        with mock.patch.object(gui_assist, "resolve_window", return_value=fake_win), \
+            mock.patch.object(gui_assist, "_fast_capture_foreground_window", return_value=None), \
+            mock.patch.object(gui_assist, "run_agent_desktop", side_effect=fake_ad_shot), \
+            mock.patch.object(gui_assist, "_recover_blank_window_capture", return_value=(recovered_frame, "win32_printwindow_dwm", False)), \
+            mock.patch.object(gui_assist, "run_win_ocr", side_effect=fake_ocr_rec):
+            res = gui_assist.invoke_inprocess(["ocr-find", "--window-id", "w-6601", "--query", "Apply", "--lang", "en-US"])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["capture_engine"], "win32_printwindow_dwm")
+        self.assertEqual(res["match_count"], 1)
+        # Screen bounds must map from DWM recovered origin (100, 50), NOT uncropped win bounds (92, 42)!
+        self.assertEqual(res["matches"][0]["screen_bounds"], [150, 130, 100, 30])
+
+        # 2. Full-page OCR with lang="both": Latin-only zh-Hans-CN output switches to en-US; Chinese stays on zh-Hans-CN
+        img_en = Path(self._tmp_dir.name) / "english_page.bmp"
+        Image.new("RGB", (400, 200), (255, 255, 255)).save(img_en, format="BMP")
+        langs_tried: list[str] = []
+
+        def fake_ocr_english_page(_path, lang="zh-Hans-CN", **_kwargs):
+            langs_tried.append(lang)
+            txt = "Welcome to the documentation page for Windows automation" if lang == "en-US" else "Welcometo thedocumentation pagefor Windowsautomation"
+            return {
+                "ok": True,
+                "lang": lang,
+                "lines": [{"text": txt, "x": 10, "y": 10, "w": 360, "h": 24, "words": [{"text": txt, "x": 10, "y": 10, "w": 360, "h": 24}]}],
+            }
+
+        with mock.patch.object(gui_assist, "run_win_ocr", side_effect=fake_ocr_english_page):
+            en_out = gui_assist.invoke_inprocess(["ocr-find", "--image", str(img_en), "--lang", "both", "--dedup-overlap"])
+        self.assertTrue(en_out["ok"], en_out)
+        self.assertEqual(langs_tried, ["zh-Hans-CN", "en-US"])
+        self.assertEqual(en_out["lang"], "en-US")
+        self.assertIn("Welcome to the documentation", en_out["matches"][0]["text"])
+
+        # Chinese page must stay on zh-Hans-CN without wasting a second en-US pass
+        langs_tried.clear()
+
+        def fake_ocr_chinese_page(_path, lang="zh-Hans-CN", **_kwargs):
+            langs_tried.append(lang)
+            return {
+                "ok": True,
+                "lang": lang,
+                "lines": [{"text": "校招投递系统首页", "x": 10, "y": 10, "w": 200, "h": 24, "words": [{"text": "校招投递系统首页", "x": 10, "y": 10, "w": 200, "h": 24}]}],
+            }
+
+        with mock.patch.object(gui_assist, "run_win_ocr", side_effect=fake_ocr_chinese_page):
+            zh_out = gui_assist.invoke_inprocess(["ocr-find", "--image", str(img_en), "--lang", "both", "--dedup-overlap"])
+        self.assertTrue(zh_out["ok"], zh_out)
+        self.assertEqual(langs_tried, ["zh-Hans-CN"])
+        self.assertEqual(zh_out["lang"], "zh-Hans-CN")
+
+        # 3. If zh-Hans-CN succeeds with 0 matches and en-US errors (uninstalled), overall ok stays True & lang is populated
+        def fake_ocr_second_missing(_path, lang="zh-Hans-CN", **_kwargs):
+            if lang == "zh-Hans-CN":
+                return {"ok": True, "lang": "zh-Hans-CN", "lines": []}
+            return {"ok": False, "error": "Language en-US not installed"}
+
+        with mock.patch.object(gui_assist, "run_win_ocr", side_effect=fake_ocr_second_missing):
+            ok_zero = gui_assist.invoke_inprocess(["ocr-find", "--image", str(img_en), "--query", "Nope", "--lang", "both"])
+        self.assertTrue(ok_zero["ok"], ok_zero)
+        self.assertEqual(ok_zero["match_count"], 0)
+        self.assertEqual(ok_zero["lang"], "zh-Hans-CN")
+
+        # 4. Query with lang="both": exact en-US match beats fuzzy zh-Hans-CN match
+        def fake_fuzzy_zh_exact_en(_path, lang="zh-Hans-CN", **_kwargs):
+            if lang == "zh-Hans-CN":
+                return {
+                    "ok": True,
+                    "lang": "zh-Hans-CN",
+                    "lines": [{"text": "Subm1t", "x": 10, "y": 10, "w": 60, "h": 20, "words": [{"text": "Subm1t", "x": 10, "y": 10, "w": 60, "h": 20}]}],
+                }
+            return {
+                "ok": True,
+                "lang": "en-US",
+                "lines": [{"text": "Submit", "x": 120, "y": 10, "w": 60, "h": 20, "words": [{"text": "Submit", "x": 120, "y": 10, "w": 60, "h": 20}]}],
+            }
+
+        with mock.patch.object(gui_assist, "run_win_ocr", side_effect=fake_fuzzy_zh_exact_en):
+            exact_win = gui_assist.invoke_inprocess(["ocr-find", "--image", str(img_en), "--query", "Submit", "--lang", "both"])
+        self.assertTrue(exact_win["ok"], exact_win)
+        self.assertEqual(exact_win["lang"], "en-US")
+        self.assertFalse(exact_win["matches"][0]["fuzzy"])
+        self.assertEqual(exact_win["matches"][0]["screen_bounds"][0], 120)
+
+        # 5. cmd_ocr_find --index 1 passes min_exact_hits=2 & mcp_server.gui_ocr_find forwards --index 1
+        seen_min_hits: list[int] = []
+
+        def fake_record_min_hits(_path, lang="zh-Hans-CN", min_exact_hits=1, **_kwargs):
+            seen_min_hits.append(min_exact_hits)
+            return {
+                "ok": True,
+                "lang": lang,
+                "lines": [
+                    {"text": "Submit", "x": 10, "y": 10, "w": 60, "h": 20, "words": [{"text": "Submit", "x": 10, "y": 10, "w": 60, "h": 20}]},
+                    {"text": "Submit", "x": 10, "y": 90, "w": 60, "h": 20, "words": [{"text": "Submit", "x": 10, "y": 90, "w": 60, "h": 20}]},
+                ],
+            }
+
+        with mock.patch.object(gui_assist, "run_win_ocr", side_effect=fake_record_min_hits):
+            idx_out = gui_assist.invoke_inprocess(["ocr-find", "--image", str(img_en), "--query", "Submit", "--index", "1", "--lang", "en-US"])
+        self.assertTrue(idx_out["ok"], idx_out)
+        self.assertEqual(seen_min_hits, [2])
+        self.assertEqual(idx_out["match_count"], 2)
+
+        seen_ocr_helper_cmds: list[tuple] = []
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "_helper", side_effect=lambda *c, **_kw: (seen_ocr_helper_cmds.append(c) or {"ok": True, "matches": []})):
+            mcp_server.gui_ocr_find(query="Submit", screen=True, index=1)
+        self.assertIn("--index", seen_ocr_helper_cmds[0])
+        self.assertEqual(seen_ocr_helper_cmds[0][list(seen_ocr_helper_cmds[0]).index("--index") + 1], "1")
+
+        # 5b. match_ocr_query deduplicates overlapping exact Pass-1/Pass-2 matches on the same word box
+        dup_exact_ocr = {
+            "ok": True,
+            "lang": "en-US",
+            "lines": [
+                {
+                    "text": "Header Submit",
+                    "x": 100,
+                    "y": 50,
+                    "w": 140,
+                    "h": 20,
+                    "words": [
+                        {"text": "Header", "x": 100, "y": 50, "w": 70, "h": 20},
+                        {"text": "Submit", "x": 180, "y": 50, "w": 60, "h": 20},
+                    ],
+                },
+                {
+                    "text": "Submit",
+                    "x": 180,
+                    "y": 50,
+                    "w": 60,
+                    "h": 20,
+                    "pass": "inverted",
+                    "words": [{"text": "Submit", "x": 180, "y": 50, "w": 60, "h": 20}],
+                },
+                {
+                    "text": "Submit",
+                    "x": 180,
+                    "y": 140,
+                    "w": 60,
+                    "h": 20,
+                    "pass": "inverted",
+                    "words": [{"text": "Submit", "x": 180, "y": 140, "w": 60, "h": 20}],
+                },
+            ],
+        }
+        dedup_hits = gui_assist.match_ocr_query(dup_exact_ocr, "Submit")
+        self.assertEqual(len(dedup_hits), 2)
+        self.assertEqual([h["pixel_box"][1] for h in dedup_hits], [50.0, 140.0])
+
+        # 5c. index=1 propagation in gui_batch (ocr_click + wait_ocr_click), _gui_wait_impl, and gui_script.ocr_click
+        two_matches = [
+            {"text": "Submit", "screen_center": [120, 60], "screen_bounds": [90, 50, 60, 20]},
+            {"text": "Submit", "screen_center": [120, 260], "screen_bounds": [90, 250, 60, 20]},
+        ]
+        seen_batch_indices: list[int] = []
+        clicked_xys: list[tuple[int, int]] = []
+
+        def fake_gui_ocr_find_idx(*, query, index=0, **_kw):
+            seen_batch_indices.append(index)
+            # Simulate lazy Pass 2: only returns 2nd match when index >= 1!
+            return {"ok": True, "matches": two_matches if index >= 1 else two_matches[:1]}
+
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "gui_ocr_find", side_effect=fake_gui_ocr_find_idx), \
+            mock.patch.object(mcp_server, "gui_mouse_click", side_effect=lambda **kw: (clicked_xys.append((kw["x"], kw["y"])) or {"ok": True})), \
+            mock.patch.object(gui_overlay, "check_cancelled", return_value=None):
+            # _gui_wait_impl with _ocr_index=1
+            w1 = mcp_server._gui_wait_impl(ocr_appear="Submit", screen=True, timeout_ms=500, _ocr_index=1)
+            self.assertTrue(w1["ok"], w1)
+            self.assertEqual(w1["screen_center"], [120, 260])
+
+            # gui_batch: ocr_click (timeout_ms=0) & wait_ocr_click (timeout_ms=500) both propagate index=1
+            b_res = mcp_server.gui_batch(
+                task="Index Propagation Test",
+                restore_focus=False,
+                steps=[
+                    {"action": "ocr_click", "query": "Submit", "screen": True, "index": 1},
+                    {"action": "wait_ocr_click", "query": "Submit", "screen": True, "index": 1, "timeout_ms": 500},
+                ],
+            )
+            b_data = json.loads(b_res[0].text)
+            self.assertTrue(b_data["ok"], b_data)
+            self.assertEqual(seen_batch_indices, [1, 1, 1])
+            self.assertEqual(clicked_xys, [(120, 260), (120, 260)])
+
+        # gui_script.GuiFacade.ocr_click propagates index=1 for both timeout_ms=0 and timeout_ms>0
+        import gui_script
+        script_ocr_indices: list[int] = []
+        script_wait_indices: list[int] = []
+        script_clicks: list[tuple[int, int]] = []
+        bindings_with_wait_impl = {
+            "ocr_find": lambda **kw: (script_ocr_indices.append(kw.get("index", 0)) or {"ok": True, "matches": two_matches if kw.get("index", 0) >= 1 else two_matches[:1]}),
+            "wait": lambda **kw: {"ok": True, "matches": two_matches[:1], "match": two_matches[0]},
+            "wait_impl": lambda **kw: (script_wait_indices.append(kw.get("_ocr_index", 0)) or {"ok": True, "matches": two_matches, "match": two_matches[1]}),
+            "mouse_click": lambda **kw: (script_clicks.append((kw["x"], kw["y"])) or {"ok": True}),
+        }
+        facade = gui_script.GuiFacade(
+            bindings=bindings_with_wait_impl,
+            session_id="test-g20",
+            deadline=time.monotonic() + 10.0,
+            timeout_s=10.0,
+            max_actions=20,
+            on_before_mutating=lambda *_a, **_kw: None,
+            on_check_cancelled=lambda: None,
+            on_sleep=lambda _s: None,
+        )
+        r_sc0 = facade.ocr_click("Submit", screen=True, index=1, timeout_ms=0)
+        r_sc1 = facade.ocr_click("Submit", screen=True, index=1, timeout_ms=500)
+        self.assertTrue(r_sc0["ok"], r_sc0)
+        self.assertTrue(r_sc1["ok"], r_sc1)
+        self.assertEqual(script_ocr_indices, [1])
+        self.assertEqual(script_wait_indices, [1])
+        self.assertEqual(script_clicks, [(120, 260), (120, 260)])
+
+        # Fallback when mock bindings omit wait_impl: still re-queries ocr_find(index=1)
+        script_ocr_indices.clear()
+        script_clicks.clear()
+        bindings_no_wait_impl = {k: v for k, v in bindings_with_wait_impl.items() if k != "wait_impl"}
+        facade2 = gui_script.GuiFacade(
+            bindings=bindings_no_wait_impl,
+            session_id="test-g20-fb",
+            deadline=time.monotonic() + 10.0,
+            timeout_s=10.0,
+            max_actions=20,
+            on_before_mutating=lambda *_a, **_kw: None,
+            on_check_cancelled=lambda: None,
+            on_sleep=lambda _s: None,
+        )
+        r_sc_fb = facade2.ocr_click("Submit", screen=True, index=1, timeout_ms=500)
+        self.assertTrue(r_sc_fb["ok"], r_sc_fb)
+        self.assertEqual(script_ocr_indices, [1])
+        self.assertEqual(script_clicks, [(120, 260)])
+
+        # 6. Capture-phase temp cleanup: screen GDI BMP save failure falls back to PNG and cleans BOTH files
+        leaked_candidates: list[Path] = []
+        orig_img_save = Image.Image.save
+
+        def fail_gdi_bmp_save(self_im, fp, *a, **kw):
+            p = Path(fp)
+            if p.name.startswith("ocr_shot_") and p.suffix.lower() == ".bmp":
+                leaked_candidates.append(p)
+                p.write_bytes(b"partial-bmp")
+                raise OSError("simulated bmp failure")
+            return orig_img_save(self_im, fp, *a, **kw)
+
+        def fake_screen_ad_fail(cmd):
+            p = Path(cmd[-1])
+            leaked_candidates.append(p)
+            p.write_bytes(b"partial-png")
+            return {"ok": False, "error": "ad failed"}
+
+        with mock.patch.object(gui_assist, "_fast_capture_screen", return_value=(Image.new("RGB", (64, 64), (255, 255, 255)), 0.0, 0.0, 64.0, 64.0, None)), \
+            mock.patch.object(Image.Image, "save", fail_gdi_bmp_save), \
+            mock.patch.object(gui_assist, "run_agent_desktop", side_effect=fake_screen_ad_fail):
+            fail_res = gui_assist.invoke_inprocess(["ocr-find", "--screen", "--query", "X"])
+        self.assertFalse(fail_res["ok"])
+        self.assertEqual(len(leaked_candidates), 2)
+        self.assertTrue(all(not p.exists() for p in leaked_candidates), f"Leaked temp files: {leaked_candidates}")
+
+    def test_annotate_horizontal_word_split_ocr_true_dedup_coverage_and_lang(self):
+        from unittest import mock
+
+        # 1. split_ocr_line_segments splits wide gaps ("确定      取消") while keeping normal phrase ("Hello World") intact
+        merged_buttons_words = [
+            {"text": "确", "x": 100, "y": 300, "w": 18, "h": 20},
+            {"text": "定", "x": 119, "y": 300, "w": 18, "h": 20},
+            {"text": "取", "x": 230, "y": 300, "w": 18, "h": 20},
+            {"text": "消", "x": 249, "y": 300, "w": 18, "h": 20},
+        ]
+        segs = gui_assist.split_ocr_line_segments(merged_buttons_words)
+        self.assertEqual(len(segs), 2)
+        self.assertEqual(gui_assist.normalize_ocr_line(segs[0])[0], "确定")
+        self.assertEqual(gui_assist.normalize_ocr_line(segs[1])[0], "取消")
+
+        phrase_words = [
+            {"text": "Hello", "x": 20, "y": 40, "w": 45, "h": 18},
+            {"text": "World", "x": 73, "y": 40, "w": 48, "h": 18},
+        ]
+        self.assertEqual(len(gui_assist.split_ocr_line_segments(phrase_words)), 1)
+
+        # 2. cmd_annotate with explicit ocr=True STILL deduplicates against UIA, splits horizontal OCR buttons,
+        #    and uses true IoU for OCR-vs-OCR dedup (preserving distinct small Pass-2 box inside wide Pass-1 box)
+        fake_win = {"id": "w-7701", "pid": 7701, "title": "HybridApp", "app_name": "hybrid.exe", "bounds": {"x": 0, "y": 0, "width": 1000, "height": 700}}
+        fake_snap_5 = {
+            "ok": True,
+            "data": {
+                "snapshot_id": "shyb1",
+                "tree": {
+                    "role": "window",
+                    "children": [
+                        {"ref_id": "@shyb1:e1", "role": "button", "name": "Save", "available_actions": ["Click"], "bounds": {"x": 20, "y": 20, "width": 80, "height": 30}},
+                        {"ref_id": "@shyb1:e2", "role": "button", "name": "Open", "available_actions": ["Click"], "bounds": {"x": 110, "y": 20, "width": 80, "height": 30}},
+                        {"ref_id": "@shyb1:e3", "role": "button", "name": "Help", "available_actions": ["Click"], "bounds": {"x": 200, "y": 20, "width": 80, "height": 30}},
+                        {"ref_id": "@shyb1:e4", "role": "button", "name": "Menu", "available_actions": ["Click"], "bounds": {"x": 290, "y": 20, "width": 80, "height": 30}},
+                    ],
+                },
+            },
+        }
+        fake_ocr_payload = {
+            "ok": True,
+            "lang": "en-US",
+            "lines": [
+                # Duplicate of UIA "Save" -> MUST be deduplicated even when ocr=True!
+                {"text": "Save", "x": 24, "y": 24, "w": 72, "h": 22, "words": [{"text": "Save", "x": 24, "y": 24, "w": 72, "h": 22}]},
+                # Two horizontally separated canvas buttons -> MUST split into T1 ("确定") & T2 ("取消")!
+                {"text": "确定 取消", "x": 100, "y": 300, "w": 167, "h": 20, "words": merged_buttons_words},
+                # Wide Pass-1 header banner + distinct smaller Pass-2 pill inside it -> true IoU < 0.50 keeps BOTH!
+                {"text": "Banner Title Area", "x": 100, "y": 420, "w": 400, "h": 40, "words": [{"text": "Banner", "x": 100, "y": 420, "w": 80, "h": 24}, {"text": "Title", "x": 188, "y": 420, "w": 60, "h": 24}, {"text": "Area", "x": 256, "y": 420, "w": 60, "h": 24}]},
+                {"text": "NEW", "x": 110, "y": 425, "w": 42, "h": 20, "pass": "inverted", "words": [{"text": "NEW", "x": 110, "y": 425, "w": 42, "h": 20}]},
+            ],
+        }
+        seen_ocr_langs: list[str] = []
+
+        def fake_ann_ocr(_path, lang="zh-Hans-CN", **_kwargs):
+            seen_ocr_langs.append(lang)
+            return dict(fake_ocr_payload, lang=lang)
+
+        out_jpg = Path(self._tmp_dir.name) / "ann_hybrid.jpg"
+        with mock.patch.object(gui_assist, "resolve_window", return_value=fake_win), \
+            mock.patch.object(gui_assist, "_fast_capture_foreground_window", return_value=(Image.new("RGB", (1000, 700), (24, 28, 34)), 0.0, 0.0, 1000.0, 700.0, None)), \
+            mock.patch.object(gui_assist, "run_agent_desktop", return_value=fake_snap_5), \
+            mock.patch.object(gui_assist, "run_win_ocr", side_effect=fake_ann_ocr):
+            # 2a. Hybrid app (4 client UIA controls covering ~1.4% < 8%) triggers auto_ocr even WITHOUT --ocr!
+            res_auto = gui_assist.invoke_inprocess(["annotate", "--window-id", "w-7701", "--out", str(out_jpg), "--lang", "en-US"])
+            self.assertTrue(res_auto["ok"], res_auto)
+            self.assertTrue(res_auto["ocr_triggered"])
+            self.assertLess(res_auto["client_uia_coverage"], 0.08)
+            self.assertEqual(seen_ocr_langs[-1], "en-US")
+
+            # 2b. Explicit --ocr STILL deduplicates UIA "Save", splits "确定" & "取消", and keeps "NEW" inside wider banner
+            res_ocr = gui_assist.invoke_inprocess(["annotate", "--window-id", "w-7701", "--ocr", "--out", str(out_jpg), "--lang", "en-US"])
+            self.assertTrue(res_ocr["ok"], res_ocr)
+            ocr_texts = [e["text"] for e in res_ocr["ocr_elements"]]
+            self.assertNotIn("Save", ocr_texts, f"UIA Save should be deduped even with ocr=True: {ocr_texts}")
+            self.assertIn("确定", ocr_texts)
+            self.assertIn("取消", ocr_texts)
+            self.assertIn("NEW", ocr_texts, f"Small distinct Pass-2 box inside wider Pass-1 line should survive true-IoU dedup: {ocr_texts}")
+            ok_elem = next(e for e in res_ocr["ocr_elements"] if e["text"] == "确定")
+            cancel_elem = next(e for e in res_ocr["ocr_elements"] if e["text"] == "取消")
+            self.assertLess(ok_elem["screen_center"][0], 150)
+            self.assertGreater(cancel_elem["screen_center"][0], 220)
+
+            # 2c. --lang both on Latin-dominant OCR output automatically upgrades from zh-Hans-CN to en-US
+            seen_ocr_langs.clear()
+            latin_payload = {
+                "ok": True,
+                "lines": [
+                    {
+                        "text": "Settings Preferences Configuration Panel",
+                        "x": 100,
+                        "y": 300,
+                        "w": 360,
+                        "h": 24,
+                        "words": [
+                            {"text": "Settings", "x": 100, "y": 300, "w": 70, "h": 24},
+                            {"text": "Preferences", "x": 176, "y": 300, "w": 95, "h": 24},
+                            {"text": "Configuration", "x": 277, "y": 300, "w": 110, "h": 24},
+                            {"text": "Panel", "x": 393, "y": 300, "w": 55, "h": 24},
+                        ],
+                    }
+                ],
+            }
+            with mock.patch.object(
+                gui_assist,
+                "run_win_ocr",
+                side_effect=lambda _p, lang="zh-Hans-CN", **_kw: (seen_ocr_langs.append(lang) or dict(latin_payload, lang=lang)),
+            ):
+                res_both = gui_assist.invoke_inprocess(["annotate", "--window-id", "w-7701", "--ocr", "--out", str(out_jpg), "--lang", "both"])
+            self.assertTrue(res_both["ok"], res_both)
+            self.assertEqual(seen_ocr_langs, ["zh-Hans-CN", "en-US"])
+            self.assertEqual(res_both["ocr_lang"], "en-US")
+
+        # 2d. UIA-rich window (>8 client controls, even if small area < 8%) MUST NOT trigger auto_ocr
+        rich_children = [
+            {
+                "ref_id": f"@srich:e{i}",
+                "role": "button",
+                "name": f"Tool{i}",
+                "available_actions": ["Click"],
+                "bounds": {"x": 10 + i * 44, "y": 20, "width": 36, "height": 28},
+            }
+            for i in range(1, 11)
+        ]
+        rich_snap = {"ok": True, "data": {"snapshot_id": "srich", "tree": {"role": "window", "children": rich_children}}}
+        with mock.patch.object(gui_assist, "resolve_window", return_value=fake_win), \
+            mock.patch.object(gui_assist, "_fast_capture_foreground_window", return_value=(Image.new("RGB", (1000, 700), (240, 240, 240)), 0.0, 0.0, 1000.0, 700.0, None)), \
+            mock.patch.object(gui_assist, "run_agent_desktop", return_value=rich_snap), \
+            mock.patch.object(gui_assist, "run_win_ocr", side_effect=AssertionError("auto_ocr must not trigger for >8 client UIA controls")):
+            res_rich = gui_assist.invoke_inprocess(["annotate", "--window-id", "w-7701", "--out", str(out_jpg)])
+        self.assertTrue(res_rich["ok"], res_rich)
+        self.assertFalse(res_rich["ocr_triggered"])
+        self.assertEqual(res_rich["client_uia_count"], 10)
+
+        # 3. mcp_server.gui_annotate exposes and forwards `lang`, appended at end to preserve positional compat
+        import inspect
+        ann_params = list(inspect.signature(mcp_server.gui_annotate).parameters.keys())
+        self.assertEqual(ann_params[-1], "lang", f"lang must stay last for positional compat: {ann_params}")
+        self.assertEqual(ann_params[:3], ["window_id", "ocr", "grid"])
+
+        seen_helper_cmds: list[tuple] = []
+
+        def fake_helper(*cmd, **_kwargs):
+            seen_helper_cmds.append(cmd)
+            return {"ok": False, "error": "mock_stop"}
+
+        with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
+            mock.patch.object(mcp_server, "_window", return_value=fake_win), \
+            mock.patch.object(mcp_server, "_helper", side_effect=fake_helper):
+            mcp_server.gui_annotate(window_id="w-7701", lang="en-US")
+        self.assertIn("--lang", seen_helper_cmds[0])
+        l_idx = list(seen_helper_cmds[0]).index("--lang")
+        self.assertEqual(seen_helper_cmds[0][l_idx + 1], "en-US")
+
+        # 4. cmd_annotate and cmd_screenshot adopt recovered DWM screen_bounds when agent-desktop returned blank GPU frame
+        blank_gpu = Image.new("RGB", (816, 616), (43, 43, 43))
+        rec_dwm = Image.new("RGB", (800, 600), (245, 245, 245))
+        ImageDraw.Draw(rec_dwm).rectangle([40, 40, 300, 120], fill=(30, 110, 210))
+        rec_dwm.info["screen_bounds"] = [108, 50, 800, 600]
+        rec_win = {"id": "w-7702", "pid": 7702, "title": "Chrome", "app_name": "chrome.exe", "bounds": {"x": 100, "y": 42, "width": 816, "height": 616}}
+        shot_out = Path(self._tmp_dir.name) / "shot_rec.jpg"
+
+        def fake_ad_shot_or_snap(cmd):
+            if cmd and cmd[0] == "screenshot":
+                blank_gpu.save(Path(cmd[-1]))
+                return {"ok": True}
+            return {"ok": True, "data": {"snapshot_id": "srec", "tree": {"role": "window", "children": []}}}
+
+        with mock.patch.object(gui_assist, "resolve_window", return_value=rec_win), \
+            mock.patch.object(gui_assist, "_fast_capture_foreground_window", return_value=None), \
+            mock.patch.object(gui_assist, "run_agent_desktop", side_effect=fake_ad_shot_or_snap), \
+            mock.patch.object(gui_assist, "_recover_blank_window_capture", return_value=(rec_dwm, "win32_printwindow_dwm", False)):
+            sc_res = gui_assist.invoke_inprocess(["screenshot", "--window-id", "w-7702", "--out", str(shot_out)])
+        self.assertTrue(sc_res["ok"], sc_res)
+        self.assertEqual(sc_res["capture_engine"], "win32_printwindow_dwm")
+        self.assertEqual(sc_res["screen_bounds"], [108, 50, 800, 600])
+
+        ann_rec_out = Path(self._tmp_dir.name) / "ann_rec.jpg"
+        with mock.patch.object(gui_assist, "resolve_window", return_value=rec_win), \
+            mock.patch.object(gui_assist, "_fast_capture_foreground_window", return_value=None), \
+            mock.patch.object(gui_assist, "run_agent_desktop", side_effect=fake_ad_shot_or_snap), \
+            mock.patch.object(gui_assist, "_recover_blank_window_capture", return_value=(rec_dwm, "win32_printwindow_dwm", False)), \
+            mock.patch.object(
+                gui_assist,
+                "run_win_ocr",
+                return_value={"ok": True, "lang": "en-US", "lines": [{"text": "Go", "x": 50, "y": 50, "w": 40, "h": 20, "words": [{"text": "Go", "x": 50, "y": 50, "w": 40, "h": 20}]}]},
+            ):
+            an_res = gui_assist.invoke_inprocess(["annotate", "--window-id", "w-7702", "--out", str(ann_rec_out), "--lang", "en-US"])
+        self.assertTrue(an_res["ok"], an_res)
+        self.assertEqual(an_res["capture_engine"], "win32_printwindow_dwm")
+        # OCR box (50, 50) + DWM origin (108, 50) => [158, 100, 40, 20], NOT uncropped (100, 42)!
+        self.assertEqual(an_res["ocr_elements"][0]["screen_bounds"], [158, 100, 40, 20])
+
+    def test_dwm_visible_rect_printwindow_crop_and_blank_frame_fixes(self):
+        import ctypes
+        from ctypes import wintypes
+        from unittest import mock
+
+        # 1. desktop_scope.hwnd_visible_rect uses DWMWA_EXTENDED_FRAME_BOUNDS (attr 9)
+        def fake_dwm_ext(hwnd, attr, ptr, _size):
+            if attr == 9:
+                rc = wintypes.RECT(108, 50, 908, 650)
+                ctypes.memmove(ptr, ctypes.byref(rc), ctypes.sizeof(rc))
+                return 0
+            return 1
+
+        with mock.patch.object(desktop_scope, "_dwm_get_window_attr", side_effect=fake_dwm_ext):
+            self.assertEqual(desktop_scope.hwnd_visible_rect(12345), [108, 50, 800, 600])
+
+        # 1b. vision_tools.capture_window_pil samples DWM bounds BEFORE PrintWindow, trims DWM borders,
+        #     and handles negative-coordinate secondary monitors cleanly
+        call_order: list[str] = []
+
+        def fake_get_window_rect(_hwnd, ptr):
+            call_order.append("GetWindowRect")
+            rc = wintypes.RECT(100, 50, 916, 666)  # 816x616 with 8px L/R and 16px bottom shadow
+            ctypes.memmove(ptr, ctypes.byref(rc), ctypes.sizeof(rc))
+            return 1
+
+        def fake_dwm_ext_ordered(hwnd, attr, ptr, size):
+            call_order.append("DwmGetWindowAttribute")
+            return fake_dwm_ext(hwnd, attr, ptr, size)
+
+        def fake_print_window(_hwnd, _hdc, _flags):
+            call_order.append("PrintWindow")
+            return 1
+
+        def fake_get_dibits(_hdc, _hbmp, _start, lines, buf, _bmi, _usage):
+            ctypes.memset(buf, 0x7F, ctypes.sizeof(buf))
+            return lines
+
+        with mock.patch.object(vision_tools.user32, "GetWindowRect", side_effect=fake_get_window_rect), \
+            mock.patch.object(vision_tools.user32, "GetDC", return_value=11), \
+            mock.patch.object(vision_tools.user32, "ReleaseDC", return_value=1), \
+            mock.patch.object(vision_tools.user32, "PrintWindow", side_effect=fake_print_window), \
+            mock.patch.object(vision_tools.gdi32, "CreateCompatibleDC", return_value=22), \
+            mock.patch.object(vision_tools.gdi32, "CreateCompatibleBitmap", return_value=33), \
+            mock.patch.object(vision_tools.gdi32, "SelectObject", return_value=44), \
+            mock.patch.object(vision_tools.gdi32, "GetDIBits", side_effect=fake_get_dibits), \
+            mock.patch.object(vision_tools.gdi32, "DeleteObject", return_value=1), \
+            mock.patch.object(vision_tools.gdi32, "DeleteDC", return_value=1), \
+            mock.patch.object(vision_tools, "_dwm_get_window_attr", side_effect=fake_dwm_ext_ordered):
+            im_cropped = vision_tools.capture_window_pil(12345, crop_dwm=True)
+            self.assertEqual(im_cropped.size, (800, 600))
+            self.assertEqual(im_cropped.info.get("screen_bounds"), [108, 50, 800, 600])
+            self.assertEqual(call_order[:3], ["GetWindowRect", "DwmGetWindowAttribute", "PrintWindow"])
+
+            im_raw = vision_tools.capture_window_pil(12345, crop_dwm=False)
+            self.assertEqual(im_raw.size, (816, 616))
+            self.assertEqual(im_raw.info.get("screen_bounds"), [100, 50, 816, 616])
+
+        # Negative-coordinate secondary monitor (left of primary): [-1928, -8, 8, 1088] -> DWM [-1920, 0, 0, 1080]
+        def fake_neg_win_rect(_hwnd, ptr):
+            rc = wintypes.RECT(-1928, -8, 8, 1088)
+            ctypes.memmove(ptr, ctypes.byref(rc), ctypes.sizeof(rc))
+            return 1
+
+        def fake_neg_dwm(_hwnd, attr, ptr, _size):
+            if attr == 9:
+                rc = wintypes.RECT(-1920, 0, 0, 1080)
+                ctypes.memmove(ptr, ctypes.byref(rc), ctypes.sizeof(rc))
+                return 0
+            return 1
+
+        with mock.patch.object(vision_tools.user32, "GetWindowRect", side_effect=fake_neg_win_rect), \
+            mock.patch.object(vision_tools.user32, "GetDC", return_value=11), \
+            mock.patch.object(vision_tools.user32, "ReleaseDC", return_value=1), \
+            mock.patch.object(vision_tools.user32, "PrintWindow", return_value=1), \
+            mock.patch.object(vision_tools.gdi32, "CreateCompatibleDC", return_value=22), \
+            mock.patch.object(vision_tools.gdi32, "CreateCompatibleBitmap", return_value=33), \
+            mock.patch.object(vision_tools.gdi32, "SelectObject", return_value=44), \
+            mock.patch.object(vision_tools.gdi32, "GetDIBits", side_effect=fake_get_dibits), \
+            mock.patch.object(vision_tools.gdi32, "DeleteObject", return_value=1), \
+            mock.patch.object(vision_tools.gdi32, "DeleteDC", return_value=1), \
+            mock.patch.object(vision_tools, "_dwm_get_window_attr", side_effect=fake_neg_dwm):
+            im_neg = vision_tools.capture_window_pil(12345, crop_dwm=True)
+            self.assertEqual(im_neg.size, (1920, 1080))
+            self.assertEqual(im_neg.info.get("screen_bounds"), [-1920, 0, 1920, 1080])
+
+        # 2. vision_tools.is_blank_window_frame catches unpainted GPU frame WITH a 24px DPI-scaled right scrollbar!
+        gpu_blank_sb = Image.new("RGB", (1000, 700), (32, 32, 32))
+        d = ImageDraw.Draw(gpu_blank_sb)
+        d.rectangle([0, 0, 1000, 48], fill=(15, 15, 18))  # painted titlebar
+        d.rectangle([976, 48, 1000, 700], fill=(110, 110, 115))  # 24px DPI-scaled scrollbar
+        self.assertTrue(vision_tools.is_blank_window_frame(gpu_blank_sb))
+
+        # 3. _fast_capture_foreground_window uses hwnd_visible_rect (DWM), skips blank check on cropped region & naturally blank Notepad
+        solid_white = Image.new("RGB", (800, 600), (255, 255, 255))
+        solid_crop = Image.new("RGB", (300, 200), (255, 255, 255))
+        chrome_win = {"id": "w-8100", "pid": 8100, "app": "chrome", "app_name": "chrome.exe", "bounds": {"x": 100, "y": 50, "width": 816, "height": 608}}
+        notepad_win = {"id": "w-8101", "pid": 8101, "app": "notepad", "app_name": "notepad.exe", "bounds": {"x": 100, "y": 50, "width": 816, "height": 608}}
+
+        with mock.patch.object(gui_assist.user32, "IsWindowVisible", return_value=1), \
+            mock.patch.object(gui_assist.user32, "IsIconic", return_value=0), \
+            mock.patch.object(gui_assist.user32, "GetForegroundWindow", side_effect=[8100, 8101, 8100]), \
+            mock.patch.object(desktop_scope, "hwnd_visible_rect", return_value=[108, 50, 800, 600]), \
+            mock.patch.object(vision_tools, "virtual_desktop_bounds", return_value=(0, 0, 2560, 1600)), \
+            mock.patch.object(vision_tools, "capture_region_pil", side_effect=[solid_crop, solid_white, solid_white]):
+            # 3a. Cropped solid region on Chrome is NOT rejected as blank
+            crop_res = gui_assist._fast_capture_foreground_window(chrome_win, "200,150,300,200")
+            self.assertIsNotNone(crop_res)
+            self.assertEqual(crop_res[1:5], (200.0, 150.0, 300.0, 200.0))
+
+            # 3b. Blank foreground Notepad IS accepted (no spurious fallback!) with DWM visible bounds [108, 50, 800, 600]
+            np_res = gui_assist._fast_capture_foreground_window(notepad_win, None)
+            self.assertIsNotNone(np_res)
+            self.assertEqual(np_res[1:5], (108.0, 50.0, 800.0, 600.0))
+
+            # 3c. Uncropped solid blank Chrome GPU frame STILL returns None to trigger PrintWindow recovery
+            ch_res = gui_assist._fast_capture_foreground_window(chrome_win, None)
+            self.assertIsNone(ch_res)
+
+        # 4. _recover_blank_window_capture skips naturally blank Notepad & attaches DWM screen_bounds on foreground GDI fallback
+        with mock.patch.object(vision_tools, "capture_window_pil", side_effect=AssertionError("Notepad must skip recovery")):
+            out_np, eng_np, warn_np = gui_assist._recover_blank_window_capture(solid_white, notepad_win)
+        self.assertEqual((eng_np, warn_np), ("agent_desktop", False))
+
+        painted_fg = Image.new("RGB", (800, 600), (255, 255, 255))
+        ImageDraw.Draw(painted_fg).rectangle([100, 120, 500, 400], fill=(20, 90, 200))
+        with mock.patch.object(vision_tools, "capture_window_pil", side_effect=RuntimeError("pw failed")), \
+            mock.patch.object(gui_assist.user32, "GetForegroundWindow", return_value=8100), \
+            mock.patch.object(desktop_scope, "hwnd_visible_rect", return_value=[108, 50, 800, 600]), \
+            mock.patch.object(vision_tools, "capture_region_pil", return_value=painted_fg):
+            out_fg, eng_fg, warn_fg = gui_assist._recover_blank_window_capture(solid_white, chrome_win)
+        self.assertEqual((eng_fg, warn_fg), ("win32_gdi_foreground_fallback", False))
+        self.assertEqual(out_fg.info.get("screen_bounds"), [108, 50, 800, 600])
+
+
+# ---------------------------------------------------------------------------
+# Group 21: v2.6.5-r3 Office COM Hardening (Excel/Word/PPT & Elevated Fallback)
+# ---------------------------------------------------------------------------
+class TestGroup21V265OfficeComHardening(unittest.TestCase):
+    def setUp(self):
+        self._tmp_dir = tempfile.TemporaryDirectory(prefix="wgui-g21-")
+
+    def tearDown(self):
+        self._tmp_dir.cleanup()
+
+    def _run_ps_harness(self, ps_body: str) -> dict[str, Any]:
+        worker_ps1 = str(SCRIPTS_DIR / "win_worker.ps1")
+        script_path = Path(self._tmp_dir.name) / "harness.ps1"
+        full_ps = (
+            "$ErrorActionPreference = 'Stop'\n"
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
+            f". '{worker_ps1}' -OfficeOnly\n"
+            + ps_body
+        )
+        script_path.write_text(full_ps, encoding="utf-8-sig")
+        proc = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(script_path),
+            ],
+            capture_output=True,
+            timeout=25,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        stdout = proc.stdout.decode("utf-8", errors="replace").strip()
+        stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+        self.assertEqual(proc.returncode, 0, f"PS harness failed (rc={proc.returncode}):\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}")
+        return json.loads(stdout.splitlines()[-1])
+
+    def test_office_r3_param_validation_schema_and_facade_forwarding(self):
+        import inspect
+        from unittest import mock
+
+        # 1. gui_office keeps compact 13-parameter signature
+        office_params = inspect.signature(mcp_server.gui_office).parameters
+        self.assertEqual(len(office_params), 13, f"Expected compact 13-param gui_office, got {list(office_params)}")
+
+        # 2. New Excel/Word/PPT read options validate & normalize cleanly
+        act, ex_c = win_office.validate_office_request(
+            "excel_read",
+            {"options": {"value_mode": "FORMATTED", "start_row": 201, "visible_only": True, "max_rows": 50}},
+        )
+        self.assertEqual(act, "excel_read")
+        self.assertEqual(ex_c["value_mode"], "formatted")
+        self.assertEqual(ex_c["start_row"], 201)
+        self.assertIs(ex_c["visible_only"], True)
+
+        _, wd_c = win_office.validate_office_request("word_read", {"options": {"start_paragraph": 42, "max_paragraphs": 25}})
+        self.assertEqual(wd_c["start_paragraph"], 42)
+
+        _, pp_c = win_office.validate_office_request("ppt_read", {"options": {"start_slide": 61, "max_slides": 30}})
+        self.assertEqual(pp_c["start_slide"], 61)
+        self.assertEqual(pp_c["max_slides"], 30)
+
+        # 3. Invalid new option values rejected cleanly with INVALID_PARAMS
+        for bad_act, bad_params in (
+            ("excel_read", {"options": {"value_mode": "invalid"}}),
+            ("excel_read", {"options": {"start_row": 0}}),
+            ("excel_read", {"options": {"start_row": True}}),
+            ("excel_read", {"options": {"visible_only": "yes"}}),
+            ("word_read", {"options": {"start_paragraph": 0}}),
+            ("word_read", {"options": {"start_paragraph": False}}),
+            ("ppt_read", {"options": {"start_slide": 0}}),
+            ("ppt_read", {"options": {"max_slides": 201}}),
+        ):
+            r = win_office.execute(bad_act, bad_params)
+            self.assertFalse(r["ok"], f"Expected INVALID_PARAMS for {bad_act} {bad_params}")
+            self.assertEqual(r["error_code"], "INVALID_PARAMS")
+
+        # 4. OfficeFacade forwards new read options cleanly
+        seen_facade_calls: list[dict[str, Any]] = []
+
+        def fake_office_tool(**kw):
+            seen_facade_calls.append(dict(kw))
+            return {"ok": True}
+
+        facade = gui_script.GuiFacade(
+            bindings={"office": fake_office_tool},
+            session_id="test-g21",
+            deadline=time.monotonic() + 10.0,
+            timeout_s=10.0,
+            max_actions=10,
+            on_before_mutating=lambda *_a, **_kw: None,
+            on_check_cancelled=lambda: None,
+            on_sleep=lambda _s: None,
+        )
+        facade.office.excel_read(value_mode="raw", start_row=101, visible_only=True)
+        facade.office.word_read(start_paragraph=51)
+        facade.office.ppt_read(start_slide=11, max_slides=15)
+        # Passing options={...} without overriding keyword args MUST NOT be clobbered by defaults!
+        facade.office.excel_read(options={"value_mode": "formatted", "start_row": 50, "visible_only": True})
+        facade.office.word_read(options={"start_paragraph": 77})
+        facade.office.ppt_read(options={"start_slide": 5, "max_slides": 12})
+        self.assertEqual(seen_facade_calls[0]["options"]["value_mode"], "raw")
+        self.assertEqual(seen_facade_calls[0]["options"]["start_row"], 101)
+        self.assertIs(seen_facade_calls[0]["options"]["visible_only"], True)
+        self.assertEqual(seen_facade_calls[1]["options"]["start_paragraph"], 51)
+        self.assertEqual(seen_facade_calls[2]["options"]["start_slide"], 11)
+        self.assertEqual(seen_facade_calls[2]["options"]["max_slides"], 15)
+        self.assertEqual(seen_facade_calls[3]["options"]["value_mode"], "formatted")
+        self.assertEqual(seen_facade_calls[3]["options"]["start_row"], 50)
+        self.assertIs(seen_facade_calls[3]["options"]["visible_only"], True)
+        self.assertEqual(seen_facade_calls[4]["options"]["start_paragraph"], 77)
+        self.assertEqual(seen_facade_calls[5]["options"]["start_slide"], 5)
+        self.assertEqual(seen_facade_calls[5]["options"]["max_slides"], 12)
+
+    def test_office_r3_elevated_fallback_when_main_worker_not_started(self):
+        from unittest import mock
+
+        # 1. OFFICE_NOT_RUNNING falls back to elevated worker EVEN WHEN ps_worker.status()["alive"] is False!
+        with mock.patch.object(desktop_scope, "is_elevated", return_value=True), \
+            mock.patch.object(ps_worker, "status", return_value={"alive": False}), \
+            mock.patch.object(ps_worker, "call_office", return_value={"ok": False, "error_code": "OFFICE_NOT_RUNNING"}), \
+            mock.patch.object(ps_worker, "call", return_value={"ok": True, "workbook": "Admin.xlsx", "values": [[1]]}) as m_elev:
+            res = win_office.execute("excel_read", {})
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["workbook"], "Admin.xlsx")
+        self.assertEqual(res["integrity_note"], "attached_elevated_office")
+        m_elev.assert_called_once()
+
+        # 2. OFFICE_DOC_NOT_FOUND also falls back to elevated (including returning OFFICE_PROTECTED_VIEW)
+        with mock.patch.object(desktop_scope, "is_elevated", return_value=True), \
+            mock.patch.object(ps_worker, "status", return_value={"alive": False}), \
+            mock.patch.object(ps_worker, "call_office", return_value={"ok": False, "error_code": "OFFICE_DOC_NOT_FOUND"}), \
+            mock.patch.object(ps_worker, "call", return_value={"ok": False, "protected_view": True, "error_code": "OFFICE_PROTECTED_VIEW"}):
+            res_pv = win_office.execute("word_read", {"name": "AdminProtected"})
+        self.assertEqual(res_pv["error_code"], "OFFICE_PROTECTED_VIEW")
+        self.assertEqual(res_pv["integrity_note"], "attached_elevated_office")
+
+        # 2b. OFFICE_NO_DOCUMENT (e.g. Medium Excel on Start screen, Admin Excel has open doc) also falls back to elevated
+        with mock.patch.object(desktop_scope, "is_elevated", return_value=True), \
+            mock.patch.object(ps_worker, "status", return_value={"alive": False}), \
+            mock.patch.object(ps_worker, "call_office", return_value={"ok": False, "error_code": "OFFICE_NO_DOCUMENT"}), \
+            mock.patch.object(ps_worker, "call", return_value={"ok": True, "workbook": "AdminOpen.xlsx", "values": [[7]]}) as m_nd:
+            res_nd = win_office.execute("excel_read", {})
+        self.assertTrue(res_nd["ok"])
+        self.assertEqual(res_nd["workbook"], "AdminOpen.xlsx")
+        self.assertEqual(res_nd["integrity_note"], "attached_elevated_office")
+        m_nd.assert_called_once()
+
+        # 3. status with running=False falls back & deduplicates protected_view
+        med_st = {
+            "ok": True, "available": True, "running": False, "excel": [], "word": [], "powerpoint": [],
+            "protected_view": [{"app": "excel", "caption": "DL.xlsx", "source": "DL.xlsx"}],
+        }
+        elev_st = {
+            "ok": True, "available": True, "running": True,
+            "excel": [{"name": "Admin.xlsx", "full_path": r"C:\Admin.xlsx"}], "word": [], "powerpoint": [],
+            "protected_view": [{"app": "excel", "caption": "DL.xlsx", "source": "DL.xlsx"}],
+        }
+        with mock.patch.object(desktop_scope, "is_elevated", return_value=True), \
+            mock.patch.object(ps_worker, "status", return_value={"alive": False}), \
+            mock.patch.object(ps_worker, "call_office", return_value=med_st), \
+            mock.patch.object(ps_worker, "call", return_value=elev_st):
+            st_out = win_office.execute("status", {})
+        self.assertTrue(st_out["running"])
+        self.assertEqual(len(st_out["excel"]), 1)
+        self.assertEqual(len(st_out["protected_view"]), 1)
+
+        # 4. excel_list with count=0 falls back to elevated even when main worker cold
+        with mock.patch.object(desktop_scope, "is_elevated", return_value=True), \
+            mock.patch.object(ps_worker, "status", return_value={"alive": False}), \
+            mock.patch.object(ps_worker, "call_office", return_value={"ok": True, "count": 0, "workbooks": [], "protected_view": []}), \
+            mock.patch.object(ps_worker, "call", return_value={"ok": True, "count": 1, "workbooks": [{"name": "AdminBook.xlsx"}], "protected_view": []}):
+            lst_out = win_office.execute("excel_list", {})
+        self.assertEqual(lst_out["count"], 1)
+        self.assertEqual(lst_out["integrity_note"], "attached_elevated_office")
+
+        # 5. file_path calls do NOT invoke elevated fallback
+        with mock.patch.object(desktop_scope, "is_elevated", return_value=True), \
+            mock.patch.object(ps_worker, "call_office", return_value={"ok": False, "error_code": "OFFICE_NOT_RUNNING"}), \
+            mock.patch.object(ps_worker, "call", side_effect=AssertionError("Must not fallback when file_path set")):
+            res_fp = win_office.execute("excel_read", {"file_path": "missing.xlsx"})
+        self.assertEqual(res_fp["error_code"], "OFFICE_NOT_RUNNING")
+
+    def test_office_r3_ps_excel_preslice_cverr_dates_pagination_and_visible_only(self):
+        ps_body = r"""
+# 1. Convert-ExcelCellVal: CVErr Int32 vs real Double vs DateTime vs Decimal
+$cv = [ordered]@{
+    na       = Convert-ExcelCellVal ([int]-2146826246)
+    div0     = Convert-ExcelCellVal ([int]-2146826281)
+    ref      = Convert-ExcelCellVal ([int]-2146826265)
+    value    = Convert-ExcelCellVal ([int]-2146826273)
+    name     = Convert-ExcelCellVal ([int]-2146826259)
+    num      = Convert-ExcelCellVal ([int]-2146826252)
+    null_err = Convert-ExcelCellVal ([int]-2146826288)
+    spill    = Convert-ExcelCellVal ([int]-2146826243)
+    calc     = Convert-ExcelCellVal ([int]-2146826238)
+    real_dbl = Convert-ExcelCellVal ([double]-2146826246)
+    date_mid = Convert-ExcelCellVal ([DateTime]::new(2025, 1, 1, 0, 0, 0))
+    date_ts  = Convert-ExcelCellVal ([DateTime]::new(2025, 1, 1, 14, 30, 5))
+    dec_val  = Convert-ExcelCellVal ([decimal]123.45)
+}
+
+# 2. Mock 1,048,576-row x 50-col UsedRange: reading full UsedRange.Value2/Value MUST throw OOM!
+$script:SliceCalls = New-Object System.Collections.Generic.List[string]
+function New-MockSlice([int]$r0, [int]$c0, [int]$rc, [int]$cc, [bool]$f2Fail = $false) {
+    $obj = [PSCustomObject]@{ Row = $r0; Column = $c0; _rc = $rc; _cc = $cc; _f2Fail = $f2Fail }
+    $obj | Add-Member -MemberType ScriptMethod -Name Address -Value {
+        param($a=$false, $b=$false)
+        $c1 = [char](64 + $this.Column); $c2 = [char](64 + $this.Column + $this._cc - 1)
+        return "${c1}$($this.Row):${c2}$($this.Row + $this._rc - 1)"
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name Value -Value {
+        param($arg = 10)
+        $m = New-Object 'object[,]' $this._rc, $this._cc
+        for ($r = 0; $r -lt $this._rc; $r++) {
+            for ($c = 0; $c -lt $this._cc; $c++) {
+                if ($c -eq 0) { $m[$r, $c] = "R$($this.Row + $r)" }
+                elseif ($c -eq 1) { $m[$r, $c] = [DateTime]::new(2025, 6, 1, 0, 0, 0) }
+                else { $m[$r, $c] = [int]-2146826246 }
+            }
+        }
+        return ,$m
+    }
+    $obj | Add-Member -MemberType ScriptProperty -Name Value2 -Value {
+        $m = New-Object 'object[,]' $this._rc, $this._cc
+        for ($r = 0; $r -lt $this._rc; $r++) {
+            for ($c = 0; $c -lt $this._cc; $c++) {
+                if ($c -eq 0) { $m[$r, $c] = "R$($this.Row + $r)" }
+                elseif ($c -eq 1) { $m[$r, $c] = [double]45809 }
+                else { $m[$r, $c] = [int]-2146826281 }
+            }
+        }
+        return ,$m
+    }
+    $obj | Add-Member -MemberType ScriptProperty -Name Formula2 -Value {
+        if ($this._f2Fail) { throw "Formula2 unsupported" }
+        $m = New-Object 'object[,]' $this._rc, $this._cc
+        for ($r = 0; $r -lt $this._rc; $r++) {
+            for ($c = 0; $c -lt $this._cc; $c++) { $m[$r, $c] = "=UNIQUE(A1:A5)" }
+        }
+        return ,$m
+    }
+    $obj | Add-Member -MemberType ScriptProperty -Name Formula -Value {
+        $m = New-Object 'object[,]' $this._rc, $this._cc
+        for ($r = 0; $r -lt $this._rc; $r++) {
+            for ($c = 0; $c -lt $this._cc; $c++) { $m[$r, $c] = "=SUM(A1:A5)" }
+        }
+        return ,$m
+    }
+    $cellsObj = [PSCustomObject]@{ _parent = $obj }
+    $cellsObj | Add-Member -MemberType ScriptMethod -Name Item -Value {
+        param($ri, $ci)
+        return [PSCustomObject]@{ Text = "FMT_R$($this._parent.Row + $ri - 1)C$($this._parent.Column + $ci - 1)" }
+    }
+    $obj | Add-Member -MemberType NoteProperty -Name Cells -Value $cellsObj
+    return $obj
+}
+
+$script:MockF2Fail = $false
+$giantUsed = [PSCustomObject]@{
+    Row     = 1
+    Column  = 1
+    Rows    = [PSCustomObject]@{ Count = 1048576 }
+    Columns = [PSCustomObject]@{ Count = 50 }
+    Areas   = [PSCustomObject]@{ Count = 1 }
+}
+$giantUsed | Add-Member -MemberType ScriptProperty -Name Value2 -Value { throw "OOM_FULL_RANGE_READ" }
+$giantUsed | Add-Member -MemberType ScriptMethod -Name Value -Value { param($a=10) throw "OOM_FULL_RANGE_READ" }
+$giantUsed | Add-Member -MemberType ScriptMethod -Name Address -Value { param($a=$false,$b=$false) return "A1:AX1048576" }
+$giantCells = [PSCustomObject]@{}
+$giantCells | Add-Member -MemberType ScriptMethod -Name Item -Value {
+    param($ri, $ci)
+    $anchor = [PSCustomObject]@{ _r = [int]$ri; _c = [int]$ci }
+    $anchor | Add-Member -MemberType ScriptMethod -Name Resize -Value {
+        param($rc, $cc)
+        $script:SliceCalls.Add("$($this._r),$($this._c),${rc}x${cc}")
+        return New-MockSlice $this._r $this._c $rc $cc $script:MockF2Fail
+    }
+    return $anchor
+}
+$giantUsed | Add-Member -MemberType NoteProperty -Name Cells -Value $giantCells
+
+# Realistic cell-visibility mock helper: a cell is visible IFF BOTH its row AND its column are not hidden!
+$script:HiddenRows = @{}
+$script:HiddenCols = @{}
+$script:ForceManyAreas = $false
+
+function New-VisRange([int]$r0, [int]$c0, [int]$rc, [int]$cc, [string]$addr) {
+    $rowsObj = [PSCustomObject]@{ Count = $rc; _r0 = $r0 }
+    $rowsObj | Add-Member -MemberType ScriptMethod -Name Item -Value {
+        param($idx)
+        return [PSCustomObject]@{ Hidden = [bool]$script:HiddenRows.ContainsKey($this._r0 + [int]$idx - 1) }
+    }
+    $colsObj = [PSCustomObject]@{ Count = $cc; _c0 = $c0 }
+    $colsObj | Add-Member -MemberType ScriptMethod -Name Item -Value {
+        param($idx)
+        return [PSCustomObject]@{ Hidden = [bool]$script:HiddenCols.ContainsKey($this._c0 + [int]$idx - 1) }
+    }
+    $obj = [PSCustomObject]@{ Row = $r0; Column = $c0; Rows = $rowsObj; Columns = $colsObj; Areas = [PSCustomObject]@{ Count = 1 }; _addr = $addr }
+    $obj | Add-Member -MemberType ScriptMethod -Name Address -Value { param($a=$false,$b=$false) return $this._addr }
+    $obj | Add-Member -MemberType ScriptMethod -Name Resize -Value { param($nr,$nc) throw "MUST_NOT_CALL_SPECIALCELLS_ON_1ROW" }
+    return $obj
+}
+
+$visUsed = New-VisRange 1 1 4 3 "A1:C4"
+$oneRowHidden = New-VisRange 5 1 1 1 "A5"
+$manyAreasRng = New-VisRange 1 1 5000 2 "A1:B5000"
+
+$mockSh = [PSCustomObject]@{ Name = "BigData"; UsedRange = $giantUsed }
+$mockSh | Add-Member -MemberType ScriptMethod -Name Range -Value {
+    param($addr)
+    if ($addr -eq "A1:C4") { return $visUsed }
+    if ($addr -eq "A5") { return $oneRowHidden }
+    if ($addr -eq "A1:B5000") { return $manyAreasRng }
+    return $giantUsed
+}
+$shCells = [PSCustomObject]@{}
+$shCells | Add-Member -MemberType ScriptMethod -Name Item -Value {
+    param($ri, $ci)
+    $anchor = [PSCustomObject]@{ _r = [int]$ri; _c = [int]$ci }
+    $anchor | Add-Member -MemberType ScriptMethod -Name Resize -Value {
+        param($rc, $cc)
+        $sl = [PSCustomObject]@{ Row = $this._r; Column = $this._c; _rc = [int]$rc; _cc = [int]$cc }
+        $sl | Add-Member -MemberType ScriptMethod -Name SpecialCells -Value {
+            param($t)
+            if ($script:ForceManyAreas -and $this._cc -eq 1) {
+                $areas = New-Object System.Collections.Generic.List[object]
+                for ($k = 1; $k -le 2005; $k++) {
+                    $areas.Add([PSCustomObject]@{ Row = ($k * 2 - 1); Rows = [PSCustomObject]@{ Count = 1 } })
+                }
+                return [PSCustomObject]@{ Areas = $areas.ToArray() }
+            }
+            if ($this._cc -eq 1) {
+                # Single-column probe along Column=$($this.Column): throws if probe col is hidden or no visible rows!
+                if ($script:HiddenCols.ContainsKey($this.Column)) { throw "COM 0x800A03EC No cells were found (probe col hidden)" }
+                $areas = New-Object System.Collections.Generic.List[object]
+                $runStart = 0; $runCnt = 0
+                for ($dr = 0; $dr -lt $this._rc; $dr++) {
+                    $rr = $this.Row + $dr
+                    if (-not $script:HiddenRows.ContainsKey($rr)) {
+                        if ($runStart -eq 0) { $runStart = $rr; $runCnt = 1 } else { $runCnt++ }
+                    } else {
+                        if ($runStart -gt 0) { $areas.Add([PSCustomObject]@{ Row = $runStart; Rows = [PSCustomObject]@{ Count = $runCnt } }); $runStart = 0; $runCnt = 0 }
+                    }
+                }
+                if ($runStart -gt 0) { $areas.Add([PSCustomObject]@{ Row = $runStart; Rows = [PSCustomObject]@{ Count = $runCnt } }) }
+                if ($areas.Count -eq 0) { throw "COM 0x800A03EC No cells were found" }
+                return [PSCustomObject]@{ Areas = $areas.ToArray() }
+            }
+            if ($this._rc -eq 1) {
+                # Single-row probe along Row=$($this.Row): throws if probe row is hidden or no visible cols!
+                if ($script:HiddenRows.ContainsKey($this.Row)) { throw "COM 0x800A03EC No cells were found (probe row hidden)" }
+                $areas = New-Object System.Collections.Generic.List[object]
+                $runStart = 0; $runCnt = 0
+                for ($dc = 0; $dc -lt $this._cc; $dc++) {
+                    $cc2 = $this.Column + $dc
+                    if (-not $script:HiddenCols.ContainsKey($cc2)) {
+                        if ($runStart -eq 0) { $runStart = $cc2; $runCnt = 1 } else { $runCnt++ }
+                    } else {
+                        if ($runStart -gt 0) { $areas.Add([PSCustomObject]@{ Column = $runStart; Columns = [PSCustomObject]@{ Count = $runCnt } }); $runStart = 0; $runCnt = 0 }
+                    }
+                }
+                if ($runStart -gt 0) { $areas.Add([PSCustomObject]@{ Column = $runStart; Columns = [PSCustomObject]@{ Count = $runCnt } }) }
+                if ($areas.Count -eq 0) { throw "COM 0x800A03EC No cells were found" }
+                return [PSCustomObject]@{ Areas = $areas.ToArray() }
+            }
+            throw "Unexpected SpecialCells shape"
+        }
+        $sl | Add-Member -MemberType ScriptMethod -Name Value -Value {
+            param($a=10)
+            if ($this._rc -eq 1 -and $this._cc -eq 1) { return "CELL_R$($this.Row)C$($this.Column)" }
+            $m = New-Object 'object[,]' $this._rc, $this._cc
+            for ($r = 0; $r -lt $this._rc; $r++) {
+                for ($c = 0; $c -lt $this._cc; $c++) { $m[$r, $c] = "CELL_R$($this.Row + $r)C$($this.Column + $c)" }
+            }
+            return ,$m
+        }
+        $sl | Add-Member -MemberType ScriptProperty -Name Formula2 -Value {
+            if ($this._rc -eq 1 -and $this._cc -eq 1) { return "=F_R$($this.Row)C$($this.Column)" }
+            $m = New-Object 'object[,]' $this._rc, $this._cc
+            for ($r = 0; $r -lt $this._rc; $r++) {
+                for ($c = 0; $c -lt $this._cc; $c++) { $m[$r, $c] = "=F_R$($this.Row + $r)C$($this.Column + $c)" }
+            }
+            return ,$m
+        }
+        return $sl
+    }
+    return $anchor
+}
+$mockSh | Add-Member -MemberType NoteProperty -Name Cells -Value $shCells
+
+$mockWb = [PSCustomObject]@{ Name = "Huge.xlsx"; FullName = "C:\Huge.xlsx"; Saved = $true; ActiveSheet = $mockSh; Worksheets = @($mockSh) }
+function Acquire-ExcelWorkbook($p, [bool]$ReadOnlyOpen) {
+    return [ordered]@{ ok = $true; app = $null; wb = $mockWb; launched_app = $false; opened_doc = $false; is_wps = $false }
+}
+function Cleanup-OfficeSession($ctx, [bool]$KeepOpen) {}
+
+$rTyped = Handle-Excel "excel_read" @{ start_row = 500; max_rows = 2; max_cols = 3; value_mode = "typed"; include_formulas = $true }
+$script:MockF2Fail = $true
+$rRaw   = Handle-Excel "excel_read" @{ start_row = 1048576; max_rows = 5; max_cols = 3; value_mode = "raw"; include_formulas = $true }
+$rFmt   = Handle-Excel "excel_read" @{ start_row = 1; max_rows = 2; max_cols = 2; value_mode = "formatted" }
+$rPast  = Handle-Excel "excel_read" @{ start_row = 1048577; max_rows = 5; max_cols = 3 }
+
+# Case A: Row 2 & Col 2 hidden
+$script:HiddenRows = @{ 2 = $true }; $script:HiddenCols = @{ 2 = $true }
+$rVis = Handle-Excel "excel_read" @{ range = "A1:C4"; visible_only = $true }
+
+# Case B (Blocker #1): Row 1 hidden AND Col 1 hidden -> MUST still read Rows 2..4 x Cols B..C + pagination + formulas!
+$script:HiddenRows = @{ 1 = $true }; $script:HiddenCols = @{ 1 = $true }
+$rVisR1C1 = Handle-Excel "excel_read" @{ range = "A1:C4"; visible_only = $true }
+$rVisPage = Handle-Excel "excel_read" @{ range = "A1:C4"; visible_only = $true; start_row = 2; max_rows = 1; include_formulas = $true }
+
+# Case C (Blocker #1): Only Row 1 hidden
+$script:HiddenRows = @{ 1 = $true }; $script:HiddenCols = @{}
+$rVisR1 = Handle-Excel "excel_read" @{ range = "A1:C4"; visible_only = $true }
+
+# Case D: All columns hidden -> MUST return rows=0 and NO next_start_row (Major #2)!
+$script:HiddenRows = @{}; $script:HiddenCols = @{ 1 = $true; 2 = $true; 3 = $true }
+$rVisAllColHid = Handle-Excel "excel_read" @{ range = "A1:C4"; visible_only = $true }
+
+# Case E (Major #2): >2000 areas cap reached at end of cap -> truncated=true, area_cap_reached=true, NO infinite next_start_row!
+$script:HiddenRows = @{}; $script:HiddenCols = @{}; $script:ForceManyAreas = $true
+$rVisCapEnd = Handle-Excel "excel_read" @{ range = "A1:B5000"; visible_only = $true; start_row = 2000; max_rows = 5 }
+$rVisCapPast = Handle-Excel "excel_read" @{ range = "A1:B5000"; visible_only = $true; start_row = 2001; max_rows = 5 }
+$script:ForceManyAreas = $false
+
+# Case F: Single-row hidden range (must NOT call SpecialCells)
+$script:HiddenRows = @{ 5 = $true }; $script:HiddenCols = @{}
+$rVis1 = Handle-Excel "excel_read" @{ range = "A5"; visible_only = $true }
+
+$out = [ordered]@{
+    cv            = $cv
+    slice_calls   = $script:SliceCalls.ToArray()
+    typed         = $rTyped
+    raw           = $rRaw
+    fmt           = $rFmt
+    past          = $rPast
+    vis           = $rVis
+    vis_r1c1      = $rVisR1C1
+    vis_page      = $rVisPage
+    vis_r1        = $rVisR1
+    vis_allcolhid = $rVisAllColHid
+    vis_cap_end   = $rVisCapEnd
+    vis_cap_past  = $rVisCapPast
+    vis1          = $rVis1
+}
+Write-Output ($out | ConvertTo-Json -Depth 12 -Compress)
+"""
+        data = self._run_ps_harness(ps_body)
+        cv = data["cv"]
+        self.assertEqual(cv["na"], "#N/A")
+        self.assertEqual(cv["div0"], "#DIV/0!")
+        self.assertEqual(cv["ref"], "#REF!")
+        self.assertEqual(cv["value"], "#VALUE!")
+        self.assertEqual(cv["name"], "#NAME?")
+        self.assertEqual(cv["num"], "#NUM!")
+        self.assertEqual(cv["null_err"], "#NULL!")
+        self.assertEqual(cv["spill"], "#SPILL!")
+        self.assertEqual(cv["calc"], "#CALC!")
+        self.assertEqual(cv["real_dbl"], -2146826246)
+        self.assertEqual(cv["date_mid"], "2025-01-01")
+        self.assertEqual(cv["date_ts"], "2025-01-01 14:30:05")
+        self.assertEqual(cv["dec_val"], 123.45)
+
+        # Pre-slicing verified on 1,048,576-row UsedRange
+        self.assertEqual(data["slice_calls"], ["500,1,2x3", "1048576,1,1x3", "1,1,2x2"])
+        rt = data["typed"]
+        self.assertTrue(rt["ok"])
+        self.assertEqual(rt["address"], "A500:C501")
+        self.assertEqual(rt["source_address"], "A1:AX1048576")
+        self.assertEqual(rt["next_start_row"], 502)
+        self.assertEqual(rt["total_rows"], 1048576)
+        self.assertEqual(rt["values"][0], ["R500", "2025-06-01", "#N/A"])
+        self.assertEqual(rt["formulas"][0][0], "=UNIQUE(A1:A5)")
+
+        rr = data["raw"]
+        self.assertEqual(rr["values"][0], ["R1048576", 45809, "#DIV/0!"])
+        self.assertEqual(rr["formulas"][0][0], "=SUM(A1:A5)")  # Formula2 fallback to Formula
+        self.assertNotIn("next_start_row", rr)  # reached final row, only cols truncated
+        self.assertTrue(rr["truncated"])
+
+        rf = data["fmt"]
+        self.assertEqual(rf["values"], [["FMT_R1C1", "FMT_R1C2"], ["FMT_R2C1", "FMT_R2C2"]])
+
+        self.assertEqual(data["past"]["rows"], 0)
+        self.assertEqual(data["past"]["values"], [])
+
+        rv = data["vis"]
+        self.assertTrue(rv["ok"])
+        self.assertEqual(rv["row_numbers"], [1, 3, 4])
+        self.assertEqual(rv["total_visible_rows"], 3)
+        self.assertEqual(rv["values"], [["CELL_R1C1", "CELL_R1C3"], ["CELL_R3C1", "CELL_R3C3"], ["CELL_R4C1", "CELL_R4C3"]])
+
+        # Blocker #1 regressions: hidden Row 1 + hidden Col 1, hidden Row 1 only, plus visible_only pagination + formulas
+        rv_rc = data["vis_r1c1"]
+        self.assertEqual(rv_rc["row_numbers"], [2, 3, 4])
+        self.assertEqual(rv_rc["values"], [["CELL_R2C2", "CELL_R2C3"], ["CELL_R3C2", "CELL_R3C3"], ["CELL_R4C2", "CELL_R4C3"]])
+        self.assertNotIn("next_start_row", rv_rc)
+
+        rv_pg = data["vis_page"]
+        self.assertEqual(rv_pg["row_numbers"], [3])
+        self.assertEqual(rv_pg["values"], [["CELL_R3C2", "CELL_R3C3"]])
+        self.assertEqual(rv_pg["formulas"], [["=F_R3C2", "=F_R3C3"]])
+        self.assertEqual(rv_pg["next_start_row"], 3)
+
+        rv_r1 = data["vis_r1"]
+        self.assertEqual(rv_r1["row_numbers"], [2, 3, 4])
+        self.assertEqual(rv_r1["cols"], 3)
+
+        # Major #2 regressions: all cols hidden & >2000 area cap NEVER emit looping next_start_row!
+        rv_ach = data["vis_allcolhid"]
+        self.assertEqual(rv_ach["rows"], 0)
+        self.assertEqual(rv_ach["values"], [])
+        self.assertNotIn("next_start_row", rv_ach)
+
+        rv_ce = data["vis_cap_end"]
+        self.assertTrue(rv_ce["truncated"])
+        self.assertTrue(rv_ce.get("area_cap_reached"))
+        self.assertNotIn("next_start_row", rv_ce)
+
+        rv_cp = data["vis_cap_past"]
+        self.assertEqual(rv_cp["rows"], 0)
+        self.assertTrue(rv_cp["truncated"])
+        self.assertNotIn("next_start_row", rv_cp)
+
+        rv1 = data["vis1"]
+        self.assertTrue(rv1["ok"])
+        self.assertEqual(rv1["rows"], 0)
+        self.assertEqual(rv1["total_visible_rows"], 0)
+        self.assertNotIn("next_start_row", rv1)
+
+    def test_office_r3_ps_exact_path_protected_view_word_merged_and_ppt_blindspots(self):
+        dir_a = Path(self._tmp_dir.name) / "dirA"
+        dir_b = Path(self._tmp_dir.name) / "dirB"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        (dir_a / "report.docx").write_text("A", encoding="utf-8")
+        (dir_b / "report.docx").write_text("B", encoding="utf-8")
+        (dir_a / "report.xlsx").write_text("A", encoding="utf-8")
+        (dir_b / "report.xlsx").write_text("B", encoding="utf-8")
+        (dir_a / "deck.pptx").write_text("A", encoding="utf-8")
+        (dir_b / "deck.pptx").write_text("B", encoding="utf-8")
+
+        ps_body = f"""
+$pathA_wd = '{str(dir_a / "report.docx")}'
+$pathB_wd = '{str(dir_b / "report.docx")}'
+$pathA_ex = '{str(dir_a / "report.xlsx")}'
+$pathB_ex = '{str(dir_b / "report.xlsx")}'
+$pathA_pp = '{str(dir_a / "deck.pptx")}'
+$pathB_pp = '{str(dir_b / "deck.pptx")}'
+
+# --- 1. Exact full-path match + Protected View coexistence (Word & PPT & Excel) ---
+function Get-AvailableOfficeProgId([string[]]$ProgIds) {{ return [ordered]@{{ prog_id = $ProgIds[0]; is_wps = $false }} }}
+
+$pvWin = [PSCustomObject]@{{ Caption = "Download.xlsx - Protected View"; SourceName = "Download.xlsx"; SourcePath = "C:\\Downloads" }}
+$pvColl = [PSCustomObject]@{{ Count = 1; _item = $pvWin }}
+$pvColl | Add-Member -MemberType ScriptMethod -Name Item -Value {{ param($i) return $this._item }}
+
+$wdOpened = New-Object System.Collections.Generic.List[string]
+$docA = [PSCustomObject]@{{ Name = "report.docx"; FullName = $pathA_wd }}
+$wdDocs = New-Object System.Collections.ArrayList
+[void]$wdDocs.Add($docA)
+$wdDocs | Add-Member -MemberType ScriptMethod -Name Open -Value {{
+    param($p, $ro1=$false, $ro2=$true)
+    $wdOpened.Add([string]$p)
+    return [PSCustomObject]@{{ Name = "report.docx"; FullName = [string]$p }}
+}}
+$mockWdApp = [PSCustomObject]@{{ Documents = $wdDocs; ProtectedViewWindows = $pvColl; ActiveDocument = $docA }}
+
+$ppOpened = New-Object System.Collections.Generic.List[string]
+$presA = [PSCustomObject]@{{ Name = "deck.pptx"; FullName = $pathA_pp }}
+$ppPres = New-Object System.Collections.ArrayList
+[void]$ppPres.Add($presA)
+$ppPres | Add-Member -MemberType ScriptMethod -Name Open -Value {{
+    param($p, $ro=-1, $u=0, $w=0)
+    $ppOpened.Add([string]$p)
+    return [PSCustomObject]@{{ Name = "deck.pptx"; FullName = [string]$p }}
+}}
+$mockPpApp = [PSCustomObject]@{{ Presentations = $ppPres; ProtectedViewWindows = $pvColl; ActivePresentation = $presA }}
+
+$wbNormal = [PSCustomObject]@{{ Name = "Book1.xlsx"; FullName = "C:\\Work\\Book1.xlsx" }}
+$wbDirA = [PSCustomObject]@{{ Name = "report.xlsx"; FullName = $pathA_ex }}
+$exWbs = New-Object System.Collections.ArrayList
+[void]$exWbs.Add($wbNormal)
+[void]$exWbs.Add($wbDirA)
+$exWbs | Add-Member -MemberType ScriptMethod -Name Open -Value {{ param($p,$u=0,$ro=$true) throw "MUST_NOT_OPEN_SAME_NAME_IN_EXISTING_INSTANCE" }}
+$mockExApp = [PSCustomObject]@{{ Workbooks = $exWbs; ProtectedViewWindows = $pvColl; ActiveWorkbook = $wbNormal }}
+
+$script:IsolatedLaunched = 0
+$script:IsolatedOpened = New-Object System.Collections.Generic.List[string]
+$script:IsolatedQuitCount = 0
+$script:FailIsolatedOpen = $false
+function New-OfficeComApp([string]$ProgId) {{
+    $script:IsolatedLaunched++
+    $isoWbs = New-Object System.Collections.ArrayList
+    Add-Member -InputObject $isoWbs -MemberType ScriptMethod -Name Open -Value {{
+        param($p, $u=0, $ro=$true)
+        if ($script:FailIsolatedOpen) {{ throw "Corrupt file simulated" }}
+        $script:IsolatedOpened.Add([string]$p)
+        return [PSCustomObject]@{{ Name = "report.xlsx"; FullName = [string]$p }}
+    }}
+    $isoApp = [PSCustomObject]@{{ Visible = $false; DisplayAlerts = $false; Workbooks = $isoWbs; ProtectedViewWindows = [PSCustomObject]@{{ Count = 0 }} }}
+    $isoApp | Add-Member -MemberType ScriptMethod -Name Quit -Value {{ $script:IsolatedQuitCount++ }}
+    return $isoApp
+}}
+
+function Get-ActiveOfficeApp([string[]]$ProgIds) {{
+    if ($ProgIds[0] -eq "Word.Application") {{ return [ordered]@{{ app = $mockWdApp; prog_id = "Word.Application"; is_wps = $false }} }}
+    if ($ProgIds[0] -eq "PowerPoint.Application") {{ return [ordered]@{{ app = $mockPpApp; prog_id = "PowerPoint.Application"; is_wps = $false }} }}
+    return [ordered]@{{ app = $mockExApp; prog_id = "Excel.Application"; is_wps = $false }}
+}}
+
+$acqWdB = Acquire-WordDocument @{{ file_path = $pathB_wd }} $true
+$acqPpB = Acquire-PptPresentation @{{ file_path = $pathB_pp }} $true
+$acqExB = Acquire-ExcelWorkbook @{{ file_path = $pathB_ex }} $true
+$acqExPv = Acquire-ExcelWorkbook @{{ workbook = "Download" }} $true
+# Verify .Open() failure after New-OfficeComApp cleanly calls Quit() even with visible=$true!
+$script:FailIsolatedOpen = $true
+$openFailCaught = $false
+try {{ $null = Acquire-ExcelWorkbook @{{ file_path = $pathB_ex; visible = $true }} $true }} catch {{ $openFailCaught = $true }}
+$script:FailIsolatedOpen = $false
+
+# Verify missing file_path returns FILE_NOT_FOUND BEFORE launching Office COM (0 extra New-OfficeComApp calls!)
+$beforeMissingLaunch = $script:IsolatedLaunched
+$missingRes = Acquire-ExcelWorkbook @{{ file_path = "C:\\NoSuchFolder_wgui_g21\\missing.xlsx" }} $true
+$missingLaunches = $script:IsolatedLaunched - $beforeMissingLaunch
+
+# Verify Normalize-OfficeFullPath keeps bare unsaved names unexpanded and handles UNC paths cleanly
+$normBare = Normalize-OfficeFullPath "Book1"
+$normUnc  = Normalize-OfficeFullPath "\\\\server\\share\\dir\\..\\report.xlsx"
+
+# Verify Acquire-WordDocument open-failure calls Quit([ref]$noSave) (NOT bare positional 0 which fails on real Word PIA!)
+$script:WdQuitRefUsed = $false
+$script:WdQuitBadArg = $false
+$script:ForceWordCold = $true
+function Get-ActiveOfficeApp([string[]]$ProgIds) {{
+    if ($script:ForceWordCold -and $ProgIds[0] -eq "Word.Application") {{ return $null }}
+    if ($ProgIds[0] -eq "Word.Application") {{ return [ordered]@{{ app = $mockWdApp; prog_id = "Word.Application"; is_wps = $false }} }}
+    if ($ProgIds[0] -eq "PowerPoint.Application") {{ return [ordered]@{{ app = $mockPpApp; prog_id = "PowerPoint.Application"; is_wps = $false }} }}
+    return [ordered]@{{ app = $mockExApp; prog_id = "Excel.Application"; is_wps = $false }}
+}}
+function New-OfficeComApp([string]$ProgId) {{
+    $wdFailDocs = New-Object System.Collections.ArrayList
+    Add-Member -InputObject $wdFailDocs -MemberType ScriptMethod -Name Open -Value {{ param($p,$a=$false,$b=$true) throw "Corrupt docx simulated" }}
+    $wdFailApp = [PSCustomObject]@{{ Visible = $false; DisplayAlerts = 0; Documents = $wdFailDocs; ProtectedViewWindows = [PSCustomObject]@{{ Count = 0 }} }}
+    Add-Member -InputObject $wdFailApp -MemberType ScriptMethod -Name Quit -Value {{
+        param($saveChanges = $null)
+        if ($saveChanges -is [System.Management.Automation.PSReference]) {{ $script:WdQuitRefUsed = $true }}
+        elseif ($null -ne $saveChanges) {{ $script:WdQuitBadArg = $true; throw "NonRefArgumentToRefParameterMsg" }}
+    }}
+    return $wdFailApp
+}}
+$wdFailCaught = $false
+try {{ $null = Acquire-WordDocument @{{ file_path = $pathB_wd; visible = $true }} $true }} catch {{ $wdFailCaught = $true }}
+$script:ForceWordCold = $false
+
+# --- 2. Word: foreach (no .Item($i)!), start_paragraph, outline_level, merged-cell Range.Cells ---
+function New-MockPara([string]$t, [int]$ol, [bool]$inTbl = $false) {{
+    $rng = [PSCustomObject]@{{ Text = $t; _inTbl = $inTbl }}
+    $rng | Add-Member -MemberType ScriptMethod -Name Information -Value {{ param($code) return $this._inTbl }}
+    return [PSCustomObject]@{{ Range = $rng; Style = [PSCustomObject]@{{ NameLocal = "Style_$ol" }}; OutlineLevel = $ol }}
+}}
+$parasList = New-Object System.Collections.ArrayList
+[void]$parasList.Add((New-MockPara "Heading One`r" 1 $false))
+[void]$parasList.Add((New-MockPara "Body Para 2`r" 10 $false))
+[void]$parasList.Add((New-MockPara "Body Para 3`r" 10 $false))
+[void]$parasList.Add((New-MockPara "InTableCell`r" 10 $true))
+# Poison .Item($i) so we prove foreach is used instead of O(N^2) Paragraphs.Item($i)!
+$parasList | Add-Member -MemberType ScriptMethod -Name Item -Value {{ param($idx) throw "FORBIDDEN_O_N2_ITEM_ACCESS" }}
+
+$tblCells = @(
+    [PSCustomObject]@{{ RowIndex = 1; ColumnIndex = 1; NestingLevel = 1; Range = [PSCustomObject]@{{ Text = "H1`r`a" }} }},
+    [PSCustomObject]@{{ RowIndex = 1; ColumnIndex = 2; NestingLevel = 1; Range = [PSCustomObject]@{{ Text = "H2`r`a" }} }},
+    [PSCustomObject]@{{ RowIndex = 1; ColumnIndex = 3; NestingLevel = 1; Range = [PSCustomObject]@{{ Text = "H3`r`a" }} }},
+    [PSCustomObject]@{{ RowIndex = 2; ColumnIndex = 1; NestingLevel = 1; Range = [PSCustomObject]@{{ Text = "Vert`r`a" }} }},
+    [PSCustomObject]@{{ RowIndex = 2; ColumnIndex = 2; NestingLevel = 1; Range = [PSCustomObject]@{{ Text = "B2`r`a" }} }},
+    [PSCustomObject]@{{ RowIndex = 2; ColumnIndex = 3; NestingLevel = 1; Range = [PSCustomObject]@{{ Text = "C2`r`a" }} }},
+    [PSCustomObject]@{{ RowIndex = 3; ColumnIndex = 2; NestingLevel = 1; Range = [PSCustomObject]@{{ Text = "Horiz`r`a" }} }},
+    [PSCustomObject]@{{ RowIndex = 1; ColumnIndex = 1; NestingLevel = 2; Range = [PSCustomObject]@{{ Text = "NestedIgnored`r`a" }} }}
+)
+$mergedTbl = [PSCustomObject]@{{ Uniform = $false; NestingLevel = 1; Range = [PSCustomObject]@{{ Cells = $tblCells }} }}
+$mergedTbl | Add-Member -MemberType ScriptProperty -Name Rows -Value {{ throw "COM 5991 vertically merged cells" }}
+$mergedTbl | Add-Member -MemberType ScriptProperty -Name Columns -Value {{ throw "COM 5992 mixed cell widths" }}
+
+$mockWordDoc = [PSCustomObject]@{{ Name = "Merged.docx"; FullName = "C:\\Merged.docx"; Saved = $true; Paragraphs = $parasList; Tables = @($mergedTbl) }}
+function Acquire-WordDocument($p, [bool]$ReadOnlyOpen) {{
+    return [ordered]@{{ ok = $true; app = $null; doc = $mockWordDoc; launched_app = $false; opened_doc = $false; is_wps = $false }}
+}}
+function Cleanup-OfficeSession($ctx, [bool]$KeepOpen) {{}}
+
+$wdPage1 = Handle-Word "word_read" @{{ start_paragraph = 1; max_paragraphs = 2; include_tables = $true }}
+$wdPage2 = Handle-Word "word_read" @{{ start_paragraph = 3; max_paragraphs = 2; include_tables = $true }}
+
+# --- 3. PowerPoint: recursive msoGroup, Table, SmartArt, Chart, non-text shape, hidden, pagination ---
+function New-MockPptTextShape([string]$name, [int]$type, [string]$txt, [bool]$useTf2 = $false) {{
+    if ($useTf2) {{
+        # Real PowerPoint.Shape has NO HasTextFrame2 property — only TextFrame2.HasText!
+        return [PSCustomObject]@{{ Name = $name; Type = $type; HasTextFrame = 0; TextFrame2 = [PSCustomObject]@{{ HasText = -1; TextRange = [PSCustomObject]@{{ Text = $txt }} }}; HasTable = 0; HasSmartArt = 0; HasChart = 0; AlternativeText = "" }}
+    }}
+    return [PSCustomObject]@{{ Name = $name; Type = $type; HasTextFrame = -1; TextFrame = [PSCustomObject]@{{ HasText = -1; TextRange = [PSCustomObject]@{{ Text = $txt }} }}; HasTable = 0; HasSmartArt = 0; HasChart = 0; AlternativeText = "" }}
+}}
+$innerChild = New-MockPptTextShape "DeepText" 17 "Nested Level 2" $true
+$innerGrp = [PSCustomObject]@{{ Name = "InnerGroup"; Type = 6; GroupItems = @($innerChild); AlternativeText = "" }}
+$outerChild = New-MockPptTextShape "BoxA" 17 "Group Level 1" $false
+$outerGrp = [PSCustomObject]@{{ Name = "OuterGroup"; Type = 6; GroupItems = @($outerChild, $innerGrp); AlternativeText = "" }}
+
+$pptTblObj = [PSCustomObject]@{{ Rows = [PSCustomObject]@{{ Count = 2 }}; Columns = [PSCustomObject]@{{ Count = 2 }} }}
+$pptTblObj | Add-Member -MemberType ScriptMethod -Name Cell -Value {{
+    param($r, $c)
+    return [PSCustomObject]@{{ Shape = (New-MockPptTextShape "C$r$c" 17 "T${{r}}_${{c}}" $false) }}
+}}
+$pptTblSh = [PSCustomObject]@{{ Name = "SlideTable"; Type = 19; HasTextFrame = 0; HasTable = -1; Table = $pptTblObj; HasSmartArt = 0; HasChart = 0; AlternativeText = "" }}
+
+$saNodes = @(
+    [PSCustomObject]@{{ Level = 1; TextFrame2 = [PSCustomObject]@{{ TextRange = [PSCustomObject]@{{ Text = "Phase 1" }} }} }},
+    [PSCustomObject]@{{ Level = 2; TextFrame2 = [PSCustomObject]@{{ TextRange = [PSCustomObject]@{{ Text = "Subtask A" }} }} }}
+)
+$saSh = [PSCustomObject]@{{ Name = "RoadmapSA"; Type = 24; HasTextFrame = 0; HasTable = 0; HasSmartArt = -1; SmartArt = [PSCustomObject]@{{ Layout = [PSCustomObject]@{{ Name = "Process" }}; AllNodes = $saNodes }}; HasChart = 0; AlternativeText = "" }}
+
+$ser1 = [PSCustomObject]@{{ Name = "Revenue"; Values = @([double]10, [double]25); XValues = @("Q1", "Q2") }}
+$serColl = [PSCustomObject]@{{ Count = 1; _s = $ser1 }}
+$serColl | Add-Member -MemberType ScriptMethod -Name Item -Value {{ param($k) return $this._s }}
+$chObj = [PSCustomObject]@{{ HasTitle = $true; ChartTitle = [PSCustomObject]@{{ Text = "Annual Growth" }}; ChartType = 51 }}
+$chObj | Add-Member -MemberType ScriptMethod -Name SeriesCollection -Value {{ return $serColl }}
+$chSh = [PSCustomObject]@{{ Name = "RevChart"; Type = 3; HasTextFrame = 0; HasTable = 0; HasSmartArt = 0; HasChart = -1; Chart = $chObj; AlternativeText = "" }}
+
+$picSh = [PSCustomObject]@{{ Name = "LogoPic"; Type = 13; HasTextFrame = 0; HasTable = 0; HasSmartArt = 0; HasChart = 0; AlternativeText = "Company Logo" }}
+$emptyPh = [PSCustomObject]@{{ Name = "EmptyPH"; Type = 14; HasTextFrame = -1; TextFrame = [PSCustomObject]@{{ HasText = 0 }}; HasTable = 0; HasSmartArt = 0; HasChart = 0; AlternativeText = "" }}
+$titleSh = New-MockPptTextShape "Title 1" 14 "Exec Summary" $false
+
+$s1ShapesList = @($titleSh, $outerGrp, $pptTblSh, $saSh, $chSh, $picSh, $emptyPh)
+$s1Shapes = [PSCustomObject]@{{ Count = $s1ShapesList.Count; HasTitle = -1; Title = $titleSh; _arr = $s1ShapesList }}
+$s1Shapes | Add-Member -MemberType ScriptMethod -Name Item -Value {{ param($k) return $this._arr[$k - 1] }}
+$slide1 = [PSCustomObject]@{{ Shapes = $s1Shapes; CustomLayout = [PSCustomObject]@{{ Name = "TitleAndContent" }}; SlideShowTransition = [PSCustomObject]@{{ Hidden = 0 }}; NotesPage = $null }}
+
+$s2Title = New-MockPptTextShape "Title 2" 14 "Hidden Backup" $false
+$s2Shapes = [PSCustomObject]@{{ Count = 1; HasTitle = -1; Title = $s2Title; _arr = @($s2Title) }}
+$s2Shapes | Add-Member -MemberType ScriptMethod -Name Item -Value {{ param($k) return $this._arr[$k - 1] }}
+$slide2 = [PSCustomObject]@{{ Shapes = $s2Shapes; CustomLayout = [PSCustomObject]@{{ Name = "Blank" }}; SlideShowTransition = [PSCustomObject]@{{ Hidden = -1 }}; NotesPage = $null }}
+
+$s3Title = New-MockPptTextShape "Title 3" 14 "Appendix" $false
+$s3Shapes = [PSCustomObject]@{{ Count = 1; HasTitle = -1; Title = $s3Title; _arr = @($s3Title) }}
+$s3Shapes | Add-Member -MemberType ScriptMethod -Name Item -Value {{ param($k) return $this._arr[$k - 1] }}
+$slide3 = [PSCustomObject]@{{ Shapes = $s3Shapes; CustomLayout = [PSCustomObject]@{{ Name = "Blank" }}; SlideShowTransition = [PSCustomObject]@{{ Hidden = 0 }}; NotesPage = $null }}
+
+$slidesColl = [PSCustomObject]@{{ Count = 3; _arr = @($slide1, $slide2, $slide3) }}
+$slidesColl | Add-Member -MemberType ScriptMethod -Name Item -Value {{ param($k) return $this._arr[$k - 1] }}
+$mockPres = [PSCustomObject]@{{ Name = "Deck.pptx"; FullName = "C:\\Deck.pptx"; Saved = -1; Slides = $slidesColl }}
+function Acquire-PptPresentation($p, [bool]$ReadOnlyOpen) {{
+    return [ordered]@{{ ok = $true; app = $null; pres = $mockPres; launched_app = $false; opened_doc = $false; is_wps = $false }}
+}}
+
+$ppPage1 = Handle-Ppt "ppt_read" @{{ start_slide = 1; max_slides = 2 }}
+
+$res = [ordered]@{{
+    wd_opened    = $wdOpened.ToArray()
+    wd_acq_path  = [string]$acqWdB.doc.FullName
+    pp_opened    = $ppOpened.ToArray()
+    pp_acq_path  = [string]$acqPpB.pres.FullName
+    ex_iso_cnt   = $script:IsolatedLaunched
+    ex_iso_path  = [string]$acqExB.wb.FullName
+    ex_iso_flag  = [bool]$acqExB.launched_app
+    ex_fail_quit  = $script:IsolatedQuitCount
+    ex_fail_ok    = $openFailCaught
+    missing_code  = $missingRes.error_code
+    missing_spawn = $missingLaunches
+    norm_bare     = $normBare
+    norm_unc      = $normUnc
+    wd_fail_ok    = $wdFailCaught
+    wd_quit_ref   = $script:WdQuitRefUsed
+    wd_quit_bad   = $script:WdQuitBadArg
+    ex_pv         = $acqExPv
+    wd_page1     = $wdPage1
+    wd_page2     = $wdPage2
+    pp_page1     = $ppPage1
+}}
+Write-Output ($res | ConvertTo-Json -Depth 12 -Compress)
+"""
+        data = self._run_ps_harness(ps_body)
+        # 1. Exact full-path match: dirB opened cleanly, NEVER attached to dirA!
+        self.assertEqual(len(data["wd_opened"]), 1)
+        self.assertTrue(data["wd_acq_path"].lower().endswith(os.path.join("dirb", "report.docx").lower()))
+        self.assertEqual(len(data["pp_opened"]), 1)
+        self.assertTrue(data["pp_acq_path"].lower().endswith(os.path.join("dirb", "deck.pptx").lower()))
+        # Excel same-name different-path opens in clean isolated instance; failed .Open() cleans up with Quit()
+        self.assertTrue(data["ex_iso_flag"])
+        self.assertTrue(data["ex_iso_path"].lower().endswith(os.path.join("dirb", "report.xlsx").lower()))
+        self.assertEqual(data["ex_iso_cnt"], 2)
+        self.assertTrue(data["ex_fail_ok"])
+        self.assertEqual(data["ex_fail_quit"], 1)
+        # Missing file fails fast without launching Office COM; Normalize-OfficeFullPath preserves bare & UNC paths
+        self.assertEqual(data["missing_code"], "FILE_NOT_FOUND")
+        self.assertEqual(data["missing_spawn"], 0)
+        self.assertEqual(data["norm_bare"], "Book1")
+        self.assertEqual(data["norm_unc"], r"\\server\share\report.xlsx")
+        # Word open-failure cleanup passes [ref]$noSave (never bare int 0)
+        self.assertTrue(data["wd_fail_ok"])
+        self.assertTrue(data["wd_quit_ref"])
+        self.assertFalse(data["wd_quit_bad"])
+        # Protected View coexistence when normal workbook is open
+        self.assertFalse(data["ex_pv"]["ok"])
+        self.assertEqual(data["ex_pv"]["error_code"], "OFFICE_PROTECTED_VIEW")
+        self.assertTrue(data["ex_pv"]["protected_view"])
+
+        # 2. Word foreach + outline_level + pagination + merged table Range.Cells
+        wp1 = data["wd_page1"]
+        self.assertTrue(wp1["ok"])
+        self.assertTrue(wp1["truncated"])
+        self.assertEqual(wp1["next_start_paragraph"], 3)
+        self.assertEqual([p["outline_level"] for p in wp1["paragraphs"]], [1, 10])
+        self.assertEqual(len(wp1["tables"]), 1)
+        tbl = wp1["tables"][0]
+        self.assertTrue(tbl["has_merged_cells"])
+        self.assertEqual(tbl["rows"], 3)
+        self.assertEqual(tbl["cols"], 3)
+        self.assertEqual(tbl["data"], [["H1", "H2", "H3"], ["Vert", "B2", "C2"], ["", "Horiz", ""]])
+
+        # Page 2 finishes cleanly without false truncation on trailing table paragraph!
+        wp2 = data["wd_page2"]
+        self.assertTrue(wp2["ok"])
+        self.assertFalse(wp2["truncated"])
+        self.assertNotIn("next_start_paragraph", wp2)
+        self.assertEqual([p["text"] for p in wp2["paragraphs"]], ["Body Para 3"])
+
+        # 3. PowerPoint recursive groups, table, SmartArt, chart, non-text shape, hidden, pagination
+        pp = data["pp_page1"]
+        self.assertTrue(pp["ok"])
+        self.assertEqual(pp["slide_count"], 3)
+        self.assertEqual(pp["returned_slides"], 2)
+        self.assertTrue(pp["truncated"])
+        self.assertEqual(pp["next_start_slide"], 3)
+
+        s1, s2 = pp["slides"][0], pp["slides"][1]
+        self.assertEqual(s1["title"], "Exec Summary")
+        self.assertEqual(s1["layout"], "TitleAndContent")
+        self.assertFalse(s1["hidden"])
+        txt_map = {t["text"]: t for t in s1["texts"]}
+        self.assertIn("Group Level 1", txt_map)
+        self.assertEqual(txt_map["Group Level 1"]["group_path"], "OuterGroup")
+        self.assertIn("Nested Level 2", txt_map)
+        self.assertEqual(txt_map["Nested Level 2"]["group_path"], "OuterGroup > InnerGroup")
+        self.assertEqual(s1["tables"][0]["data"], [["T1_1", "T1_2"], ["T2_1", "T2_2"]])
+        self.assertEqual(s1["smartart"][0]["layout"], "Process")
+        self.assertEqual(s1["smartart"][0]["nodes"], [{"level": 1, "text": "Phase 1"}, {"level": 2, "text": "Subtask A"}])
+        self.assertEqual(s1["charts"][0]["title"], "Annual Growth")
+        self.assertEqual(s1["charts"][0]["series"][0], {"name": "Revenue", "values": [10, 25], "x_values": ["Q1", "Q2"]})
+        self.assertEqual(len(s1["non_text_shapes"]), 1)  # empty placeholder skipped, LogoPic captured
+        self.assertEqual(s1["non_text_shapes"][0]["type_name"], "picture")
+        self.assertEqual(s1["non_text_shapes"][0]["alt_text"], "Company Logo")
+        self.assertTrue(s2["hidden"])
 
 
 if __name__ == "__main__":

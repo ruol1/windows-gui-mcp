@@ -109,11 +109,82 @@ kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 
-# Keep Win32 point/window APIs aligned with physical DPI coordinates even when imported standalone.
-try:
-    user32.SetProcessDPIAware()
-except Exception:
-    pass
+def _query_current_dpi_awareness() -> str:
+    """Query the process/thread's actual effective DPI awareness mode without assuming E_ACCESSDENIED == v1."""
+    try:
+        get_ctx = user32.GetThreadDpiAwarenessContext
+        get_ctx.argtypes = []
+        get_ctx.restype = ctypes.c_void_p
+        eq_ctx = user32.AreDpiAwarenessContextsEqual
+        eq_ctx.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        eq_ctx.restype = wintypes.BOOL
+        cur = get_ctx()
+        if cur:
+            if eq_ctx(cur, ctypes.c_void_p(-4)):
+                return "per_monitor_v2"
+            if eq_ctx(cur, ctypes.c_void_p(-3)):
+                return "per_monitor_v1"
+            if eq_ctx(cur, ctypes.c_void_p(-2)):
+                return "system_dpi"
+            if eq_ctx(cur, ctypes.c_void_p(-1)):
+                return "unaware"
+    except Exception:
+        pass
+    try:
+        shcore = ctypes.WinDLL("shcore", use_last_error=True)
+        get_aw = shcore.GetProcessDpiAwareness
+        get_aw.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_int)]
+        get_aw.restype = ctypes.c_long
+        val = ctypes.c_int(0)
+        if get_aw(None, ctypes.byref(val)) == 0:
+            return {0: "unaware", 1: "system_dpi", 2: "per_monitor_v1"}.get(int(val.value), "unchanged")
+    except Exception:
+        pass
+    return "unchanged"
+
+
+def enable_per_monitor_dpi_awareness() -> str:
+    """
+    Request Per-Monitor V2 DPI awareness before any Win32 coordinate API runs so mixed-DPI
+    multi-monitor setups stay 1:1 aligned with physical screen pixels and agent-desktop.exe.
+    Falls back cleanly to Per-Monitor v1 and System DPI on older Windows builds, and accurately
+    reports the active awareness mode on subsequent importlib.reload() calls.
+    """
+    try:
+        fn = user32.SetProcessDpiAwarenessContext
+        fn.argtypes = [ctypes.c_void_p]
+        fn.restype = wintypes.BOOL
+        if fn(ctypes.c_void_p(-4)):  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+            return "per_monitor_v2"
+        cur = _query_current_dpi_awareness()
+        if cur not in ("unchanged", "unaware"):
+            return cur
+    except Exception:
+        pass
+    try:
+        shcore = ctypes.WinDLL("shcore", use_last_error=True)
+        fn2 = shcore.SetProcessDpiAwareness
+        fn2.argtypes = [ctypes.c_int]
+        fn2.restype = ctypes.c_long
+        hr = fn2(2)  # PROCESS_PER_MONITOR_DPI_AWARE
+        if hr == 0:
+            return "per_monitor_v1"
+        if hr == -2147024891:  # E_ACCESSDENIED (already set): inspect actual mode
+            cur = _query_current_dpi_awareness()
+            if cur != "unchanged":
+                return cur
+    except Exception:
+        pass
+    try:
+        if user32.SetProcessDPIAware():
+            return "system_dpi"
+    except Exception:
+        pass
+    return _query_current_dpi_awareness()
+
+
+# Keep Win32 point/window APIs aligned with physical Per-Monitor V2 DPI coordinates even when imported first.
+DPI_AWARENESS_MODE = enable_per_monitor_dpi_awareness()
 
 
 def _bind(dll, name, result, *arguments):
@@ -895,6 +966,8 @@ def visible_top_windows(owner_window_id: str | None = None) -> list[dict]:
     def _cb(hwnd, _lparam):
         if not is_window_visible(hwnd):
             return True
+        if is_window_cloaked(hwnd):
+            return True
         if owner_hwnd and hwnd == owner_hwnd:
             return True
         rc = _hwnd_rect(hwnd)
@@ -1194,6 +1267,99 @@ try:
     )
 except Exception:
     _dwm_get_window_attr = None
+
+
+def is_window_cloaked(hwnd: int) -> bool:
+    """Return True if DWM marks `hwnd` as cloaked (suspended UWP app or off-current virtual desktop)."""
+    if _dwm_get_window_attr is None or not hwnd:
+        return False
+    cloaked = wintypes.DWORD(0)
+    # DWMWA_CLOAKED = 14
+    try:
+        if _dwm_get_window_attr(int(hwnd), 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) != 0:
+            return False
+    except Exception:
+        return False
+    return bool(cloaked.value)
+
+
+def inspect_window_by_id(window_id: str) -> dict | None:
+    """
+    Fast (<0.3ms) pure-Win32 lookup for a known `w-<hwnd>` window ID.
+    Returns a window dict matching `agent-desktop list-windows` schema (including canonical `app`),
+    or None if the HWND is not a live visible non-cloaked window or its process image cannot be queried
+    (letting callers fall back cleanly to `agent-desktop list-windows` for synthetic mocks or PPL processes).
+    """
+    try:
+        hwnd = hwnd_from_id(window_id)
+    except Exception:
+        return None
+    if hwnd <= 0 or not is_window(hwnd):
+        return None
+    # Reject non-top-level child HWNDs (matching EnumWindows / agent-desktop list-windows scope).
+    try:
+        root_hwnd = int(window_ancestor(hwnd, _GA_ROOT) or 0)
+        if root_hwnd and root_hwnd != int(hwnd):
+            return None
+    except Exception:
+        pass
+    if not is_window_visible(hwnd):
+        return None
+    minimized = bool(is_iconic(hwnd))
+    # Minimized UWP ApplicationFrameHost windows may carry DWM_CLOAKED_SHELL while still valid to restore;
+    # non-minimized cloaked windows are suspended UWP ghosts or live on another virtual desktop.
+    if not minimized and is_window_cloaked(hwnd):
+        return None
+    pid_val = wintypes.DWORD()
+    window_thread(hwnd, ctypes.byref(pid_val))
+    pid = int(pid_val.value)
+    if pid <= 0:
+        return None
+    img_path = _process_image_path(pid)
+    if img_path is None:
+        return None
+    rc = _hwnd_rect(hwnd)
+    bounds = (
+        {"x": rc[0], "y": rc[1], "width": rc[2], "height": rc[3]}
+        if rc is not None
+        else {"x": 0, "y": 0, "width": 0, "height": 0}
+    )
+    item = {
+        "id": f"w-{int(hwnd)}",
+        "hwnd": int(hwnd),
+        "title": _hwnd_title(hwnd),
+        "app_name": img_path.name,
+        "pid": pid,
+        "visible": True,
+        "minimized": minimized,
+        "is_focused": bool(int(foreground_window() or 0) == int(hwnd)),
+        "bounds": bounds,
+    }
+    resolved_app = window_application(item)
+    if not resolved_app:
+        return None
+    item["app"] = resolved_app
+    return item
+
+
+def hwnd_visible_rect(hwnd: int) -> list[int] | None:
+    """
+    Return a window's visible physical rectangle [x, y, width, height] using
+    DWMWA_EXTENDED_FRAME_BOUNDS (excluding invisible Win10/11 7-14px resize/shadow borders),
+    falling back cleanly to GetWindowRect when DWM bounds are unavailable.
+    """
+    if _dwm_get_window_attr is not None and hwnd:
+        er = wintypes.RECT()
+        try:
+            # DWMWA_EXTENDED_FRAME_BOUNDS = 9
+            if _dwm_get_window_attr(int(hwnd), 9, ctypes.byref(er), ctypes.sizeof(er)) == 0:
+                ew = int(er.right - er.left)
+                eh = int(er.bottom - er.top)
+                if ew > 0 and eh > 0:
+                    return [int(er.left), int(er.top), ew, eh]
+        except Exception:
+            pass
+    return _hwnd_rect(hwnd)
 
 
 def _dwm_frame_insets(hwnd: int) -> tuple[int, int, int, int]:
@@ -1554,6 +1720,8 @@ def normalize_top_level_hwnd(hwnd: int, *, exclude_hwnds: set[int] | None = None
         h = owner
 
     if not is_window(h) or not is_window_visible(h):
+        return 0
+    if is_window_cloaked(h):
         return 0
     if is_shell_or_transient_hwnd(h, exclude_hwnds=exclude_hwnds):
         return 0

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -27,8 +28,6 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import cdp_bridge
 import desktop_scope
-import gui_overlay
-import ps_worker
 
 
 def _pick_free_port() -> int:
@@ -159,18 +158,56 @@ def main() -> int:
     parser.add_argument("--live-cdp", action="store_true", help="Also run real headless Chrome/Edge CDP E2E test.")
     args = parser.parse_args()
 
-    loader = unittest.TestLoader()
-    suite = loader.discover(str(TESTS_DIR), pattern="test_*.py")
-    runner = unittest.TextTestRunner(verbosity=2)
+    orig_plugin_data = os.environ.get("PLUGIN_DATA")
+    orig_agent_home = os.environ.get("AGENT_DESKTOP_HOME")
+    orig_isolated = os.environ.get("WGUI_TEST_STATE_ISOLATED")
+    tmp_state: tempfile.TemporaryDirectory[str] | None = None
+    gui_overlay = None
+    ps_worker = None
     try:
+        tmp_state = tempfile.TemporaryDirectory(prefix="wgui-run-tests-state-")
+        os.environ["PLUGIN_DATA"] = tmp_state.name
+        os.environ["AGENT_DESKTOP_HOME"] = str(Path(tmp_state.name) / "state")
+        os.environ["WGUI_TEST_STATE_ISOLATED"] = "1"
+
+        import gui_overlay as _gui_overlay
+        import ps_worker as _ps_worker
+        gui_overlay = _gui_overlay
+        ps_worker = _ps_worker
+
+        loader = unittest.TestLoader()
+        suite = loader.discover(str(TESTS_DIR), pattern="test_*.py")
+        runner = unittest.TextTestRunner(verbosity=2)
         res = runner.run(suite)
         ok = res.wasSuccessful()
         if ok and args.live_cdp:
             ok = run_live_headless_cdp_test()
         return 0 if ok else 1
     finally:
-        gui_overlay.shutdown()
-        ps_worker.reset()
+        if gui_overlay is not None:
+            try:
+                gui_overlay.shutdown()
+            except Exception:
+                pass
+        if ps_worker is not None:
+            try:
+                ps_worker.reset()
+            except Exception:
+                pass
+        for k, v in (
+            ("PLUGIN_DATA", orig_plugin_data),
+            ("AGENT_DESKTOP_HOME", orig_agent_home),
+            ("WGUI_TEST_STATE_ISOLATED", orig_isolated),
+        ):
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        if tmp_state is not None:
+            try:
+                tmp_state.cleanup()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

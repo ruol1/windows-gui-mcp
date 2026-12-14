@@ -118,9 +118,64 @@ namespace WinGuiWorkerAudio {
             return GetState();
         }
     }
+
+    public static class DpiHelper {
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetThreadDpiAwarenessContext();
+
+        [DllImport("user32.dll")]
+        private static extern bool AreDpiAwarenessContextsEqual(IntPtr a, IntPtr b);
+
+        [DllImport("shcore.dll")]
+        private static extern int SetProcessDpiAwareness(int awareness);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
+        public static string QueryCurrent() {
+            try {
+                IntPtr cur = GetThreadDpiAwarenessContext();
+                if (cur != IntPtr.Zero) {
+                    if (AreDpiAwarenessContextsEqual(cur, new IntPtr(-4))) return "per_monitor_v2";
+                    if (AreDpiAwarenessContextsEqual(cur, new IntPtr(-3))) return "per_monitor_v1";
+                    if (AreDpiAwarenessContextsEqual(cur, new IntPtr(-2))) return "system_dpi";
+                    if (AreDpiAwarenessContextsEqual(cur, new IntPtr(-1))) return "unaware";
+                }
+            } catch {}
+            return "unchanged";
+        }
+
+        public static string EnablePerMonitorV2() {
+            try {
+                if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return "per_monitor_v2";
+                string cur = QueryCurrent();
+                if (cur != "unchanged" && cur != "unaware") return cur;
+            } catch {}
+            try {
+                int hr = SetProcessDpiAwareness(2);
+                if (hr == 0) return "per_monitor_v1";
+                if (hr == unchecked((int)0x80070005)) {
+                    string cur = QueryCurrent();
+                    if (cur != "unchanged") return cur;
+                }
+            } catch {}
+            try {
+                if (SetProcessDPIAware()) return "system_dpi";
+            } catch {}
+            return QueryCurrent();
+        }
+    }
 }
 '@
     $script:AudioReady = $true
+    try {
+        $script:DpiMode = [WinGuiWorkerAudio.DpiHelper]::EnablePerMonitorV2()
+    } catch {
+        $script:DpiMode = "unchanged"
+    }
 } catch {
     $script:AudioReady = $false
 }
@@ -698,19 +753,133 @@ function Get-AvailableOfficeProgId([string[]]$ProgIds) {
     return $null
 }
 
+function New-OfficeComApp([string]$ProgId) {
+    return New-Object -ComObject $ProgId
+}
+
+$script:ExcelCvErrMap = @{
+    (-2146826288) = "#NULL!"
+    (-2146826281) = "#DIV/0!"
+    (-2146826273) = "#VALUE!"
+    (-2146826265) = "#REF!"
+    (-2146826259) = "#NAME?"
+    (-2146826252) = "#NUM!"
+    (-2146826246) = "#N/A"
+    (-2146826245) = "#GETTING_DATA"
+    (-2146826243) = "#SPILL!"
+    (-2146826242) = "#CONNECT!"
+    (-2146826241) = "#BLOCKED!"
+    (-2146826240) = "#UNKNOWN!"
+    (-2146826239) = "#FIELD!"
+    (-2146826238) = "#CALC!"
+}
+
 function Convert-ExcelCellVal($v) {
     if ($null -eq $v -or $v -is [System.DBNull]) { return $null }
-    if ($v -is [bool] -or $v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal] -or $v -is [float]) {
+    if ($v -is [int]) {
+        if ($script:ExcelCvErrMap.ContainsKey($v)) { return $script:ExcelCvErrMap[$v] }
+        # Excel COM marshals VT_ERROR (0x800Axxxx) as Int32 while regular numeric cells are always Double.
+        if (($v -band (-65536)) -eq (-2146828288)) { return "#ERR($v)" }
         return $v
     }
-    if ($v -is [DateTime]) { return $v.ToString("yyyy-MM-dd HH:mm:ss") }
+    if ($v -is [bool] -or $v -is [long] -or $v -is [double] -or $v -is [float]) {
+        return $v
+    }
+    if ($v -is [decimal]) { return [double]$v }
+    if ($v -is [DateTime]) {
+        if ($v.Hour -eq 0 -and $v.Minute -eq 0 -and $v.Second -eq 0 -and $v.Millisecond -eq 0) {
+            return $v.ToString("yyyy-MM-dd")
+        }
+        return $v.ToString("yyyy-MM-dd HH:mm:ss")
+    }
     return [string]$v
 }
 
-function Convert-ExcelRangeToMatrix($rawVal, [int]$maxRows, [int]$maxCols) {
+function Normalize-OfficeFullPath([string]$PathStr) {
+    if (-not $PathStr) { return "" }
+    $trimmed = $PathStr.Trim()
+    if (-not $trimmed) { return "" }
+    if ($trimmed -match '^[a-zA-Z][a-zA-Z0-9+\-.]*://') {
+        return $trimmed.TrimEnd('/')
+    }
+    try {
+        # Never expand unrooted bare names (e.g. unsaved 'Book1' / 'Document1') against CWD
+        if (-not [System.IO.Path]::IsPathRooted($trimmed)) {
+            return $trimmed.TrimEnd('\', '/')
+        }
+        return ([System.IO.Path]::GetFullPath($trimmed)).TrimEnd('\', '/')
+    } catch {
+        return $trimmed.TrimEnd('\', '/')
+    }
+}
+
+function Quit-WordAppSafe($app) {
+    if ($null -eq $app) { return }
+    $noSave = 0
+    try {
+        $app.Quit([ref]$noSave)
+    } catch {
+        try { $app.Quit() } catch {}
+    }
+}
+
+function Close-WordDocSafe($doc) {
+    if ($null -eq $doc) { return }
+    $noSave = 0
+    try {
+        $doc.Close([ref]$noSave)
+    } catch {
+        try { $doc.Close() } catch {}
+    }
+}
+
+function Find-OfficeProtectedViewMatch($app, [string]$FilterText, [string]$ResolvedPath) {
+    $normTarget = Normalize-OfficeFullPath $ResolvedPath
+    $targetLeaf = if ($normTarget) { [System.IO.Path]::GetFileName($normTarget) } else { "" }
+    try {
+        $pvCount = [int]$app.ProtectedViewWindows.Count
+        if ($pvCount -le 0) { return $null }
+        for ($i = 1; $i -le $pvCount; $i++) {
+            $pvw = $app.ProtectedViewWindows.Item($i)
+            $cap = ""; try { $cap = [string]$pvw.Caption } catch {}
+            $src = ""; try { $src = [string]$pvw.SourceName } catch {}
+            $srcPath = ""; try { $srcPath = [string]$pvw.SourcePath } catch {}
+            $fullSrc = if ($srcPath -and $src) {
+                if ($src.Contains('\') -or $src.Contains('/')) { $src } else { Join-Path $srcPath $src }
+            } else { $src }
+            $normSrc = Normalize-OfficeFullPath $fullSrc
+
+            if ($normTarget) {
+                if ($normSrc -and $normSrc.Equals($normTarget, [StringComparison]::OrdinalIgnoreCase)) {
+                    return [ordered]@{ caption = $cap; source = $src; full_source = $fullSrc }
+                }
+                if (-not $srcPath -and $src -and $targetLeaf -and $src.Equals($targetLeaf, [StringComparison]::OrdinalIgnoreCase)) {
+                    return [ordered]@{ caption = $cap; source = $src; full_source = $fullSrc }
+                }
+            } elseif ($FilterText) {
+                if (($cap -and $cap.IndexOf($FilterText, [StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+                    ($src -and $src.IndexOf($FilterText, [StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+                    ($fullSrc -and $fullSrc.IndexOf($FilterText, [StringComparison]::OrdinalIgnoreCase) -ge 0)) {
+                    return [ordered]@{ caption = $cap; source = $src; full_source = $fullSrc }
+                }
+            } else {
+                return [ordered]@{ caption = $cap; source = $src; full_source = $fullSrc }
+            }
+        }
+    } catch {}
+    return $null
+}
+
+function Convert-ExcelRangeToMatrix($rawVal, [int]$maxRows, [int]$maxCols, [bool]$PreserveSingleNull = $false) {
     $rowsOut = New-Object System.Collections.Generic.List[object]
     $truncated = $false
     if ($null -eq $rawVal) {
+        if ($PreserveSingleNull) {
+            $emptyRow = New-Object System.Collections.Generic.List[object]
+            $emptyRow.Add($null)
+            $rowsOut.Add($emptyRow.ToArray())
+            return [ordered]@{ data = $rowsOut.ToArray(); rows = 1; cols = 1; total_rows = 1; total_cols = 1; truncated = $false }
+        }
         return [ordered]@{ data = @(); rows = 0; cols = 0; total_rows = 0; total_cols = 0; truncated = $false }
     }
     if ($rawVal -is [System.Array] -and $rawVal.Rank -eq 2) {
@@ -869,6 +1038,14 @@ function Acquire-ExcelWorkbook($p, [bool]$ReadOnlyOpen) {
     $wbFilter = if ($p.workbook) { [string]$p.workbook } else { "" }
     $visible  = if ($null -ne $p.visible) { [bool]$p.visible } else { $false }
 
+    $resolvedPath = ""
+    if ($filePath) {
+        if (-not (Test-Path -LiteralPath $filePath)) {
+            return [ordered]@{ ok = $false; error_code = "FILE_NOT_FOUND"; error = "Excel file not found: $filePath" }
+        }
+        $resolvedPath = Normalize-OfficeFullPath (Resolve-Path -LiteralPath $filePath).ProviderPath
+    }
+
     $act = Get-ActiveOfficeApp $progIds
     $launchedApp = $false
     $openedDoc = $false
@@ -876,61 +1053,87 @@ function Acquire-ExcelWorkbook($p, [bool]$ReadOnlyOpen) {
     if ($null -ne $act) {
         $app = $act.app
     } elseif ($filePath) {
-        $app = New-Object -ComObject $avail.prog_id
-        $app.Visible = $visible
-        try { $app.DisplayAlerts = $false } catch {}
+        $app = New-OfficeComApp $avail.prog_id
         $launchedApp = $true
     } else {
         return [ordered]@{ ok = $false; running = $false; error_code = "OFFICE_NOT_RUNNING"; error = "Excel is not currently running. Open a workbook or pass file_path='...' to open a file." }
     }
 
     $wb = $null
-    $resolvedPath = ""
-    if ($filePath) {
-        if (Test-Path -LiteralPath $filePath) {
-            $resolvedPath = (Resolve-Path -LiteralPath $filePath).Path
-        } else {
-            if ($launchedApp) { try { $app.Quit() } catch {}; Release-ComSafe $app }
-            return [ordered]@{ ok = $false; error_code = "FILE_NOT_FOUND"; error = "Excel file not found: $filePath" }
+    try {
+        if ($launchedApp) {
+            $app.Visible = $visible
+            try { $app.DisplayAlerts = $false } catch {}
         }
-        # Reuse already-open workbook if matching path or filename
-        foreach ($cand in $app.Workbooks) {
-            if (([string]$cand.FullName).Equals($resolvedPath, [StringComparison]::OrdinalIgnoreCase) -or
-                ([string]$cand.Name).Equals([System.IO.Path]::GetFileName($resolvedPath), [StringComparison]::OrdinalIgnoreCase)) {
-                $wb = $cand
-                break
-            }
-        }
-        if ($null -eq $wb) {
-            $wb = $app.Workbooks.Open($resolvedPath, 0, $ReadOnlyOpen)
-            $openedDoc = $true
-        }
-    } else {
-        if ($app.Workbooks.Count -eq 0) {
-            $pvCount = 0
-            try { $pvCount = [int]$app.ProtectedViewWindows.Count } catch {}
-            Release-ComSafe $app
-            if ($pvCount -gt 0) {
-                return [ordered]@{ ok = $false; protected_view = $true; error_code = "OFFICE_PROTECTED_VIEW"; error = "Excel has $pvCount workbook(s) in Protected View (read-only sandbox). Click 'Enable Editing' in Excel first." }
-            }
-            return [ordered]@{ ok = $false; error_code = "OFFICE_NO_DOCUMENT"; error = "Excel is running but has no open workbook. Open one or pass file_path='...'." }
-        }
-        if ($wbFilter) {
+        if ($filePath) {
+            # Exact full-path match ONLY (never attach to a different directory's workbook sharing the same basename!)
+            $sameNameConflict = $false
+            $targetLeaf = [System.IO.Path]::GetFileName($resolvedPath)
             foreach ($cand in $app.Workbooks) {
-                if (([string]$cand.Name).IndexOf($wbFilter, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
-                    ([string]$cand.FullName).IndexOf($wbFilter, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                $candFull = Normalize-OfficeFullPath ([string]$cand.FullName)
+                if ($candFull.Equals($resolvedPath, [StringComparison]::OrdinalIgnoreCase)) {
                     $wb = $cand
                     break
                 }
+                if (([string]$cand.Name).Equals($targetLeaf, [StringComparison]::OrdinalIgnoreCase)) {
+                    $sameNameConflict = $true
+                }
             }
             if ($null -eq $wb) {
-                Release-ComSafe $app
-                return [ordered]@{ ok = $false; error_code = "OFFICE_DOC_NOT_FOUND"; error = "No open Excel workbook matched '$wbFilter'." }
+                $pvMatch = Find-OfficeProtectedViewMatch $app "" $resolvedPath
+                if ($null -ne $pvMatch) {
+                    if ($launchedApp) { try { $app.Quit() } catch {} }
+                    Release-ComSafe $app
+                    return [ordered]@{ ok = $false; protected_view = $true; error_code = "OFFICE_PROTECTED_VIEW"; error = "Excel workbook '$($pvMatch.caption)' is currently open in Protected View (read-only sandbox). Click 'Enable Editing' in Excel first." }
+                }
+                # Excel COM forbids two same-filename workbooks inside one Excel.Application instance:
+                # open the requested path in a clean isolated instance so we never collide with or mutate the other file.
+                if ($sameNameConflict -and -not $launchedApp) {
+                    Release-ComSafe $app
+                    $app = $null
+                    $app = New-OfficeComApp $avail.prog_id
+                    $launchedApp = $true
+                    $app.Visible = $visible
+                    try { $app.DisplayAlerts = $false } catch {}
+                }
+                $wb = $app.Workbooks.Open($resolvedPath, 0, $ReadOnlyOpen)
+                $openedDoc = $true
             }
         } else {
-            $wb = $app.ActiveWorkbook
-            if ($null -eq $wb) { $wb = $app.Workbooks.Item(1) }
+            if ($app.Workbooks.Count -eq 0) {
+                $pvCount = 0
+                try { $pvCount = [int]$app.ProtectedViewWindows.Count } catch {}
+                Release-ComSafe $app
+                if ($pvCount -gt 0) {
+                    return [ordered]@{ ok = $false; protected_view = $true; error_code = "OFFICE_PROTECTED_VIEW"; error = "Excel has $pvCount workbook(s) in Protected View (read-only sandbox). Click 'Enable Editing' in Excel first." }
+                }
+                return [ordered]@{ ok = $false; error_code = "OFFICE_NO_DOCUMENT"; error = "Excel is running but has no open workbook. Open one or pass file_path='...'." }
+            }
+            if ($wbFilter) {
+                foreach ($cand in $app.Workbooks) {
+                    if (([string]$cand.Name).IndexOf($wbFilter, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                        ([string]$cand.FullName).IndexOf($wbFilter, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                        $wb = $cand
+                        break
+                    }
+                }
+                if ($null -eq $wb) {
+                    $pvMatch = Find-OfficeProtectedViewMatch $app $wbFilter ""
+                    Release-ComSafe $app
+                    if ($null -ne $pvMatch) {
+                        return [ordered]@{ ok = $false; protected_view = $true; error_code = "OFFICE_PROTECTED_VIEW"; error = "Excel workbook '$($pvMatch.caption)' matching '$wbFilter' is open in Protected View (read-only sandbox). Click 'Enable Editing' in Excel first." }
+                    }
+                    return [ordered]@{ ok = $false; error_code = "OFFICE_DOC_NOT_FOUND"; error = "No open Excel workbook matched '$wbFilter'." }
+                }
+            } else {
+                try { $wb = $app.ActiveWorkbook } catch {}
+                if ($null -eq $wb) { $wb = $app.Workbooks.Item(1) }
+            }
         }
+    } catch {
+        if ($launchedApp -and $null -ne $app) { try { $app.Quit() } catch {} }
+        Release-ComSafe $app
+        throw
     }
     return [ordered]@{ ok = $true; app = $app; wb = $wb; launched_app = $launchedApp; opened_doc = $openedDoc; is_wps = $avail.is_wps }
 }
@@ -997,12 +1200,13 @@ function Cleanup-OfficeSession($ctx, [bool]$KeepOpen) {
         if ($opened -and $null -ne $doc) {
             try {
                 if ($ctx.Contains("wb")) { $doc.Close($false) }
-                elseif ($ctx.Contains("doc")) { $doc.Close(0) }
+                elseif ($ctx.Contains("doc")) { Close-WordDocSafe $doc }
                 elseif ($ctx.Contains("pres")) { $doc.Close() }
             } catch {}
         }
         if ($launched -and $null -ne $app) {
-            try { $app.Quit() } catch {}
+            if ($ctx.Contains("doc")) { Quit-WordAppSafe $app }
+            else { try { $app.Quit() } catch {} }
         }
     }
     Release-ComSafe $doc
@@ -1010,20 +1214,91 @@ function Cleanup-OfficeSession($ctx, [bool]$KeepOpen) {
 }
 
 function Ensure-ExcelComHelper {
-    if (-not ("WindowsGuiExcelComHelper" -as [type])) {
+    if (-not ("WindowsGuiExcelComHelperV2" -as [type])) {
         Add-Type -TypeDefinition @"
 using System;
 using System.Globalization;
 using System.Reflection;
-public static class WindowsGuiExcelComHelper {
+public static class WindowsGuiExcelComHelperV2 {
     public static void SetProp(object target, string prop, object value) {
         target.GetType().InvokeMember(
             prop, BindingFlags.SetProperty, null, target,
             new object[] { value }, CultureInfo.GetCultureInfo(1033));
     }
+    public static object GetProp(object target, string prop) {
+        return target.GetType().InvokeMember(
+            prop, BindingFlags.GetProperty, null, target,
+            null, CultureInfo.GetCultureInfo(1033));
+    }
+    public static object GetPropArg(object target, string prop, object arg) {
+        return target.GetType().InvokeMember(
+            prop, BindingFlags.GetProperty, null, target,
+            new object[] { arg }, CultureInfo.GetCultureInfo(1033));
+    }
 }
 "@
     }
+}
+
+function Get-ExcelRangeProp($rng, [string]$PropName, $ArgVal = $null) {
+    $val = $null
+    if ($rng -is [System.MarshalByRefObject]) {
+        Ensure-ExcelComHelper
+        if ($null -ne $ArgVal) {
+            $val = [WindowsGuiExcelComHelperV2]::GetPropArg($rng, $PropName, $ArgVal)
+        } else {
+            $val = [WindowsGuiExcelComHelperV2]::GetProp($rng, $PropName)
+        }
+    } else {
+        if ($null -ne $ArgVal) {
+            $val = $rng.$PropName($ArgVal)
+        } else {
+            $val = $rng.$PropName
+        }
+    }
+    # Box inside a hashtable so PowerShell 5.1 NEVER flattens a 2D COM object[,] on pipeline return!
+    return [ordered]@{ value = $val }
+}
+
+function Read-ExcelSliceMatrix($sliceRng, [int]$sliceR, [int]$sliceC, [string]$valueMode, [bool]$PreserveSingleNull = $false) {
+    if ($valueMode -eq "formatted") {
+        $rowsOut = New-Object System.Collections.Generic.List[object]
+        $cells = $sliceRng.Cells
+        for ($r = 1; $r -le $sliceR; $r++) {
+            $rowList = New-Object System.Collections.Generic.List[object]
+            for ($c = 1; $c -le $sliceC; $c++) {
+                $cellTxt = ""
+                try { $cellTxt = [string]$cells.Item($r, $c).Text } catch {}
+                $rowList.Add($cellTxt)
+            }
+            $rowsOut.Add($rowList.ToArray())
+        }
+        return [ordered]@{ data = $rowsOut.ToArray(); rows = $sliceR; cols = $sliceC; total_rows = $sliceR; total_cols = $sliceC; truncated = $false }
+    }
+    $rawVal = $null
+    if ($valueMode -eq "raw") {
+        $rawVal = (Get-ExcelRangeProp $sliceRng "Value2").value
+    } else {
+        # Default 'typed': read Value(10) (xlRangeValueDefault) so dates return [DateTime] & currency returns [decimal],
+        # falling back cleanly to Value2 if the COM server rejects parameterized Value(10).
+        try {
+            $rawVal = (Get-ExcelRangeProp $sliceRng "Value" 10).value
+        } catch {
+            $rawVal = (Get-ExcelRangeProp $sliceRng "Value2").value
+        }
+    }
+    return Convert-ExcelRangeToMatrix $rawVal $sliceR $sliceC $PreserveSingleNull
+}
+
+function Read-ExcelSliceFormulas($sliceRng, [int]$sliceR, [int]$sliceC, [bool]$PreserveSingleNull = $false) {
+    $rawF = $null
+    try {
+        $rawF = (Get-ExcelRangeProp $sliceRng "Formula2").value
+    } catch {}
+    if ($null -eq $rawF) {
+        $rawF = (Get-ExcelRangeProp $sliceRng "Formula").value
+    }
+    return Convert-ExcelRangeToMatrix $rawF $sliceR $sliceC $PreserveSingleNull
 }
 
 function Resolve-ShouldSave($p, $ctx, [bool]$KeepOpen) {
@@ -1067,28 +1342,258 @@ function Handle-Excel($action, $p) {
             $addr = if ($p.range) { [string]$p.range } else { "" }
             $maxRows = if ($p.max_rows) { [int]$p.max_rows } else { 200 }
             $maxCols = if ($p.max_cols) { [int]$p.max_cols } else { 40 }
+            $startRow = if ($p.start_row) { [int]$p.start_row } else { 1 }
+            $valueMode = if ($p.value_mode) { ([string]$p.value_mode).Trim().ToLowerInvariant() } else { "typed" }
+            $visibleOnly = [bool]$p.visible_only
             $incForm = [bool]$p.include_formulas
             if ($addr) { $rng = $sh.Range($addr) } else { $rng = $sh.UsedRange }
-            $valMat = Convert-ExcelRangeToMatrix ($rng.Value2) $maxRows $maxCols
-            $out = [ordered]@{
-                ok         = $true
-                workbook   = [string]$wb.Name
-                full_path  = [string]$wb.FullName
-                saved      = [bool]$wb.Saved
-                sheet      = [string]$sh.Name
-                address    = (Get-ExcelRangeAddress $rng)
-                rows       = $valMat.rows
-                cols       = $valMat.cols
-                total_rows = $valMat.total_rows
-                total_cols = $valMat.total_cols
-                truncated  = $valMat.truncated
-                values     = $valMat.data
+            try {
+                if ($null -ne $rng.Areas -and [int]$rng.Areas.Count -gt 1) {
+                    $rng = $rng.Areas.Item(1)
+                }
+            } catch {}
+
+            # Pre-slice range geometry BEFORE reading any cell values across COM (prevents 1M-row UsedRange OOM!).
+            $totalR = [int]$rng.Rows.Count
+            $totalC = [int]$rng.Columns.Count
+            $sourceAddr = Get-ExcelRangeAddress $rng
+
+            if (-not $visibleOnly) {
+                $rowOffset = [Math]::Max(0, $startRow - 1)
+                if ($rowOffset -ge $totalR -or $totalR -le 0 -or $totalC -le 0) {
+                    $emptyOut = [ordered]@{
+                        ok           = $true
+                        workbook     = [string]$wb.Name
+                        full_path    = [string]$wb.FullName
+                        saved        = [bool]$wb.Saved
+                        sheet        = [string]$sh.Name
+                        address      = $sourceAddr
+                        start_row    = $startRow
+                        value_mode   = $valueMode
+                        visible_only = $false
+                        rows         = 0
+                        cols         = 0
+                        total_rows   = $totalR
+                        total_cols   = $totalC
+                        truncated    = $false
+                        values       = @()
+                    }
+                    if ($incForm) { $emptyOut["formulas"] = @() }
+                    return $emptyOut
+                }
+                $sliceC = [Math]::Min($totalC, $maxCols)
+                $effMaxRows = $maxRows
+                if ($valueMode -eq "formatted") {
+                    # Bound per-call COM cell-by-cell .Text reads to <= 4000 cells so wide formatted sheets paginate cleanly without timeout
+                    $fmtRowCap = [Math]::Max(1, [int][Math]::Floor(4000.0 / [Math]::Max(1, $sliceC)))
+                    if ($effMaxRows -gt $fmtRowCap) { $effMaxRows = $fmtRowCap }
+                }
+                $sliceR = [Math]::Min($totalR - $rowOffset, $effMaxRows)
+                $sliceRng = $rng.Cells.Item(1 + $rowOffset, 1).Resize($sliceR, $sliceC)
+                $sliceAddr = Get-ExcelRangeAddress $sliceRng
+                $valMat = Read-ExcelSliceMatrix $sliceRng $sliceR $sliceC $valueMode $false
+                $rowTrunc = ($rowOffset + $sliceR) -lt $totalR
+                $colTrunc = $sliceC -lt $totalC
+                $truncated = $rowTrunc -or $colTrunc
+                $out = [ordered]@{
+                    ok           = $true
+                    workbook     = [string]$wb.Name
+                    full_path    = [string]$wb.FullName
+                    saved        = [bool]$wb.Saved
+                    sheet        = [string]$sh.Name
+                    address      = if ($sliceAddr) { $sliceAddr } else { $sourceAddr }
+                    start_row    = $startRow
+                    value_mode   = $valueMode
+                    visible_only = $false
+                    rows         = $valMat.rows
+                    cols         = $valMat.cols
+                    total_rows   = $totalR
+                    total_cols   = $totalC
+                    truncated    = $truncated
+                    values       = $valMat.data
+                }
+                if ($sourceAddr -and $out["address"] -ne $sourceAddr) {
+                    $out["source_address"] = $sourceAddr
+                }
+                if ($rowTrunc) {
+                    $out["next_start_row"] = $startRow + $sliceR
+                }
+                if ($incForm) {
+                    $fMat = Read-ExcelSliceFormulas $sliceRng $sliceR $sliceC $false
+                    $out["formulas"] = $fMat.data
+                }
+                return $out
             }
-            if ($incForm) {
-                $fMat = Convert-ExcelRangeToMatrix ($rng.Formula) $maxRows $maxCols
-                $out["formulas"] = $fMat.data
+
+            # visible_only = True: find a guaranteed-visible column & row probe first so hidden Row 1 / Col 1 NEVER lose data!
+            $baseRow = [int]$rng.Row
+            $baseCol = [int]$rng.Column
+            $probeCol = 0
+            $scanCols = [Math]::Min($totalC, 256)
+            for ($ci = 1; $ci -le $scanCols; $ci++) {
+                $cHid = $false
+                try { $cHid = [bool]$rng.Columns.Item($ci).Hidden } catch {}
+                if (-not $cHid) {
+                    $probeCol = $baseCol + $ci - 1
+                    break
+                }
             }
-            return $out
+            if ($probeCol -eq 0 -and $totalC -gt 256) {
+                try {
+                    $firstVisArea = $rng.SpecialCells(12).Areas.Item(1)
+                    if ($null -ne $firstVisArea) { $probeCol = [int]$firstVisArea.Column }
+                } catch {}
+            }
+
+            $rowBlocks = New-Object System.Collections.Generic.List[object]
+            $rowAreasTrunc = $false
+            if ($probeCol -gt 0) {
+                if ($totalR -eq 1) {
+                    # Guard: never call SpecialCells(12) on a 1-cell range (Excel expands 1-cell SpecialCells to entire sheet!)
+                    $rHid = $false
+                    try { $rHid = [bool]$rng.Rows.Item(1).Hidden } catch {}
+                    if (-not $rHid) { $rowBlocks.Add([ordered]@{ start = $baseRow; count = 1 }) }
+                } elseif ($totalR -gt 1) {
+                    try {
+                        $visCol = $sh.Cells.Item($baseRow, $probeCol).Resize($totalR, 1).SpecialCells(12)  # xlCellTypeVisible = 12
+                        $areaIdx = 0
+                        foreach ($a in $visCol.Areas) {
+                            $areaIdx++
+                            if ($areaIdx -gt 2000) { $rowAreasTrunc = $true; break }
+                            $rowBlocks.Add([ordered]@{ start = [int]$a.Row; count = [int]$a.Rows.Count })
+                        }
+                    } catch {}
+                }
+            }
+
+            $colBlocksAll = New-Object System.Collections.Generic.List[object]
+            $colAreasTrunc = $false
+            if ($rowBlocks.Count -gt 0 -and $probeCol -gt 0) {
+                $probeRow = [int]$rowBlocks[0].start
+                if ($totalC -eq 1) {
+                    $colBlocksAll.Add([ordered]@{ start = $probeCol; count = 1 })
+                } elseif ($totalC -gt 1) {
+                    try {
+                        $visRow = $sh.Cells.Item($probeRow, $baseCol).Resize(1, $totalC).SpecialCells(12)
+                        $cAreaIdx = 0
+                        foreach ($a in $visRow.Areas) {
+                            $cAreaIdx++
+                            if ($cAreaIdx -gt 500) { $colAreasTrunc = $true; break }
+                            $colBlocksAll.Add([ordered]@{ start = [int]$a.Column; count = [int]$a.Columns.Count })
+                        }
+                    } catch {}
+                }
+            }
+
+            $totalVisRows = 0
+            foreach ($rb in $rowBlocks) { $totalVisRows += [int]$rb.count }
+            $totalVisCols = 0
+            $colBlocks = New-Object System.Collections.Generic.List[object]
+            $takenCols = 0
+            foreach ($cb in $colBlocksAll) {
+                $totalVisCols += [int]$cb.count
+                if ($takenCols -lt $maxCols) {
+                    $takeC = [Math]::Min([int]$cb.count, $maxCols - $takenCols)
+                    if ($takeC -gt 0) {
+                        $colBlocks.Add([ordered]@{ start = [int]$cb.start; count = $takeC })
+                        $takenCols += $takeC
+                    }
+                }
+            }
+
+            $rowsOut = New-Object System.Collections.Generic.List[object]
+            $formsOut = New-Object System.Collections.Generic.List[object]
+            $rowNums = New-Object System.Collections.Generic.List[int]
+            if ($totalVisRows -gt 0 -and $takenCols -gt 0 -and $startRow -le $totalVisRows) {
+                $visCursor = 1
+                $needRows = $maxRows
+                if ($valueMode -eq "formatted") {
+                    $fmtRowCap = [Math]::Max(1, [int][Math]::Floor(4000.0 / [Math]::Max(1, $takenCols)))
+                    if ($needRows -gt $fmtRowCap) { $needRows = $fmtRowCap }
+                }
+                foreach ($rb in $rowBlocks) {
+                    if ($needRows -le 0) { break }
+                    $bStart = [int]$rb.start
+                    $bCount = [int]$rb.count
+                    $bVisEnd = $visCursor + $bCount - 1
+                    if ($bVisEnd -lt $startRow) {
+                        $visCursor = $bVisEnd + 1
+                        continue
+                    }
+                    $skipInBlock = [Math]::Max(0, $startRow - $visCursor)
+                    $availInBlock = $bCount - $skipInBlock
+                    $takeR = [Math]::Min($availInBlock, $needRows)
+                    $chunkSheetRow = $bStart + $skipInBlock
+
+                    # Bulk-read each visible column block for this contiguous visible row chunk
+                    $chunkRows = @()
+                    $chunkForms = @()
+                    for ($r = 0; $r -lt $takeR; $r++) {
+                        $chunkRows += ,(New-Object System.Collections.Generic.List[object])
+                        if ($incForm) { $chunkForms += ,(New-Object System.Collections.Generic.List[object]) }
+                        $rowNums.Add($chunkSheetRow + $r)
+                    }
+                    foreach ($cb in $colBlocks) {
+                        $cStart = [int]$cb.start
+                        $cTake = [int]$cb.count
+                        $blkRng = $sh.Cells.Item($chunkSheetRow, $cStart).Resize($takeR, $cTake)
+                        $bValMat = Read-ExcelSliceMatrix $blkRng $takeR $cTake $valueMode $true
+                        for ($r = 0; $r -lt $takeR; $r++) {
+                            $srcRow = $null
+                            if ($r -lt $bValMat.data.Count) { $srcRow = $bValMat.data[$r] }
+                            for ($c = 0; $c -lt $cTake; $c++) {
+                                $cellV = $null
+                                if ($null -ne $srcRow -and $c -lt $srcRow.Count) { $cellV = $srcRow[$c] }
+                                $chunkRows[$r].Add($cellV)
+                            }
+                        }
+                        if ($incForm) {
+                            $bFormMat = Read-ExcelSliceFormulas $blkRng $takeR $cTake $true
+                            for ($r = 0; $r -lt $takeR; $r++) {
+                                $srcFRow = $null
+                                if ($r -lt $bFormMat.data.Count) { $srcFRow = $bFormMat.data[$r] }
+                                for ($c = 0; $c -lt $cTake; $c++) {
+                                    $cellF = $null
+                                    if ($null -ne $srcFRow -and $c -lt $srcFRow.Count) { $cellF = $srcFRow[$c] }
+                                    $chunkForms[$r].Add($cellF)
+                                }
+                            }
+                        }
+                    }
+                    for ($r = 0; $r -lt $takeR; $r++) {
+                        $rowsOut.Add($chunkRows[$r].ToArray())
+                        if ($incForm) { $formsOut.Add($chunkForms[$r].ToArray()) }
+                    }
+                    $needRows -= $takeR
+                    $visCursor = $bVisEnd + 1
+                }
+            }
+            $canAdvanceRows = ($rowsOut.Count -gt 0) -and (($startRow - 1 + $rowsOut.Count) -lt $totalVisRows)
+            $rowTrunc = $rowAreasTrunc -or $canAdvanceRows
+            $colTrunc = $colAreasTrunc -or ($takenCols -lt $totalVisCols)
+            $visOut = [ordered]@{
+                ok                 = $true
+                workbook           = [string]$wb.Name
+                full_path          = [string]$wb.FullName
+                saved              = [bool]$wb.Saved
+                sheet              = [string]$sh.Name
+                address            = $sourceAddr
+                start_row          = $startRow
+                value_mode         = $valueMode
+                visible_only       = $true
+                rows               = $rowsOut.Count
+                cols               = if ($rowsOut.Count -gt 0) { $takenCols } else { 0 }
+                total_rows         = $totalR
+                total_cols         = $totalC
+                total_visible_rows = $totalVisRows
+                row_numbers        = $rowNums.ToArray()
+                truncated          = ($rowTrunc -or $colTrunc)
+                values             = $rowsOut.ToArray()
+            }
+            if ($rowAreasTrunc -or $colAreasTrunc) { $visOut["area_cap_reached"] = $true }
+            if ($canAdvanceRows) { $visOut["next_start_row"] = $startRow + $rowsOut.Count }
+            if ($incForm) { $visOut["formulas"] = $formsOut.ToArray() }
+            return $visOut
         }
 
         if ($action -eq "excel_write") {
@@ -1135,9 +1640,9 @@ function Handle-Excel($action, $p) {
             if ($rCnt -eq 1 -and $cCnt -eq 1) {
                 $v0 = $rowsList[0][0]
                 if ($v0 -is [string] -and $v0.StartsWith("=")) {
-                    [WindowsGuiExcelComHelper]::SetProp($target, "Formula", $v0)
+                    [WindowsGuiExcelComHelperV2]::SetProp($target, "Formula", $v0)
                 } else {
-                    [WindowsGuiExcelComHelper]::SetProp($target, "Value2", $v0)
+                    [WindowsGuiExcelComHelperV2]::SetProp($target, "Value2", $v0)
                 }
             } else {
                 $mat = New-Object 'object[,]' $rCnt, $cCnt
@@ -1151,9 +1656,9 @@ function Handle-Excel($action, $p) {
                     }
                 }
                 if ($hasFormula) {
-                    [WindowsGuiExcelComHelper]::SetProp($target, "Formula", $mat)
+                    [WindowsGuiExcelComHelperV2]::SetProp($target, "Formula", $mat)
                 } else {
-                    [WindowsGuiExcelComHelper]::SetProp($target, "Value2", $mat)
+                    [WindowsGuiExcelComHelperV2]::SetProp($target, "Value2", $mat)
                 }
             }
             if ([bool]$p.autofit) {
@@ -1225,6 +1730,14 @@ function Acquire-WordDocument($p, [bool]$ReadOnlyOpen) {
     $docFilter = if ($p.document) { [string]$p.document } else { "" }
     $visible = if ($null -ne $p.visible) { [bool]$p.visible } else { $false }
 
+    $resolvedPath = ""
+    if ($filePath) {
+        if (-not (Test-Path -LiteralPath $filePath)) {
+            return [ordered]@{ ok = $false; error_code = "FILE_NOT_FOUND"; error = "Word file not found: $filePath" }
+        }
+        $resolvedPath = Normalize-OfficeFullPath (Resolve-Path -LiteralPath $filePath).ProviderPath
+    }
+
     $act = Get-ActiveOfficeApp $progIds
     $launchedApp = $false
     $openedDoc = $false
@@ -1232,58 +1745,71 @@ function Acquire-WordDocument($p, [bool]$ReadOnlyOpen) {
     if ($null -ne $act) {
         $app = $act.app
     } elseif ($filePath) {
-        $app = New-Object -ComObject $avail.prog_id
-        $app.Visible = $visible
-        try { $app.DisplayAlerts = 0 } catch {}
+        $app = New-OfficeComApp $avail.prog_id
         $launchedApp = $true
     } else {
         return [ordered]@{ ok = $false; running = $false; error_code = "OFFICE_NOT_RUNNING"; error = "Word is not currently running. Open a document or pass file_path='...' to open a file." }
     }
 
     $doc = $null
-    if ($filePath) {
-        if (-not (Test-Path -LiteralPath $filePath)) {
-            if ($launchedApp) { try { $app.Quit() } catch {}; Release-ComSafe $app }
-            return [ordered]@{ ok = $false; error_code = "FILE_NOT_FOUND"; error = "Word file not found: $filePath" }
+    try {
+        if ($launchedApp) {
+            $app.Visible = $visible
+            try { $app.DisplayAlerts = 0 } catch {}
         }
-        $resolvedPath = (Resolve-Path -LiteralPath $filePath).Path
-        foreach ($cand in $app.Documents) {
-            if (([string]$cand.FullName).Equals($resolvedPath, [StringComparison]::OrdinalIgnoreCase) -or
-                ([string]$cand.Name).Equals([System.IO.Path]::GetFileName($resolvedPath), [StringComparison]::OrdinalIgnoreCase)) {
-                $doc = $cand
-                break
-            }
-        }
-        if ($null -eq $doc) {
-            $doc = $app.Documents.Open($resolvedPath, $false, $ReadOnlyOpen)
-            $openedDoc = $true
-        }
-    } else {
-        if ($app.Documents.Count -eq 0) {
-            $pvCount = 0
-            try { $pvCount = [int]$app.ProtectedViewWindows.Count } catch {}
-            Release-ComSafe $app
-            if ($pvCount -gt 0) {
-                return [ordered]@{ ok = $false; protected_view = $true; error_code = "OFFICE_PROTECTED_VIEW"; error = "Word has $pvCount document(s) in Protected View. Click 'Enable Editing' in Word first." }
-            }
-            return [ordered]@{ ok = $false; error_code = "OFFICE_NO_DOCUMENT"; error = "Word is running but has no open document. Open one or pass file_path='...'." }
-        }
-        if ($docFilter) {
+        if ($filePath) {
+            # Exact full-path match ONLY (never attach to a different directory's document sharing the same basename!)
             foreach ($cand in $app.Documents) {
-                if (([string]$cand.Name).IndexOf($docFilter, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
-                    ([string]$cand.FullName).IndexOf($docFilter, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                if ((Normalize-OfficeFullPath ([string]$cand.FullName)).Equals($resolvedPath, [StringComparison]::OrdinalIgnoreCase)) {
                     $doc = $cand
                     break
                 }
             }
             if ($null -eq $doc) {
-                Release-ComSafe $app
-                return [ordered]@{ ok = $false; error_code = "OFFICE_DOC_NOT_FOUND"; error = "No open Word document matched '$docFilter'." }
+                $pvMatch = Find-OfficeProtectedViewMatch $app "" $resolvedPath
+                if ($null -ne $pvMatch) {
+                    if ($launchedApp) { Quit-WordAppSafe $app }
+                    Release-ComSafe $app
+                    return [ordered]@{ ok = $false; protected_view = $true; error_code = "OFFICE_PROTECTED_VIEW"; error = "Word document '$($pvMatch.caption)' is currently open in Protected View. Click 'Enable Editing' in Word first." }
+                }
+                $doc = $app.Documents.Open($resolvedPath, $false, $ReadOnlyOpen)
+                $openedDoc = $true
             }
         } else {
-            $doc = $app.ActiveDocument
-            if ($null -eq $doc) { $doc = $app.Documents.Item(1) }
+            if ($app.Documents.Count -eq 0) {
+                $pvCount = 0
+                try { $pvCount = [int]$app.ProtectedViewWindows.Count } catch {}
+                Release-ComSafe $app
+                if ($pvCount -gt 0) {
+                    return [ordered]@{ ok = $false; protected_view = $true; error_code = "OFFICE_PROTECTED_VIEW"; error = "Word has $pvCount document(s) in Protected View. Click 'Enable Editing' in Word first." }
+                }
+                return [ordered]@{ ok = $false; error_code = "OFFICE_NO_DOCUMENT"; error = "Word is running but has no open document. Open one or pass file_path='...'." }
+            }
+            if ($docFilter) {
+                foreach ($cand in $app.Documents) {
+                    if (([string]$cand.Name).IndexOf($docFilter, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                        ([string]$cand.FullName).IndexOf($docFilter, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                        $doc = $cand
+                        break
+                    }
+                }
+                if ($null -eq $doc) {
+                    $pvMatch = Find-OfficeProtectedViewMatch $app $docFilter ""
+                    Release-ComSafe $app
+                    if ($null -ne $pvMatch) {
+                        return [ordered]@{ ok = $false; protected_view = $true; error_code = "OFFICE_PROTECTED_VIEW"; error = "Word document '$($pvMatch.caption)' matching '$docFilter' is open in Protected View. Click 'Enable Editing' in Word first." }
+                    }
+                    return [ordered]@{ ok = $false; error_code = "OFFICE_DOC_NOT_FOUND"; error = "No open Word document matched '$docFilter'." }
+                }
+            } else {
+                try { $doc = $app.ActiveDocument } catch {}
+                if ($null -eq $doc) { $doc = $app.Documents.Item(1) }
+            }
         }
+    } catch {
+        if ($launchedApp -and $null -ne $app) { Quit-WordAppSafe $app }
+        Release-ComSafe $app
+        throw
     }
     return [ordered]@{ ok = $true; app = $app; doc = $doc; launched_app = $launchedApp; opened_doc = $openedDoc; is_wps = $avail.is_wps }
 }
@@ -1316,68 +1842,142 @@ function Handle-Word($action, $p) {
         if ($action -eq "word_read") {
             $maxParas = if ($p.max_paragraphs) { [int]$p.max_paragraphs } else { 300 }
             $maxChars = if ($p.max_chars) { [int]$p.max_chars } else { 30000 }
+            $startPara = if ($p.start_paragraph) { [int]$p.start_paragraph } else { 1 }
             $incTables = if ($null -ne $p.include_tables) { [bool]$p.include_tables } else { $true }
 
             $parasOut = New-Object System.Collections.Generic.List[object]
             $charCount = 0
             $truncated = $false
+            $nextStartPara = $null
             $totalParas = [int]$doc.Paragraphs.Count
-            for ($i = 1; $i -le $totalParas; $i++) {
-                if ($parasOut.Count -ge $maxParas -or $charCount -ge $maxChars) {
+            # Linear O(N) enumeration via foreach (avoids Word piece-table O(N^2) slowdown on Paragraphs.Item($i))
+            $i = 0
+            $postCapSkips = 0
+            foreach ($para in $doc.Paragraphs) {
+                $i++
+                if ($i -lt $startPara) { continue }
+                $atBudget = ($parasOut.Count -ge $maxParas -or $charCount -ge $maxChars)
+                if ($atBudget -and $postCapSkips -ge 200) {
                     $truncated = $true
+                    $nextStartPara = $i
                     break
                 }
-                $para = $doc.Paragraphs.Item($i)
                 if ($incTables) {
                     $inTbl = $false
                     try { $inTbl = [bool]$para.Range.Information(12) } catch {}  # wdWithInTable = 12
-                    if ($inTbl) { continue }
+                    if ($inTbl) {
+                        if ($atBudget) { $postCapSkips++ }
+                        continue
+                    }
                 }
                 $txt = Clean-WordText ([string]$para.Range.Text)
-                if ($txt.Length -eq 0) { continue }
+                if ($txt.Length -eq 0) {
+                    if ($atBudget) { $postCapSkips++ }
+                    continue
+                }
+                if ($atBudget) {
+                    $truncated = $true
+                    $nextStartPara = $i
+                    break
+                }
                 $styleName = ""
                 try { $styleName = [string]$para.Style.NameLocal } catch {}
+                # Language-independent WdOutlineLevel: 1..9 = Heading 1..9, 10 = wdOutlineLevelBodyText
+                $outlineLvl = 10
+                try { $outlineLvl = [int]$para.OutlineLevel } catch {}
                 if (($charCount + $txt.Length) -gt $maxChars) {
                     $rem = [Math]::Max(0, $maxChars - $charCount)
                     $txt = $txt.Substring(0, $rem)
                     $truncated = $true
                 }
                 $charCount += $txt.Length
-                $parasOut.Add([ordered]@{ index = $i; style = $styleName; text = $txt })
+                $parasOut.Add([ordered]@{ index = $i; style = $styleName; outline_level = $outlineLvl; text = $txt })
             }
 
             $tablesOut = New-Object System.Collections.Generic.List[object]
             $totalTables = [int]$doc.Tables.Count
             if ($incTables -and $totalTables -gt 0) {
-                $tCap = [Math]::Min($totalTables, 20)
-                for ($ti = 1; $ti -le $tCap; $ti++) {
-                    $tbl = $doc.Tables.Item($ti)
-                    $rCnt = [Math]::Min([int]$tbl.Rows.Count, 100)
-                    $cCnt = [Math]::Min([int]$tbl.Columns.Count, 20)
-                    $tRows = New-Object System.Collections.Generic.List[object]
-                    for ($r = 1; $r -le $rCnt; $r++) {
-                        $rowArr = New-Object System.Collections.Generic.List[string]
-                        for ($c = 1; $c -le $cCnt; $c++) {
+                $ti = 0
+                foreach ($tbl in $doc.Tables) {
+                    $ti++
+                    if ($ti -gt 20) { break }
+                    $hasMerged = $false
+                    try { if (-not [bool]$tbl.Uniform) { $hasMerged = $true } } catch { $hasMerged = $true }
+                    $tblLevel = 1
+                    try { $tblLevel = [int]$tbl.NestingLevel } catch {}
+                    $hintRows = 0
+                    $hintCols = 0
+                    try { $hintRows = [int]$tbl.Rows.Count } catch { $hasMerged = $true }
+                    try { $hintCols = [int]$tbl.Columns.Count } catch { $hasMerged = $true }
+
+                    # Enumerate $tbl.Range.Cells instead of Rows.Count/Columns.Count/Cell(r,c) so horizontally
+                    # or vertically merged tables NEVER crash with Word COM 5991/5992/5941!
+                    $cellMap = @{}
+                    $maxRow = 0
+                    $maxCol = 0
+                    $cellsVisited = 0
+                    $tblTrunc = $false
+                    try {
+                        foreach ($cell in $tbl.Range.Cells) {
+                            $cellsVisited++
+                            if ($cellsVisited -gt 4000) { $tblTrunc = $true; break }
+                            try { if ([int]$cell.NestingLevel -ne $tblLevel) { continue } } catch {}
+                            $ri = 0; $ci = 0
+                            try { $ri = [int]$cell.RowIndex; $ci = [int]$cell.ColumnIndex } catch { continue }
+                            if ($ri -le 0 -or $ci -le 0) { continue }
+                            if ($ri -gt $maxRow) { $maxRow = $ri }
+                            if ($ci -gt $maxCol) { $maxCol = $ci }
+                            if ($ri -gt 100 -or $ci -gt 20) {
+                                $tblTrunc = $true
+                                continue
+                            }
                             $cellTxt = ""
-                            try { $cellTxt = Clean-WordText ([string]$tbl.Cell($r, $c).Range.Text) } catch {}
-                            $rowArr.Add($cellTxt)
+                            try { $cellTxt = Clean-WordText ([string]$cell.Range.Text) } catch {}
+                            $cellMap["$ri,$ci"] = $cellTxt
+                        }
+                    } catch {
+                        $hasMerged = $true
+                    }
+                    $actualRows = [Math]::Max($maxRow, $hintRows)
+                    $actualCols = [Math]::Max($maxCol, $hintCols)
+                    $outR = [Math]::Min($maxRow, 100)
+                    $outC = [Math]::Min($maxCol, 20)
+                    if ($actualRows -gt 100 -or $actualCols -gt 20) { $tblTrunc = $true }
+                    $tRows = New-Object System.Collections.Generic.List[object]
+                    for ($r = 1; $r -le $outR; $r++) {
+                        $rowArr = New-Object System.Collections.Generic.List[string]
+                        for ($c = 1; $c -le $outC; $c++) {
+                            $k = "$r,$c"
+                            $rowArr.Add($(if ($cellMap.ContainsKey($k)) { $cellMap[$k] } else { "" }))
                         }
                         $tRows.Add($rowArr.ToArray())
                     }
-                    $tablesOut.Add([ordered]@{ table_index = $ti; rows = [int]$tbl.Rows.Count; cols = [int]$tbl.Columns.Count; data = $tRows.ToArray() })
+                    $tablesOut.Add([ordered]@{
+                        table_index      = $ti
+                        rows             = $actualRows
+                        cols             = $actualCols
+                        has_merged_cells = $hasMerged
+                        truncated        = $tblTrunc
+                        data             = $tRows.ToArray()
+                    })
                 }
             }
-            return [ordered]@{
+            $wdOut = [ordered]@{
                 ok               = $true
                 document         = [string]$doc.Name
                 full_path        = [string]$doc.FullName
                 saved            = [bool]$doc.Saved
+                start_paragraph  = $startPara
                 total_paragraphs = $totalParas
                 total_tables     = $totalTables
                 truncated        = $truncated
                 paragraphs       = $parasOut.ToArray()
                 tables           = $tablesOut.ToArray()
             }
+            if ($null -ne $nextStartPara) {
+                $wdOut["next_start_paragraph"] = $nextStartPara
+            }
+            return $wdOut
         }
 
         if ($action -eq "word_replace") {
@@ -1529,6 +2129,14 @@ function Acquire-PptPresentation($p, [bool]$ReadOnlyOpen) {
     $presFilter = if ($p.presentation) { [string]$p.presentation } else { "" }
     $visible = if ($null -ne $p.visible) { [bool]$p.visible } else { $false }
 
+    $resolvedPath = ""
+    if ($filePath) {
+        if (-not (Test-Path -LiteralPath $filePath)) {
+            return [ordered]@{ ok = $false; error_code = "FILE_NOT_FOUND"; error = "PowerPoint file not found: $filePath" }
+        }
+        $resolvedPath = Normalize-OfficeFullPath (Resolve-Path -LiteralPath $filePath).ProviderPath
+    }
+
     $act = Get-ActiveOfficeApp $progIds
     $launchedApp = $false
     $openedDoc = $false
@@ -1536,58 +2144,69 @@ function Acquire-PptPresentation($p, [bool]$ReadOnlyOpen) {
     if ($null -ne $act) {
         $app = $act.app
     } elseif ($filePath) {
-        $app = New-Object -ComObject $avail.prog_id
+        $app = New-OfficeComApp $avail.prog_id
         $launchedApp = $true
     } else {
         return [ordered]@{ ok = $false; running = $false; error_code = "OFFICE_NOT_RUNNING"; error = "PowerPoint is not currently running. Open a presentation or pass file_path='...' to open a file." }
     }
 
     $pres = $null
-    if ($filePath) {
-        if (-not (Test-Path -LiteralPath $filePath)) {
-            if ($launchedApp) { try { $app.Quit() } catch {}; Release-ComSafe $app }
-            return [ordered]@{ ok = $false; error_code = "FILE_NOT_FOUND"; error = "PowerPoint file not found: $filePath" }
-        }
-        $resolvedPath = (Resolve-Path -LiteralPath $filePath).Path
-        foreach ($cand in $app.Presentations) {
-            if (([string]$cand.FullName).Equals($resolvedPath, [StringComparison]::OrdinalIgnoreCase) -or
-                ([string]$cand.Name).Equals([System.IO.Path]::GetFileName($resolvedPath), [StringComparison]::OrdinalIgnoreCase)) {
-                $pres = $cand
-                break
-            }
-        }
-        if ($null -eq $pres) {
-            $roFlag = if ($ReadOnlyOpen) { -1 } else { 0 }  # msoTrue=-1, msoFalse=0
-            $withWin = if ($visible) { -1 } else { 0 }
-            $pres = $app.Presentations.Open($resolvedPath, $roFlag, 0, $withWin)
-            $openedDoc = $true
-        }
-    } else {
-        if ($app.Presentations.Count -eq 0) {
-            $pvCount = 0
-            try { $pvCount = [int]$app.ProtectedViewWindows.Count } catch {}
-            Release-ComSafe $app
-            if ($pvCount -gt 0) {
-                return [ordered]@{ ok = $false; protected_view = $true; error_code = "OFFICE_PROTECTED_VIEW"; error = "PowerPoint has $pvCount presentation(s) in Protected View. Click 'Enable Editing' first." }
-            }
-            return [ordered]@{ ok = $false; error_code = "OFFICE_NO_DOCUMENT"; error = "PowerPoint is running but has no open presentation. Open one or pass file_path='...'." }
-        }
-        if ($presFilter) {
+    try {
+        if ($filePath) {
+            # Exact full-path match ONLY (never attach to a different directory's presentation sharing the same basename!)
             foreach ($cand in $app.Presentations) {
-                if (([string]$cand.Name).IndexOf($presFilter, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
-                    ([string]$cand.FullName).IndexOf($presFilter, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                if ((Normalize-OfficeFullPath ([string]$cand.FullName)).Equals($resolvedPath, [StringComparison]::OrdinalIgnoreCase)) {
                     $pres = $cand
                     break
                 }
             }
             if ($null -eq $pres) {
-                Release-ComSafe $app
-                return [ordered]@{ ok = $false; error_code = "OFFICE_DOC_NOT_FOUND"; error = "No open PowerPoint presentation matched '$presFilter'." }
+                $pvMatch = Find-OfficeProtectedViewMatch $app "" $resolvedPath
+                if ($null -ne $pvMatch) {
+                    if ($launchedApp) { try { $app.Quit() } catch {} }
+                    Release-ComSafe $app
+                    return [ordered]@{ ok = $false; protected_view = $true; error_code = "OFFICE_PROTECTED_VIEW"; error = "PowerPoint presentation '$($pvMatch.caption)' is currently open in Protected View. Click 'Enable Editing' first." }
+                }
+                $roFlag = if ($ReadOnlyOpen) { -1 } else { 0 }  # msoTrue=-1, msoFalse=0
+                $withWin = if ($visible) { -1 } else { 0 }
+                $pres = $app.Presentations.Open($resolvedPath, $roFlag, 0, $withWin)
+                $openedDoc = $true
             }
         } else {
-            try { $pres = $app.ActivePresentation } catch {}
-            if ($null -eq $pres) { $pres = $app.Presentations.Item(1) }
+            if ($app.Presentations.Count -eq 0) {
+                $pvCount = 0
+                try { $pvCount = [int]$app.ProtectedViewWindows.Count } catch {}
+                Release-ComSafe $app
+                if ($pvCount -gt 0) {
+                    return [ordered]@{ ok = $false; protected_view = $true; error_code = "OFFICE_PROTECTED_VIEW"; error = "PowerPoint has $pvCount presentation(s) in Protected View. Click 'Enable Editing' first." }
+                }
+                return [ordered]@{ ok = $false; error_code = "OFFICE_NO_DOCUMENT"; error = "PowerPoint is running but has no open presentation. Open one or pass file_path='...'." }
+            }
+            if ($presFilter) {
+                foreach ($cand in $app.Presentations) {
+                    if (([string]$cand.Name).IndexOf($presFilter, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                        ([string]$cand.FullName).IndexOf($presFilter, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                        $pres = $cand
+                        break
+                    }
+                }
+                if ($null -eq $pres) {
+                    $pvMatch = Find-OfficeProtectedViewMatch $app $presFilter ""
+                    Release-ComSafe $app
+                    if ($null -ne $pvMatch) {
+                        return [ordered]@{ ok = $false; protected_view = $true; error_code = "OFFICE_PROTECTED_VIEW"; error = "PowerPoint presentation '$($pvMatch.caption)' matching '$presFilter' is open in Protected View. Click 'Enable Editing' first." }
+                    }
+                    return [ordered]@{ ok = $false; error_code = "OFFICE_DOC_NOT_FOUND"; error = "No open PowerPoint presentation matched '$presFilter'." }
+                }
+            } else {
+                try { $pres = $app.ActivePresentation } catch {}
+                if ($null -eq $pres) { $pres = $app.Presentations.Item(1) }
+            }
         }
+    } catch {
+        if ($launchedApp -and $null -ne $app) { try { $app.Quit() } catch {} }
+        Release-ComSafe $app
+        throw
     }
     return [ordered]@{ ok = $true; app = $app; pres = $pres; launched_app = $launchedApp; opened_doc = $openedDoc; is_wps = $avail.is_wps }
 }
@@ -1608,42 +2227,261 @@ function Get-PptNotesShape($slide) {
     return $null
 }
 
+$script:PptShapeTypeNames = @{
+    1  = "auto_shape"
+    2  = "callout"
+    3  = "chart"
+    4  = "comment"
+    5  = "freeform"
+    6  = "group"
+    7  = "embedded_ole"
+    8  = "form_control"
+    9  = "line"
+    10 = "linked_ole"
+    11 = "linked_picture"
+    12 = "ole_control"
+    13 = "picture"
+    14 = "placeholder"
+    15 = "text_effect"
+    16 = "media"
+    17 = "text_box"
+    19 = "table"
+    20 = "canvas"
+    21 = "diagram"
+    24 = "smartart"
+    28 = "graphic"
+}
+
+function Get-PptShapeText($sh) {
+    try {
+        if ([int]$sh.HasTextFrame -ne 0 -and [int]$sh.TextFrame.HasText -ne 0) {
+            $t = Clean-WordText ([string]$sh.TextFrame.TextRange.Text)
+            if ($t.Length -gt 0) { return $t }
+        }
+    } catch {}
+    try {
+        $tf2 = $sh.TextFrame2
+        if ($null -ne $tf2 -and [int]$tf2.HasText -ne 0) {
+            $t2 = Clean-WordText ([string]$tf2.TextRange.Text)
+            if ($t2.Length -gt 0) { return $t2 }
+        }
+    } catch {}
+    return ""
+}
+
+function Collect-PptShapeInfo($sh, [int]$topIdx, [string]$groupPath, [int]$depth, $texts, $tables, $smartArt, $charts, $nonTextShapes) {
+    $sName = ""; try { $sName = [string]$sh.Name } catch {}
+    $sType = 0;  try { $sType = [int]$sh.Type } catch {}
+    $altText = ""; try { $altText = (Clean-WordText ([string]$sh.AlternativeText)).Trim() } catch {}
+    $nextPath = if ($groupPath) { "$groupPath > $sName" } else { $sName }
+
+    # 1. Recursive msoGroup (6): walk nested GroupItems up to depth 8
+    if ($sType -eq 6) {
+        if ($depth -lt 8) {
+            try {
+                foreach ($gi in $sh.GroupItems) {
+                    Collect-PptShapeInfo $gi $topIdx $nextPath ($depth + 1) $texts $tables $smartArt $charts $nonTextShapes
+                }
+            } catch {}
+        }
+        return
+    }
+
+    $extracted = $false
+
+    # 2. Slide Table (HasTable)
+    $hasTbl = $false
+    try { $hasTbl = ([int]$sh.HasTable -ne 0) } catch {}
+    if ($hasTbl) {
+        try {
+            $tbl = $sh.Table
+            $rTot = [int]$tbl.Rows.Count
+            $cTot = [int]$tbl.Columns.Count
+            $rCap = [Math]::Min($rTot, 50)
+            $cCap = [Math]::Min($cTot, 20)
+            $tRows = New-Object System.Collections.Generic.List[object]
+            for ($r = 1; $r -le $rCap; $r++) {
+                $rowArr = New-Object System.Collections.Generic.List[string]
+                for ($c = 1; $c -le $cCap; $c++) {
+                    $cellTxt = ""
+                    try { $cellTxt = Get-PptShapeText ($tbl.Cell($r, $c).Shape) } catch {}
+                    $rowArr.Add($cellTxt)
+                }
+                $tRows.Add($rowArr.ToArray())
+            }
+            $tEntry = [ordered]@{
+                shape_index = $topIdx
+                shape_name  = $sName
+                rows        = $rTot
+                cols        = $cTot
+                truncated   = ($rTot -gt $rCap -or $cTot -gt $cCap)
+                data        = $tRows.ToArray()
+            }
+            if ($groupPath) { $tEntry["group_path"] = $groupPath }
+            $tables.Add($tEntry)
+            $extracted = $true
+        } catch {}
+    }
+
+    # 3. SmartArt (HasSmartArt)
+    $hasSa = $false
+    try { $hasSa = ([int]$sh.HasSmartArt -ne 0) } catch {}
+    if (-not $extracted -and $hasSa) {
+        try {
+            $sa = $sh.SmartArt
+            $saLayout = ""; try { $saLayout = [string]$sa.Layout.Name } catch {}
+            $saNodes = New-Object System.Collections.Generic.List[object]
+            $nCount = 0
+            foreach ($nd in $sa.AllNodes) {
+                $nCount++
+                if ($nCount -gt 200) { break }
+                $nt = ""
+                try { $nt = Clean-WordText ([string]$nd.TextFrame2.TextRange.Text) } catch {}
+                if ($nt.Length -eq 0) { continue }
+                $nl = 1
+                try { $nl = [int]$nd.Level } catch {}
+                $saNodes.Add([ordered]@{ level = $nl; text = $nt })
+            }
+            $saEntry = [ordered]@{
+                shape_index = $topIdx
+                shape_name  = $sName
+                layout      = $saLayout
+                nodes       = $saNodes.ToArray()
+            }
+            if ($groupPath) { $saEntry["group_path"] = $groupPath }
+            $smartArt.Add($saEntry)
+            $extracted = $true
+        } catch {}
+    }
+
+    # 4. Chart (HasChart — read cached title/type/series WITHOUT activating external Excel UI!)
+    $hasCh = $false
+    try { $hasCh = ([int]$sh.HasChart -ne 0) } catch {}
+    if (-not $extracted -and $hasCh) {
+        try {
+            $ch = $sh.Chart
+            $chTitle = ""
+            try { if ($ch.HasTitle) { $chTitle = Clean-WordText ([string]$ch.ChartTitle.Text) } } catch {}
+            $chType = $null
+            try { $chType = [int]$ch.ChartType } catch {}
+            $seriesOut = New-Object System.Collections.Generic.List[object]
+            try {
+                $sc = $ch.SeriesCollection()
+                $scCnt = [Math]::Min([int]$sc.Count, 20)
+                for ($k = 1; $k -le $scCnt; $k++) {
+                    $ser = $sc.Item($k)
+                    $serName = ""; try { $serName = [string]$ser.Name } catch {}
+                    $valsList = New-Object System.Collections.Generic.List[object]
+                    try {
+                        $rawV = $ser.Values
+                        if ($null -ne $rawV) {
+                            $vi = 0
+                            foreach ($item in @($rawV)) {
+                                if ($vi -ge 50) { break }
+                                $valsList.Add((Convert-ExcelCellVal $item))
+                                $vi++
+                            }
+                        }
+                    } catch {}
+                    $xList = New-Object System.Collections.Generic.List[object]
+                    try {
+                        $rawX = $ser.XValues
+                        if ($null -ne $rawX) {
+                            $xi = 0
+                            foreach ($item in @($rawX)) {
+                                if ($xi -ge 50) { break }
+                                $xList.Add((Convert-ExcelCellVal $item))
+                                $xi++
+                            }
+                        }
+                    } catch {}
+                    $seriesOut.Add([ordered]@{
+                        name     = $serName
+                        values   = $valsList.ToArray()
+                        x_values = $xList.ToArray()
+                    })
+                }
+            } catch {}
+            $cEntry = [ordered]@{
+                shape_index = $topIdx
+                shape_name  = $sName
+                title       = $chTitle
+                chart_type  = $chType
+                series      = $seriesOut.ToArray()
+            }
+            if ($groupPath) { $cEntry["group_path"] = $groupPath }
+            $charts.Add($cEntry)
+            $extracted = $true
+        } catch {}
+    }
+
+    # 5. TextFrame / TextFrame2
+    if (-not $extracted) {
+        $txt = Get-PptShapeText $sh
+        if ($txt.Length -gt 0) {
+            $txtEntry = [ordered]@{ shape_index = $topIdx; shape_name = $sName; text = $txt }
+            if ($groupPath) { $txtEntry["group_path"] = $groupPath }
+            $texts.Add($txtEntry)
+            $extracted = $true
+        }
+    }
+
+    # 6. Non-text visual shapes (pictures, media, OLE, icons/auto-shapes without text; skip empty placeholders without alt_text)
+    if (-not $extracted) {
+        if ($sType -eq 14 -and -not $altText) { return }
+        $tName = if ($script:PptShapeTypeNames.ContainsKey($sType)) { $script:PptShapeTypeNames[$sType] } else { "type_$sType" }
+        $ntEntry = [ordered]@{
+            shape_index = $topIdx
+            shape_name  = $sName
+            shape_type  = $sType
+            type_name   = $tName
+            alt_text    = $altText
+        }
+        if ($groupPath) { $ntEntry["group_path"] = $groupPath }
+        $nonTextShapes.Add($ntEntry)
+    }
+}
+
 function Read-PptSlideInfo($slide, [int]$idx) {
     $title = ""
     try {
-        if ($slide.Shapes.HasTitle -ne 0 -and $slide.Shapes.Title.HasTextFrame -ne 0) {
-            $title = Clean-WordText ([string]$slide.Shapes.Title.TextFrame.TextRange.Text)
+        if ($slide.Shapes.HasTitle -ne 0) {
+            $title = Get-PptShapeText ($slide.Shapes.Title)
         }
     } catch {}
-    $texts = New-Object System.Collections.Generic.List[object]
+    $layoutName = ""
+    try { $layoutName = [string]$slide.CustomLayout.Name } catch {}
+    $isHidden = $false
+    try { $isHidden = ([int]$slide.SlideShowTransition.Hidden -ne 0) } catch {}
+
+    $texts         = New-Object System.Collections.Generic.List[object]
+    $tables        = New-Object System.Collections.Generic.List[object]
+    $smartArt      = New-Object System.Collections.Generic.List[object]
+    $charts        = New-Object System.Collections.Generic.List[object]
+    $nonTextShapes = New-Object System.Collections.Generic.List[object]
+
     $sCnt = [int]$slide.Shapes.Count
     for ($si = 1; $si -le $sCnt; $si++) {
         $sh = $slide.Shapes.Item($si)
-        $txt = ""
-        try {
-            if ($sh.HasTextFrame -ne 0 -and $sh.TextFrame.HasText -ne 0) {
-                $txt = Clean-WordText ([string]$sh.TextFrame.TextRange.Text)
-            }
-        } catch {}
-        if ($txt.Length -gt 0) {
-            $texts.Add([ordered]@{ shape_index = $si; shape_name = [string]$sh.Name; text = $txt })
-        }
+        Collect-PptShapeInfo $sh $si "" 0 $texts $tables $smartArt $charts $nonTextShapes
     }
     $notes = ""
     $nsh = Get-PptNotesShape $slide
     if ($null -ne $nsh) {
-        try {
-            if ($nsh.HasTextFrame -ne 0 -and $nsh.TextFrame.HasText -ne 0) {
-                $notes = Clean-WordText ([string]$nsh.TextFrame.TextRange.Text)
-            }
-        } catch {}
+        $notes = Get-PptShapeText $nsh
     }
     return [ordered]@{
-        index       = $idx
-        title       = $title
-        shape_count = $sCnt
-        texts       = $texts.ToArray()
-        notes       = $notes
+        index           = $idx
+        title           = $title
+        layout          = $layoutName
+        hidden          = $isHidden
+        shape_count     = $sCnt
+        texts           = $texts.ToArray()
+        tables          = $tables.ToArray()
+        smartart        = $smartArt.ToArray()
+        charts          = $charts.ToArray()
+        non_text_shapes = $nonTextShapes.ToArray()
+        notes           = $notes
     }
 }
 
@@ -1670,26 +2508,42 @@ function Handle-Ppt($action, $p) {
         if ($action -eq "ppt_read") {
             $totalSlides = [int]$pres.Slides.Count
             $slidesOut = New-Object System.Collections.Generic.List[object]
+            $startSlide = if ($null -ne $p.start_slide) { [int]$p.start_slide } else { 1 }
+            $maxSlides = if ($null -ne $p.max_slides) { [int]$p.max_slides } else { 60 }
+            $truncated = $false
+            $nextStartSlide = $null
             if ($null -ne $p.slide_index) {
                 $idx = [int]$p.slide_index
                 if ($idx -lt 1 -or $idx -gt $totalSlides) {
                     return [ordered]@{ ok = $false; error_code = "SLIDE_OUT_OF_RANGE"; error = "slide_index $idx out of range (1..$totalSlides)." }
                 }
+                $startSlide = $idx
                 $slidesOut.Add((Read-PptSlideInfo ($pres.Slides.Item($idx)) $idx))
-            } else {
-                $cap = [Math]::Min($totalSlides, 60)
-                for ($i = 1; $i -le $cap; $i++) {
+            } elseif ($startSlide -le $totalSlides) {
+                $endIdx = [Math]::Min($totalSlides, $startSlide + $maxSlides - 1)
+                for ($i = $startSlide; $i -le $endIdx; $i++) {
                     $slidesOut.Add((Read-PptSlideInfo ($pres.Slides.Item($i)) $i))
                 }
+                if ($endIdx -lt $totalSlides) {
+                    $truncated = $true
+                    $nextStartSlide = $endIdx + 1
+                }
             }
-            return [ordered]@{
-                ok           = $true
-                presentation = [string]$pres.Name
-                full_path    = [string]$pres.FullName
-                saved        = ([int]$pres.Saved -ne 0)
-                slide_count  = $totalSlides
-                slides       = $slidesOut.ToArray()
+            $ppOut = [ordered]@{
+                ok              = $true
+                presentation    = [string]$pres.Name
+                full_path       = [string]$pres.FullName
+                saved           = ([int]$pres.Saved -ne 0)
+                slide_count     = $totalSlides
+                start_slide     = $startSlide
+                returned_slides = $slidesOut.Count
+                truncated       = $truncated
+                slides          = $slidesOut.ToArray()
             }
+            if ($null -ne $nextStartSlide) {
+                $ppOut["next_start_slide"] = $nextStartSlide
+            }
+            return $ppOut
         }
 
         if ($action -eq "ppt_write") {
@@ -1838,6 +2692,7 @@ function Handle-Office($p) {
     return $out
 }
 
+if ($MyInvocation.InvocationName -ne '.') {
 # Initialize stdio OR authenticated loopback socket transport
 $script:TcpClient = $null
 $script:Reader = [Console]::In
@@ -1896,11 +2751,12 @@ try {
         } catch {
             $resp = [ordered]@{ id = $reqId; result = [ordered]@{ ok = $false; error = $_.Exception.Message } }
         }
-        $script:Writer.WriteLine(($resp | ConvertTo-Json -Depth 8 -Compress))
+        $script:Writer.WriteLine(($resp | ConvertTo-Json -Depth 12 -Compress))
         $script:Writer.Flush()
     }
 } finally {
     if ($null -ne $script:TcpClient) {
         try { $script:TcpClient.Close() } catch {}
     }
+}
 }

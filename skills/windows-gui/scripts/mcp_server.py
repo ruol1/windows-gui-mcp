@@ -406,6 +406,7 @@ def _run_guarded(
     *,
     mutating: bool = True,
     show_hud: bool = True,
+    suppress_focus_restore: bool = False,
     session_id: str | None = None,
     lease_wait_ms: int | None = None,
 ) -> dict:
@@ -416,6 +417,7 @@ def _run_guarded(
             label,
             mutating=mutating,
             show_hud=show_hud,
+            suppress_focus_restore=suppress_focus_restore,
             session_id=sid,
             lease_wait_ms=lease_wait_ms,
         ):
@@ -619,7 +621,31 @@ def _list_live_windows(app: str | None = None) -> tuple[bool, list[dict], dict |
 
 def _window(window_id: str, auto_restore: bool = False):
     _require_desktop()
-    desktop.hwnd_from_id(window_id)
+    hwnd = desktop.hwnd_from_id(window_id)
+    fast = desktop.inspect_window_by_id(window_id)
+    if fast is not None:
+        if auto_restore and (fast.get("minimized") or desktop.is_minimized(window_id)):
+            gui_overlay.check_cancelled()
+            restored = False
+            try:
+                desktop.show_window(hwnd, 9)  # SW_RESTORE
+                gui_overlay.interruptible_sleep(0.18)
+                restored = not desktop.is_minimized(window_id)
+            except gui_overlay.UserCancelledError:
+                raise
+            except Exception:
+                restored = False
+            if not restored:
+                gui_overlay.check_cancelled()
+                _driver("restore", "--window-id", window_id)
+                gui_overlay.interruptible_sleep(0.25)
+                restored = not desktop.is_minimized(window_id)
+            rc = desktop._hwnd_rect(hwnd)
+            if rc is not None:
+                fast["bounds"] = {"x": rc[0], "y": rc[1], "width": rc[2], "height": rc[3]}
+            fast = {**fast, "minimized": not restored, "_auto_restored": bool(restored)}
+        return fast
+
     result = _driver("list-windows", retry_transient=True)
     if not result.get("ok"):
         raise RuntimeError("Could not enumerate desktop windows. Call gui_recover to diagnose.")
@@ -630,9 +656,11 @@ def _window(window_id: str, auto_restore: bool = False):
                 continue
             item = {**item, "app": name}
             if auto_restore and (item.get("minimized") or desktop.is_minimized(window_id)):
+                gui_overlay.check_cancelled()
                 _driver("restore", "--window-id", window_id)
-                time.sleep(0.25)
-                item = {**item, "minimized": False, "_auto_restored": True}
+                gui_overlay.interruptible_sleep(0.25)
+                restored = not desktop.is_minimized(window_id)
+                item = {**item, "minimized": not restored, "_auto_restored": bool(restored)}
             return item
     raise ValueError(
         "Window not found. Call gui_list_windows or gui_recover(app=...) to locate a live window."
@@ -1269,14 +1297,14 @@ def gui_recover(
                 deadline = time.monotonic() + 8.0
                 while time.monotonic() < deadline:
                     time.sleep(0.35)
-                    _, found, _ = _list_live_windows(app=app)
+                    _, after_all_r, _ = _list_live_windows(app=None)
+                    found = [w for w in after_all_r if desktop.matches_app_filter(w, str(w.get("app") or ""), app)]
                     if found:
                         target_window = found[0]
                         live_wins = found
                         break
                     if r_pid is not None:
                         r_desc_pids.update(desktop.descendant_pids(r_pid))
-                        _, after_all_r, _ = _list_live_windows(app=None)
                         pid_hits = [
                             w for w in after_all_r
                             if w["id"] not in before_all_r_ids and int(w.get("pid") or 0) in r_desc_pids
@@ -1468,12 +1496,17 @@ def gui_list_windows(
     opt_sid = _resolve_optional_session_id(session_id)
     gui_overlay.heartbeat(session_id=opt_sid)
     _require_desktop()
-    ok, targets, err = _list_live_windows(app=app)
+    ok, all_targets, err = _list_live_windows(app=None)
     if not ok:
         return {"ok": False, "error": err, "recovery_hint": "Call gui_recover to diagnose and recover."}
+    targets = (
+        [w for w in all_targets if desktop.matches_app_filter(w, str(w.get("app") or ""), app)]
+        if app
+        else all_targets
+    )
     out: dict[str, Any] = {"ok": True, "windows": targets}
     if include_context:
-        out.update(_build_global_context(targets, include_cdp=include_cdp, session_id=opt_sid))
+        out.update(_build_global_context(all_targets, include_cdp=include_cdp, session_id=opt_sid))
     return out
 
 
@@ -1523,9 +1556,9 @@ def gui_window_action(
                     launch_args.append(a)
             if url:
                 launch_args.append(url)
-            _, before, _ = _list_live_windows(app=app)
-            before_ids = {w["id"] for w in before}
             _, before_all, _ = _list_live_windows(app=None)
+            before = [w for w in before_all if desktop.matches_app_filter(w, str(w.get("app") or ""), app)]
+            before_ids = {w["id"] for w in before}
             before_all_ids = {w["id"] for w in before_all}
             try:
                 pid, resolved_target, launch_mode = _launch_app_process(app, args=launch_args, as_admin=as_admin)
@@ -1552,7 +1585,8 @@ def gui_window_action(
             reuse_existing_deadline = time.monotonic() + 1.2 if (before_ids and (url or launch_args)) else None
             while True:
                 time.sleep(0.3)
-                _, after, _ = _list_live_windows(app=app)
+                _, after_all, _ = _list_live_windows(app=None)
+                after = [w for w in after_all if desktop.matches_app_filter(w, str(w.get("app") or ""), app)]
                 new_wins = [w for w in after if w["id"] not in before_ids]
                 if new_wins:
                     discovered = new_wins[0]
@@ -1566,7 +1600,6 @@ def gui_window_action(
                     cur_desc = desktop.descendant_pids(pid)
                     desc_pids.update(cur_desc)
                 if is_uri_or_uwp or pid is None or desc_pids or resolved_stem:
-                    _, after_all, _ = _list_live_windows(app=None)
                     new_any = [w for w in after_all if w["id"] not in before_all_ids]
                     if new_any:
                         if desc_pids:
@@ -1687,7 +1720,10 @@ def gui_snapshot(
         if surface != "window":
             cmd += ["--surface", surface]
         if window_id is not None:
-            window = _window(window_id, auto_restore=(surface == "window"))
+            try:
+                window = _window(window_id, auto_restore=(surface == "window"))
+            except gui_overlay.UserCancelledError as exc:
+                return dict(exc.payload)
             cmd += ["--window-id", window_id]
         elif surface == "window":
             raise ValueError("Specify window_id when surface='window', or pass surface='focused'/'menu'/'taskbar'/etc.")
@@ -1829,20 +1865,23 @@ def gui_screenshot(
     gui_overlay.heartbeat(session_id=_resolve_optional_session_id())
     with _NO_LOCK:
         _require_desktop()
-        result, jpeg_bytes = _capture_screenshot_bytes(
-            window_id=window_id,
-            screen=screen,
-            region=region,
-            center=center,
-            crop_width=crop_width,
-            crop_height=crop_height,
-            zoom=zoom,
-            max_width=max_width,
-            quality=quality,
-            grid=grid,
-            grid_lines=grid_lines,
-            monitor_index=monitor_index,
-        )
+        try:
+            result, jpeg_bytes = _capture_screenshot_bytes(
+                window_id=window_id,
+                screen=screen,
+                region=region,
+                center=center,
+                crop_width=crop_width,
+                crop_height=crop_height,
+                zoom=zoom,
+                max_width=max_width,
+                quality=quality,
+                grid=grid,
+                grid_lines=grid_lines,
+                monitor_index=monitor_index,
+            )
+        except gui_overlay.UserCancelledError as exc:
+            return [TextContent(type="text", text=json.dumps(exc.payload, ensure_ascii=False))]
         if jpeg_bytes is None:
             return [TextContent(type="text", text=json.dumps(result, ensure_ascii=False))]
         return [
@@ -1882,7 +1921,10 @@ def gui_extract_text(
     gui_overlay.heartbeat(session_id=_resolve_optional_session_id())
     with _NO_LOCK:
         _require_desktop()
-        window = _window(window_id, auto_restore=True)
+        try:
+            window = _window(window_id, auto_restore=True)
+        except gui_overlay.UserCancelledError as exc:
+            return dict(exc.payload)
         hwnd = desktop.hwnd_from_id(window_id)
         app_low = str(window.get("app") or "").casefold()
         is_chromium = any(k in app_low for k in ("chrome", "msedge", "edge", "electron", "code", "antigravity", "chatgpt", "weixin"))
@@ -2065,6 +2107,7 @@ def gui_annotate(
     draw_boxes: bool = True,
     include_elements: bool = True,
     monitor_index: int = 0,
+    lang: Literal["zh-Hans-CN", "en-US", "both"] = "zh-Hans-CN",
 ) -> list:
     """
     Return a zero-occlusion adaptive annotated image + deduplicated UIA/OCR coordinate map:
@@ -2088,9 +2131,12 @@ def gui_annotate(
     with _NO_LOCK, tempfile.TemporaryDirectory(prefix="windows-gui-mcp-") as tmp:
         _require_desktop()
         use_screen = screen or window_id is None
-        window = None if use_screen else _window(window_id, auto_restore=True)
+        try:
+            window = None if use_screen else _window(window_id, auto_restore=True)
+        except gui_overlay.UserCancelledError as exc:
+            return [TextContent(type="text", text=json.dumps(exc.payload, ensure_ascii=False))]
         image = Path(tmp) / "marked.jpg"
-        cmd = ["annotate", "--out", str(image)]
+        cmd = ["annotate", "--out", str(image), "--lang", str(lang)]
         if use_screen:
             cmd += ["--screen", "--screen-index", str(monitor_index)]
         else:
@@ -2154,6 +2200,8 @@ def gui_ocr_find(
         if not use_screen:
             _window(window_id, auto_restore=True)
         cmd = ["ocr-find", f"--query={query}", "--lang", lang]
+        if index > 0:
+            cmd += ["--index", str(index)]
         if use_screen:
             cmd += ["--screen", "--screen-index", str(monitor_index)]
         else:
@@ -2301,6 +2349,10 @@ def gui_find_image(
 
 
 @mcp.tool(annotations=READ)
+@_safety_guard(
+    "像素探针",
+    mutating=lambda a: bool(a.get("move_to") and a.get("x") is not None and a.get("y") is not None),
+)
 def gui_inspect_point(
     x: int | None = None,
     y: int | None = None,
@@ -2313,7 +2365,6 @@ def gui_inspect_point(
     active text caret bounds, and window under physical screen coordinate (x, y) (or current cursor pos).
     Set `move_to=True` with `(x, y)` to hover that point briefly first so the app updates its cursor shape.
     """
-    gui_overlay.heartbeat(session_id=_resolve_optional_session_id())
     with _NO_LOCK:
         _require_desktop()
         if move_to and x is not None and y is not None:
@@ -2667,6 +2718,7 @@ def _gui_wait_impl(
     _baseline_title: str | None = None,
     _baseline_window_ids: set[str] | None = None,
     _baseline_frame: Any = None,
+    _ocr_index: int = 0,
 ) -> dict:
     if not 100 <= timeout_ms <= 30000:
         raise ValueError("timeout_ms must be between 100 and 30000.")
@@ -2757,6 +2809,7 @@ def _gui_wait_impl(
             if not query_str:
                 raise ValueError("Provide a non-empty text query for ocr_appear / ocr_gone.")
             cond = "ocr_appear" if ocr_appear else "ocr_gone"
+            target_idx = max(0, int(_ocr_index or 0)) if ocr_appear else 0
             last_error = None
             while True:
                 gui_overlay.check_cancelled()
@@ -2765,22 +2818,24 @@ def _gui_wait_impl(
                     window_id=cap_wid,
                     lang=lang,
                     click=False,
+                    index=target_idx,
                     screen=cap_screen,
                     region=region,
                     monitor_index=monitor_index,
                 )
                 if ocr_res.get("ok"):
                     matches = ocr_res.get("matches") or []
-                    if ocr_appear and matches:
+                    if ocr_appear and len(matches) > target_idx:
+                        chosen_m = matches[target_idx]
                         return {
                             "ok": True,
                             "condition": cond,
                             "query": query_str,
                             "match_count": len(matches),
-                            "match": matches[0],
+                            "match": chosen_m,
                             "matches": matches,
-                            "screen_center": matches[0].get("screen_center"),
-                            "screen_bounds": matches[0].get("screen_bounds"),
+                            "screen_center": chosen_m.get("screen_center"),
+                            "screen_bounds": chosen_m.get("screen_bounds"),
                             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
                         }
                     if ocr_gone and not matches:
@@ -2791,6 +2846,8 @@ def _gui_wait_impl(
                             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
                         }
                 else:
+                    if isinstance(ocr_res, dict) and ocr_res.get("user_interrupted"):
+                        return ocr_res
                     last_error = ocr_res.get("error")
                 if time.monotonic() >= deadline:
                     out_err: dict[str, Any] = {
@@ -2916,6 +2973,8 @@ def _gui_wait_impl(
                     text=text,
                     native_id=native_id,
                     exact=exact,
+                    region=region,
+                    ocr_fallback=(False if element_gone else None),
                     timeout_ms=rem_ms,
                 )
                 if found.get("ok"):
@@ -2937,6 +2996,8 @@ def _gui_wait_impl(
                             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
                         }
                 else:
+                    if isinstance(found, dict) and found.get("user_interrupted"):
+                        return found
                     last_error = found.get("error")
                     err_code = str((last_error or {}).get("code") or "").upper() if isinstance(last_error, dict) else ""
                     if err_code in ("MISSING_BINARY", "INTERNAL"):
@@ -2981,7 +3042,7 @@ def _gui_wait_impl(
 
 
 @mcp.tool(annotations=READ)
-@_safety_guard("等待条件", mutating=True, show_hud=True)
+@_safety_guard("等待条件", mutating=False, show_hud=False)
 def gui_wait(
     ms: int | None = None,
     text: str | None = None,
@@ -3417,7 +3478,7 @@ def _is_heavy_electron_target(window: dict[str, Any] | None, app: str | None) ->
     return False
 
 
-def _bounds_overlaps_region(bounds: Any, region: list[int] | None) -> bool:
+def _bounds_overlaps_region(bounds: Any, region: list[int] | None, *, allow_missing: bool = False) -> bool:
     if not region or len(region) != 4:
         return True
     rx, ry, rw, rh = [float(v) for v in region]
@@ -3427,22 +3488,78 @@ def _bounds_overlaps_region(bounds: Any, region: list[int] | None) -> bool:
         try:
             bx = float(bounds.get("x", bounds.get("left")))
             by = float(bounds.get("y", bounds.get("top")))
-            bw = float(bounds.get("width", bounds.get("w", 0)))
-            bh = float(bounds.get("height", bounds.get("h", 0)))
+            if "width" in bounds or "w" in bounds:
+                bw = float(bounds.get("width", bounds.get("w", 0)))
+            elif "right" in bounds:
+                bw = float(bounds["right"]) - bx
+            else:
+                bw = 0.0
+            if "height" in bounds or "h" in bounds:
+                bh = float(bounds.get("height", bounds.get("h", 0)))
+            elif "bottom" in bounds:
+                bh = float(bounds["bottom"]) - by
+            else:
+                bh = 0.0
         except (TypeError, ValueError):
-            return True
+            return bool(allow_missing)
     elif isinstance(bounds, (list, tuple)) and len(bounds) >= 4:
         try:
             bx, by, bw, bh = [float(v) for v in bounds[:4]]
         except (TypeError, ValueError):
-            return True
+            return bool(allow_missing)
     else:
-        return True
+        return bool(allow_missing)
     if bw <= 0 or bh <= 0:
         cx, cy = bx, by
         return rx <= cx <= rx2 and ry <= cy <= ry2
     bx2, by2 = bx + bw, by + bh
     return not (bx2 < rx or bx > rx2 or by2 < ry or by > ry2)
+
+
+def _hydrate_bounds_from_refmap(matches: list[Any]) -> int:
+    """
+    Fast (<0.5ms, zero-subprocess) bounds hydration from agent-desktop's on-disk
+    `%AGENT_DESKTOP_HOME%/snapshots/<sid>/refmap.json` for interactive refs returned by `find`.
+    Returns the number of matches hydrated with bounds.
+    """
+    ad_home = os.environ.get("AGENT_DESKTOP_HOME", "").strip()
+    if not ad_home:
+        return 0
+    snaps_root = Path(ad_home) / "snapshots"
+    if not snaps_root.is_dir():
+        return 0
+    refmap_cache: dict[str, dict[str, Any] | None] = {}
+    hydrated = 0
+    for m in matches:
+        if not isinstance(m, dict) or m.get("bounds") is not None:
+            continue
+        ref = str(m.get("ref_id") or "").strip()
+        if not ref or ":" not in ref:
+            continue
+        sid_part, local_part = ref.split(":", 1)
+        sid = sid_part.lstrip("@").strip()
+        if not sid or not re.fullmatch(r"[A-Za-z0-9_-]+", sid):
+            continue
+        if sid not in refmap_cache:
+            rm_path = snaps_root / sid / "refmap.json"
+            inner: dict[str, Any] | None = None
+            try:
+                if rm_path.is_file():
+                    raw = json.loads(rm_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict) and isinstance(raw.get("inner"), dict):
+                        inner = raw["inner"]
+            except Exception:
+                inner = None
+            refmap_cache[sid] = inner
+        inner_map = refmap_cache.get(sid)
+        if not inner_map:
+            continue
+        short_key = f"@{local_part.lstrip('@')}"
+        entry = inner_map.get(short_key) or inner_map.get(ref)
+        if isinstance(entry, dict) and isinstance(entry.get("bounds"), (dict, list, tuple)):
+            m["bounds"] = entry["bounds"]
+            hydrated += 1
+    return hydrated
 
 
 def _walk_snapshot_matches(
@@ -3475,7 +3592,13 @@ def _walk_snapshot_matches(
     n_name = str(node.get("name") or "")
     n_val = str(node.get("value") or "")
     n_desc = str(node.get("description") or "")
-    n_nid = str(node.get("native_id") or "")
+    n_nid = ""
+    for _nid_key in ("native_id", "automation_id"):
+        _raw_nid = node.get(_nid_key)
+        _unwrapped = str(_raw_nid.get("value") or "") if isinstance(_raw_nid, dict) else str(_raw_nid or "")
+        if _unwrapped:
+            n_nid = _unwrapped
+            break
     n_text = " ".join(p for p in (n_name, n_val, n_desc) if p)
 
     matched = (
@@ -3575,7 +3698,10 @@ def gui_find(
     gui_overlay.heartbeat(session_id=_resolve_optional_session_id())
     with _NO_LOCK:
         _require_desktop()
-        window = _window(window_id, auto_restore=True) if window_id else None
+        try:
+            window = _window(window_id, auto_restore=True) if window_id else None
+        except gui_overlay.UserCancelledError as exc:
+            return dict(exc.payload)
         is_heavy_electron = _is_heavy_electron_target(window, app)
         ocr_query = (name or text or "").strip()
         auto_ocr = (
@@ -3740,9 +3866,12 @@ def gui_find(
             cmd += ["--root", root]
         if first and region is None:
             cmd.append("--first")
-        elif limit != 50:
+        elif region is None and limit != 50:
+            cmd += ["--limit", str(limit)]
+        elif region is not None and (limit == 0 or limit > 50):
             cmd += ["--limit", str(limit)]
 
+        find_deadline = time.monotonic() + (eff_timeout_ms / 1000.0)
         uia_failed_reason = None
         try:
             result = _driver(*cmd, timeout=max(8.0, eff_timeout_ms / 1000.0 + 4.0), retry_transient=not auto_ocr)
@@ -3750,7 +3879,9 @@ def gui_find(
             result = {"ok": False, "error": str(exc)}
             uia_failed_reason = "uia_timeout_or_error"
 
-        # Optional region filtering on UIA matches when bounds are present
+        # Strict region filtering on UIA matches:
+        # 1) Zero-subprocess <0.5ms hydration from agent-desktop refmap.json (works at depth 25+, with --root & app=...)
+        # 2) Bounded, cancellable, deadline-aware `get --property bounds` fallback only for refs still lacking bounds
         data_obj = result.get("data") if isinstance(result, dict) else None
         raw_matches: list[Any] = []
         if isinstance(data_obj, dict):
@@ -3759,15 +3890,58 @@ def gui_find(
             elif isinstance(data_obj.get("match"), dict):
                 raw_matches = [data_obj["match"]]
         if region is not None and raw_matches:
+            _hydrate_bounds_from_refmap(raw_matches)
+            already_overlapping = sum(
+                1
+                for m in raw_matches
+                if isinstance(m, dict) and _bounds_overlaps_region(m.get("bounds"), region)
+            )
+            missing_bounds = [
+                m
+                for m in raw_matches
+                if isinstance(m, dict) and m.get("bounds") is None and m.get("ref_id")
+            ]
+            max_get_calls = 12
+            if missing_bounds and not (eff_limit > 0 and already_overlapping >= eff_limit):
+                for m in missing_bounds[:max_get_calls]:
+                    if eff_limit > 0 and already_overlapping >= eff_limit:
+                        break
+                    try:
+                        gui_overlay.check_cancelled()
+                    except gui_overlay.UserCancelledError as exc:
+                        return dict(exc.payload)
+                    rem_s = find_deadline - time.monotonic()
+                    if rem_s <= 0.15:
+                        break
+                    try:
+                        b_res = _driver(
+                            "get",
+                            str(m["ref_id"]),
+                            "--property",
+                            "bounds",
+                            timeout=min(6.0, max(1.0, rem_s)),
+                            retry_transient=False,
+                        )
+                    except Exception:
+                        b_res = None
+                    if isinstance(b_res, dict) and b_res.get("ok"):
+                        b_data = b_res.get("data")
+                        b_val = (
+                            (b_data.get("value") if isinstance(b_data, dict) else None)
+                            or (b_data.get("bounds") if isinstance(b_data, dict) else None)
+                            or b_res.get("bounds")
+                        )
+                        if isinstance(b_val, (dict, list, tuple)):
+                            m["bounds"] = b_val
+                            if _bounds_overlaps_region(b_val, region):
+                                already_overlapping += 1
             filtered_m = [
                 m
                 for m in raw_matches
-                if not isinstance(m, dict)
-                or m.get("bounds") is None
-                or _bounds_overlaps_region(m.get("bounds"), region)
+                if isinstance(m, dict) and _bounds_overlaps_region(m.get("bounds"), region)
             ]
-            if first and filtered_m:
-                filtered_m = filtered_m[:1]
+            if eff_limit > 0 and len(filtered_m) > eff_limit:
+                filtered_m = filtered_m[:eff_limit]
             if isinstance(data_obj, dict):
                 data_obj["matches"] = filtered_m
                 data_obj["count"] = len(filtered_m)
@@ -3805,7 +3979,10 @@ def gui_get(
     gui_overlay.heartbeat(session_id=_resolve_optional_session_id())
     with _NO_LOCK:
         _require_desktop()
-        window = _window(window_id, auto_restore=True) if window_id else None
+        try:
+            window = _window(window_id, auto_restore=True) if window_id else None
+        except gui_overlay.UserCancelledError as exc:
+            return dict(exc.payload)
         return _call_ref_driver(ref, window, lambda r: ("get", r, "--property", property), retry_transient=True)
 
 
@@ -4635,6 +4812,7 @@ def gui_batch(
                                 lang=ocr_lang,
                                 region=ocr_reg,
                                 monitor_index=ocr_mon,
+                                _ocr_index=max(0, ocr_idx),
                             )
                             if not w_res.get("ok"):
                                 res = w_res
@@ -4683,6 +4861,7 @@ def gui_batch(
                                 window_id=None if use_scr_ocr else ocr_wid,
                                 lang=ocr_lang,
                                 click=False,
+                                index=max(0, ocr_idx),
                                 screen=use_scr_ocr,
                                 region=ocr_reg,
                                 monitor_index=ocr_mon,
@@ -4948,6 +5127,8 @@ def gui_batch(
                         meta["image_index"] = len(captured_images)
                         captured_images.append(Image(data=jpeg_bytes, format="jpeg").to_image_content())
                     screenshot_after_meta = meta
+                except gui_overlay.UserCancelledError:
+                    raise
                 except Exception as exc:
                     screenshot_after_meta = {"ok": False, "error": str(exc)}
         except (gui_overlay.UserCancelledError, gui_overlay.DesktopBusyError) as exc:
@@ -5097,6 +5278,7 @@ def _build_script_bindings() -> dict[str, Any]:
         "scroll": gui_scroll,
         "drag": gui_drag,
         "wait": gui_wait,
+        "wait_impl": _gui_wait_impl,
         "handle_file_dialog": _handle_file_dialog_impl,
         "clipboard": gui_clipboard,
         "system": gui_system,
@@ -5305,9 +5487,18 @@ def gui_script(
         if wid:
             gui_overlay.register_task_window(wid, session_id=sid)
 
+    prev_escalate = getattr(_AUDIT_CTX, "on_escalate_mutating", None)
+    escalated_mutating_count = 0
+
+    def _escalate_mutating(label: str, wid: str | None, app_name: str | None) -> None:
+        nonlocal escalated_mutating_count
+        _ensure_mutating_lease(label, wid, app_name)
+        escalated_mutating_count += 1
+
     with _NO_LOCK:
         _AUDIT_CTX.depth = prev_audit_depth + 1
         _AUDIT_CTX.session_id = sid
+        _AUDIT_CTX.on_escalate_mutating = _escalate_mutating
         try:
             exec_res = gui_script_engine.execute_script(
                 code=code,
@@ -5318,9 +5509,12 @@ def gui_script(
                 max_actions=max_actions,
                 on_before_mutating=_ensure_mutating_lease,
             )
+            if escalated_mutating_count:
+                exec_res["mutating_count"] = int(exec_res.get("mutating_count", 0)) + escalated_mutating_count
         finally:
             _AUDIT_CTX.depth = prev_audit_depth
             _AUDIT_CTX.session_id = prev_audit_sid
+            _AUDIT_CTX.on_escalate_mutating = prev_escalate
             if lease_op is not None and lease_acquired:
                 try:
                     lease_op.__exit__(None, None, None)
@@ -5469,10 +5663,50 @@ def gui_system(
                 cmd += ["--app", app]
             if text:
                 cmd += ["--text", text]
-            res = _driver(*cmd, retry_transient=True)
-            if not res.get("ok"):
-                res["headless_attempt"] = headless
-            return res
+
+            def _headed_list_notifications() -> dict:
+                res = _driver(*cmd, retry_transient=True)
+                if not res.get("ok"):
+                    res["headless_attempt"] = headless
+                return res
+
+            t0_h = time.perf_counter()
+            cur_depth = getattr(_AUDIT_CTX, "depth", 0)
+            cur_sid = getattr(_AUDIT_CTX, "session_id", None) or _resolve_session_id(None)
+            escalator = getattr(_AUDIT_CTX, "on_escalate_mutating", None)
+            if callable(escalator):
+                try:
+                    escalator("系统 list_notifications", None, app)
+                except (gui_overlay.UserCancelledError, gui_overlay.DesktopBusyError) as exc:
+                    headed_res = dict(exc.payload)
+                    return headed_res
+            headed_res = _run_guarded(
+                "系统 list_notifications",
+                _headed_list_notifications,
+                mutating=True,
+                show_hud=True,
+                suppress_focus_restore=False,
+                session_id=cur_sid,
+            )
+            if cur_depth <= 1:
+                ok_val = bool(headed_res.get("ok", True)) if isinstance(headed_res, dict) else True
+                base_sum = gui_audit.redact_summary(
+                    "gui_system",
+                    {"action": "list_notifications", "app": app, "limit": limit},
+                )
+                gui_audit.record_action(
+                    tool="gui_system",
+                    session_id=cur_sid,
+                    task=gui_overlay.current_task(session_id=cur_sid),
+                    window_id=None,
+                    window_title=None,
+                    app_name=app,
+                    summary=f"{base_sum} (headed_fallback)" if base_sum else "action=list_notifications (headed_fallback)",
+                    ok=ok_val,
+                    error_code=None if ok_val else _extract_error_code(headed_res),
+                    elapsed_ms=(time.perf_counter() - t0_h) * 1000.0,
+                )
+            return headed_res
 
         if action == "dismiss_notification":
             if (index is None or index < 1) and (notification_id is None or notification_id <= 0):
@@ -6530,12 +6764,13 @@ def gui_office(
         Field(
             description=(
                 "Action-specific options dict: "
-                "excel_read{include_formulas, max_rows, max_cols}; "
+                "excel_read{include_formulas, max_rows, max_cols, value_mode:'typed'|'raw'|'formatted', start_row, visible_only}; "
                 "excel_write{create_sheet, autofit}; "
                 "excel_format{bold, italic, font_size, font_color:'#RRGGBB', bg_color:'#RRGGBB', number_format, autofit} (at least 1 required); "
-                "word_read{include_tables, max_paragraphs, max_chars}; "
+                "word_read{include_tables, max_paragraphs, max_chars, start_paragraph}; "
                 "word_replace{find_text, replace_text, match_case, replace_all} (find_text & replace_text required); "
                 "word_insert{position:'start'|'end'|'after_text'|'before_text', anchor_text, style, table_data, bold_header}; "
+                "ppt_read{start_slide, max_slides}; "
                 "ppt_write{target:'title'|'body'|'notes', shape_index, shape_name, find_text, replace_text}; "
                 "ppt_add_slide{title, body, notes, layout, position}."
             )

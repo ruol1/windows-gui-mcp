@@ -14,6 +14,7 @@ links, query CSS/Shadow-DOM, click, fill, navigate, eval JS, resource timing, co
 from __future__ import annotations
 
 from collections import deque
+import re
 import threading
 import time
 from typing import Any
@@ -26,6 +27,8 @@ _LOCK = threading.RLock()
 _CMD_COND = threading.Condition(_LOCK)
 _PENDING_CMDS: deque[dict[str, Any]] = deque()
 _WAITERS: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
+_DISCONNECT_EPOCH = 0
+_POLL_EPOCHS: dict[str, int] = {}
 
 _CLIENT_STATE: dict[str, Any] = {
     "connected_at": 0.0,
@@ -38,11 +41,13 @@ _CLIENT_STATE: dict[str, Any] = {
 
 
 def compact_tab_url(raw_url: str, max_len: int = 120) -> tuple[str, bool]:
-    """Strip query secrets and cap overly long SPA hash/signed URLs for compact overview payloads."""
+    """Strip authority credentials (user:pass@) and query secrets, and cap long URLs for compact overview payloads."""
     s = str(raw_url or "")
-    had_query = "?" in s
-    base = s.split("?", 1)[0]
-    truncated = had_query
+    s_no_auth = re.sub(r"^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/?#]+@", r"\1", s)
+    had_auth = s_no_auth != s
+    had_query = "?" in s_no_auth
+    base = s_no_auth.split("?", 1)[0]
+    truncated = had_query or had_auth
     if len(base) > max_len:
         base = base[:max_len]
         truncated = True
@@ -113,10 +118,24 @@ def handle_poll(
     """
     Long-poll endpoint handler invoked by the extension's background service worker.
     Updates heartbeat/tab snapshot immediately and returns the next queued command (or None).
+    Supersedes any earlier orphaned long-poll for the same `client_id` (and exits immediately
+    without touching `last_seen` or popping `_PENDING_CMDS` if superseded or disconnected).
     """
     wait_s = max(0.0, min(25.0, float(wait_ms) / 1000.0))
+    cid_key = (
+        str(client_info.get("client_id") or "").strip()[:64]
+        if isinstance(client_info, dict)
+        else ""
+    ) or "__default__"
     now = time.monotonic()
     with _CMD_COND:
+        my_disconnect_epoch = _DISCONNECT_EPOCH
+        if len(_POLL_EPOCHS) >= 64 and cid_key not in _POLL_EPOCHS:
+            _POLL_EPOCHS.pop(next(iter(_POLL_EPOCHS)), None)
+        my_poll_epoch = _POLL_EPOCHS.get(cid_key, 0) + 1
+        _POLL_EPOCHS[cid_key] = my_poll_epoch
+        _CMD_COND.notify_all()
+
         if float(_CLIENT_STATE.get("last_seen") or 0.0) <= 0.0 or (now - float(_CLIENT_STATE["last_seen"])) > _CONNECTED_TTL_S:
             _CLIENT_STATE["connected_at"] = now
         _CLIENT_STATE["last_seen"] = now
@@ -137,10 +156,14 @@ def handle_poll(
         if wait_s > 0.0:
             deadline = time.monotonic() + wait_s
             while not _PENDING_CMDS:
+                if _DISCONNECT_EPOCH != my_disconnect_epoch or _POLL_EPOCHS.get(cid_key, 0) != my_poll_epoch:
+                    return {"ok": True, "command": None, "superseded": True}
                 rem = deadline - time.monotonic()
                 if rem <= 0.0:
                     break
                 _CMD_COND.wait(timeout=rem)
+            if _DISCONNECT_EPOCH != my_disconnect_epoch or _POLL_EPOCHS.get(cid_key, 0) != my_poll_epoch:
+                return {"ok": True, "command": None, "superseded": True}
             _CLIENT_STATE["last_seen"] = time.monotonic()
             if _PENDING_CMDS:
                 cmd = _PENDING_CMDS.popleft()
@@ -161,12 +184,15 @@ def handle_reply(
         return {"ok": False, "error": "Missing command id."}
     payload = dict(result) if isinstance(result, dict) else {"ok": False, "error": "Invalid extension reply payload."}
     with _LOCK:
+        waiter = _WAITERS.get(cid)
+        if waiter is None and float(_CLIENT_STATE.get("last_seen") or 0.0) <= 0.0:
+            # Never resurrect a disconnected bridge from an orphaned late reply
+            return {"ok": True, "delivered": False}
         _CLIENT_STATE["last_seen"] = time.monotonic()
         if isinstance(tabs, list):
             _CLIENT_STATE["tabs"] = _sanitize_tabs(tabs)
         elif isinstance(payload.get("tabs"), list):
             _CLIENT_STATE["tabs"] = _sanitize_tabs(payload["tabs"])
-        waiter = _WAITERS.get(cid)
         if waiter is not None:
             evt, box = waiter
             box["result"] = payload
@@ -177,13 +203,17 @@ def handle_reply(
 
 def handle_disconnect() -> dict[str, Any]:
     """Explicitly mark extension disconnected (e.g., toggled off in extension popup)."""
+    global _DISCONNECT_EPOCH
     with _CMD_COND:
+        _DISCONNECT_EPOCH += 1
+        _POLL_EPOCHS.clear()
         _CLIENT_STATE["last_seen"] = 0.0
         _CLIENT_STATE["tabs"] = []
         _PENDING_CMDS.clear()
         for evt, box in list(_WAITERS.values()):
             box["result"] = {"ok": False, "extension_connected": False, "error": "Browser extension disconnected."}
             evt.set()
+        _WAITERS.clear()
         _CMD_COND.notify_all()
     return {"ok": True, "connected": False}
 
@@ -245,7 +275,10 @@ def call(
 
 def reset() -> None:
     """Clear all in-memory extension bridge state (used by tests & gui_recover)."""
+    global _DISCONNECT_EPOCH
     with _CMD_COND:
+        _DISCONNECT_EPOCH += 1
+        _POLL_EPOCHS.clear()
         _PENDING_CMDS.clear()
         for evt, box in list(_WAITERS.values()):
             box["result"] = {"ok": False, "extension_connected": False, "error": "Browser extension bridge reset."}

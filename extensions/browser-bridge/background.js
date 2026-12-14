@@ -6,6 +6,9 @@ const DEFAULT_BASE_URL = "http://127.0.0.1:18765";
 const KEEPALIVE_ALARM = "wgui-bridge-keepalive";
 
 let polling = false;
+let pollGeneration = 0;
+let pollAbortController = null;
+let cachedClientId = "";
 let lastConnected = false;
 let lastError = "";
 
@@ -16,6 +19,32 @@ function isAllowedLoopback(urlStr) {
   } catch {
     return false;
   }
+}
+
+async function ensureClientId() {
+  if (cachedClientId) return cachedClientId;
+  try {
+    const data = await chrome.storage.local.get({ clientId: "" });
+    const existing = String((data && data.clientId) || "").trim();
+    if (existing) {
+      cachedClientId = existing.slice(0, 64);
+      return cachedClientId;
+    }
+  } catch {}
+  let gen = "";
+  try {
+    if (typeof crypto !== "undefined" && crypto && typeof crypto.randomUUID === "function") {
+      gen = `ext-${crypto.randomUUID()}`;
+    }
+  } catch {}
+  if (!gen) {
+    gen = `ext-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+  cachedClientId = gen.slice(0, 64);
+  try {
+    await chrome.storage.local.set({ clientId: cachedClientId });
+  } catch {}
+  return cachedClientId;
 }
 
 async function getConfig() {
@@ -31,17 +60,69 @@ async function getConfig() {
   };
 }
 
-function updateBadge(connected, enabled) {
+function updateBadge(connected, enabled, connecting = false) {
   if (!enabled) {
     chrome.action.setBadgeText({ text: "" });
     return;
   }
-  chrome.action.setBadgeText({ text: connected ? "ON" : "!" });
-  chrome.action.setBadgeBackgroundColor({ color: connected ? "#059669" : "#DC2626" });
+  if (connected) {
+    chrome.action.setBadgeText({ text: "ON" });
+    chrome.action.setBadgeBackgroundColor({ color: "#059669" });
+    return;
+  }
+  if (connecting) {
+    chrome.action.setBadgeText({ text: "..." });
+    chrome.action.setBadgeBackgroundColor({ color: "#D97706" });
+    return;
+  }
+  chrome.action.setBadgeText({ text: "!" });
+  chrome.action.setBadgeBackgroundColor({ color: "#DC2626" });
 }
 
-function sleepMs(ms) {
-  return new Promise((r) => setTimeout(r, ms));
+function sleepMs(ms, signal = null) {
+  return new Promise((resolve) => {
+    if (signal && signal.aborted) {
+      resolve();
+      return;
+    }
+    let onAbort = null;
+    const tid = setTimeout(() => {
+      if (signal && onAbort) {
+        try {
+          signal.removeEventListener("abort", onAbort);
+        } catch {}
+      }
+      resolve();
+    }, ms);
+    if (signal && typeof signal.addEventListener === "function") {
+      onAbort = () => {
+        clearTimeout(tid);
+        resolve();
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
+function abortActivePoll() {
+  if (pollAbortController) {
+    const ctrl = pollAbortController;
+    pollAbortController = null;
+    try {
+      ctrl.abort();
+    } catch {}
+  }
+}
+
+function stopPollLoop() {
+  pollGeneration += 1;
+  abortActivePoll();
+  polling = false;
+}
+
+function restartPollLoop() {
+  stopPollLoop();
+  pollLoop();
 }
 
 function raceWithTimeout(promise, ms, sentinel) {
@@ -1973,7 +2054,7 @@ function pageGetText(selector, includeLinks, maxChars) {
 function pageNetworkEntries(limit) {
   const cap = Math.max(1, Math.min(200, Number(limit) || 30));
   const entries = (performance.getEntriesByType("resource") || []).slice(-cap).map((e) => ({
-    name: String(e.name || "").split("?")[0],
+    name: String(e.name || "").replace(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/?#]+@/, "$1").split(/[?#]/)[0],
     initiatorType: e.initiatorType || "",
     duration_ms: Math.round((e.duration || 0) * 10) / 10,
     transferSize: e.transferSize || 0,
@@ -4224,61 +4305,152 @@ async function executeCommand(cmd) {
 
 async function pollLoop() {
   if (polling) return;
+  const myGen = pollGeneration;
   polling = true;
   try {
-    while (true) {
+    while (myGen === pollGeneration) {
       const cfg = await getConfig();
-      if (!cfg.enabled || !cfg.token || !isAllowedLoopback(cfg.baseUrl)) {
+      if (myGen !== pollGeneration) break;
+      if (!cfg.enabled) {
         lastConnected = false;
-        updateBadge(false, cfg.enabled);
+        lastError = "";
+        updateBadge(false, false);
         break;
       }
+      if (!cfg.token) {
+        lastConnected = false;
+        lastError = "Missing Bearer token (copy from http_token.txt).";
+        updateBadge(false, true);
+        break;
+      }
+      if (!isAllowedLoopback(cfg.baseUrl)) {
+        lastConnected = false;
+        lastError = "Only loopback http://127.0.0.1:<port> is permitted.";
+        updateBadge(false, true);
+        break;
+      }
+      const isHandshake = !lastConnected;
+      const waitMs = isHandshake ? 0 : 20000;
+      if (isHandshake && !lastError) {
+        updateBadge(false, true, true);
+      }
+      const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+      pollAbortController = ctrl;
+      let timedOut = false;
+      let fetchTimeoutId = ctrl
+        ? setTimeout(() => {
+            timedOut = true;
+            try {
+              ctrl.abort();
+            } catch {}
+          }, isHandshake ? 6000 : 28000)
+        : null;
       try {
         const tabs = await listTabSummaries();
-        const resp = await fetch(`${cfg.baseUrl}/ext/poll`, {
+        if (myGen !== pollGeneration) break;
+        const clientId = await ensureClientId();
+        if (myGen !== pollGeneration) break;
+        const fetchOpts = {
           method: "POST",
           headers: {
             "Authorization": `Bearer ${cfg.token}`,
             "Content-Type": "application/json",
           },
           body: JSON.stringify({
-            wait_ms: 20000,
+            wait_ms: waitMs,
             client_info: {
+              client_id: clientId,
               browser: navigator.userAgent.includes("Edg/") ? "Edge" : "Chrome",
               extension_version: EXT_VERSION,
               tabs,
             },
           }),
-        });
+        };
+        if (ctrl) fetchOpts.signal = ctrl.signal;
+        const resp = await fetch(`${cfg.baseUrl}/ext/poll`, fetchOpts);
+        if (myGen !== pollGeneration) break;
         if (!resp.ok) {
           throw new Error(`HTTP ${resp.status}`);
         }
         const data = await resp.json();
+        if (fetchTimeoutId !== null) {
+          clearTimeout(fetchTimeoutId);
+          fetchTimeoutId = null;
+        }
+        if (pollAbortController === ctrl) {
+          pollAbortController = null;
+        }
+        if (myGen !== pollGeneration) break;
         lastConnected = true;
         lastError = "";
         updateBadge(true, true);
 
         if (data && data.command && data.command.id) {
           const result = await executeCommand(data.command);
+          if (myGen !== pollGeneration) break;
           const freshTabs = await listTabSummaries().catch(() => []);
-          await fetch(`${cfg.baseUrl}/ext/reply`, {
-            method: "POST",
-            headers: {
-              "Authorization": `Bearer ${cfg.token}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({ id: data.command.id, result, tabs: freshTabs }),
-          });
+          if (myGen !== pollGeneration) break;
+          const replyCtrl = typeof AbortController === "function" ? new AbortController() : null;
+          pollAbortController = replyCtrl;
+          const replyTimer = replyCtrl
+            ? setTimeout(() => {
+                try {
+                  replyCtrl.abort();
+                } catch {}
+              }, 10000)
+            : null;
+          try {
+            const replyOpts = {
+              method: "POST",
+              headers: {
+                "Authorization": `Bearer ${cfg.token}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({ id: data.command.id, result, tabs: freshTabs }),
+            };
+            if (replyCtrl) replyOpts.signal = replyCtrl.signal;
+            await fetch(`${cfg.baseUrl}/ext/reply`, replyOpts);
+          } finally {
+            if (replyTimer !== null) clearTimeout(replyTimer);
+            if (pollAbortController === replyCtrl) {
+              pollAbortController = null;
+            }
+          }
         }
       } catch (err) {
+        if (fetchTimeoutId !== null) {
+          clearTimeout(fetchTimeoutId);
+          fetchTimeoutId = null;
+        }
+        if (pollAbortController === ctrl) {
+          pollAbortController = null;
+        }
+        if (myGen !== pollGeneration) break;
         lastConnected = false;
-        lastError = String(err && err.message ? err.message : err);
+        lastError = timedOut
+          ? "Connection timed out waiting for local daemon."
+          : String(err && err.message ? err.message : err);
         updateBadge(false, true);
-        await sleepMs(3000);
+        const sleepCtrl = typeof AbortController === "function" ? new AbortController() : null;
+        pollAbortController = sleepCtrl;
+        await sleepMs(3000, sleepCtrl ? sleepCtrl.signal : null);
+        if (pollAbortController === sleepCtrl) {
+          pollAbortController = null;
+        }
+      } finally {
+        if (fetchTimeoutId !== null) {
+          clearTimeout(fetchTimeoutId);
+          fetchTimeoutId = null;
+        }
+        if (pollAbortController === ctrl) {
+          pollAbortController = null;
+        }
       }
     }
   } finally {
-    polling = false;
+    if (myGen === pollGeneration) {
+      polling = false;
+    }
   }
 }
 
@@ -4303,10 +4475,26 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   (async () => {
     if (msg && msg.type === "get_state") {
       const cfg = await getConfig();
-      sendResponse({ ...cfg, connected: lastConnected, lastError });
+      if (cfg.enabled) {
+        if (!cfg.token) {
+          lastConnected = false;
+          lastError = "Missing Bearer token (copy from http_token.txt).";
+          updateBadge(false, true);
+        } else if (!isAllowedLoopback(cfg.baseUrl)) {
+          lastConnected = false;
+          lastError = "Only loopback http://127.0.0.1:<port> is permitted.";
+          updateBadge(false, true);
+        } else if (!polling) {
+          chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 1 });
+          pollLoop();
+        }
+      }
+      const connecting = Boolean(cfg.enabled && !lastConnected && !lastError && polling);
+      sendResponse({ ...cfg, connected: lastConnected, connecting, lastError });
       return;
     }
     if (msg && msg.type === "save_config") {
+      const prevCfg = await getConfig();
       const next = {
         enabled: Boolean(msg.enabled),
         baseUrl: String(msg.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, ""),
@@ -4317,21 +4505,49 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return;
       }
       await chrome.storage.local.set(next);
-      if (!next.enabled && next.token) {
-        await releaseWakeTab(null).catch(() => {});
-        try {
-          await fetch(`${next.baseUrl}/ext/disconnect`, {
-            method: "POST",
-            headers: { "Authorization": `Bearer ${next.token}` },
-          });
-        } catch {}
+      if (!next.enabled) {
+        stopPollLoop();
+        const disableGen = pollGeneration;
         lastConnected = false;
+        lastError = "";
         updateBadge(false, false);
-      } else if (next.enabled) {
+        await releaseWakeTab(null).catch(() => {});
+        const discToken = next.token || prevCfg.token;
+        const discBaseUrl = isAllowedLoopback(next.baseUrl) ? next.baseUrl : prevCfg.baseUrl;
+        if (disableGen === pollGeneration && discToken && isAllowedLoopback(discBaseUrl)) {
+          const discCtrl = typeof AbortController === "function" ? new AbortController() : null;
+          const discTimer = discCtrl
+            ? setTimeout(() => {
+                try {
+                  discCtrl.abort();
+                } catch {}
+              }, 1500)
+            : null;
+          try {
+            const discOpts = {
+              method: "POST",
+              headers: { "Authorization": `Bearer ${discToken}` },
+            };
+            if (discCtrl) discOpts.signal = discCtrl.signal;
+            await fetch(`${discBaseUrl}/ext/disconnect`, discOpts);
+          } catch {}
+          finally {
+            if (discTimer !== null) clearTimeout(discTimer);
+          }
+        }
+      } else if (!next.token) {
+        stopPollLoop();
+        lastConnected = false;
+        lastError = "Missing Bearer token (copy from http_token.txt).";
+        updateBadge(false, true);
+      } else {
+        lastConnected = false;
+        lastError = "";
         chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 1 });
-        pollLoop();
+        restartPollLoop();
       }
-      sendResponse({ ok: true });
+      const connecting = Boolean(next.enabled && !lastConnected && !lastError && polling);
+      sendResponse({ ok: true, connected: lastConnected, connecting, lastError });
       return;
     }
     if (msg && msg.type === "test_connection") {

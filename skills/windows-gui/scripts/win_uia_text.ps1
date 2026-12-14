@@ -11,6 +11,28 @@ param(
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
+# Align standalone UIA BoundingRectangle output with physical Per-Monitor V2 DPI coordinates.
+try {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class WinGuiUiaTextDpi {
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+    [DllImport("shcore.dll")]
+    private static extern int SetProcessDpiAwareness(int awareness);
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDPIAware();
+    public static void Enable() {
+        try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch {}
+        try { if (SetProcessDpiAwareness(2) == 0) return; } catch {}
+        try { SetProcessDPIAware(); } catch {}
+    }
+}
+'@
+    [WinGuiUiaTextDpi]::Enable()
+} catch {}
+
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
