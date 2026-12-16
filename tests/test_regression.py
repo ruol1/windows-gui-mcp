@@ -18,6 +18,7 @@ from __future__ import annotations
 import ast
 import atexit
 import base64
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -34,7 +35,7 @@ import time
 from typing import Any
 import unittest
 from unittest import mock
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -61,6 +62,10 @@ if os.environ.get("WGUI_TEST_STATE_ISOLATED") != "1":
 
 import browser_ext_bridge
 import cdp_bridge
+if __package__:
+    from . import browser_fixture
+else:
+    import browser_fixture
 import desktop_scope
 import gui_assist
 import gui_audit
@@ -4811,7 +4816,7 @@ class TestGroup15V26BrowserSpaAndApiConsistency(unittest.TestCase):
 const fs = require('fs');
 const vm = require('vm');
 const src = fs.readFileSync(process.argv[1], 'utf8');
-const m = src.match(/async function pageEvalJs[\s\S]*?\n\}\n/);
+const m = src.match(/async function pageEvalJs[\s\S]*?\r?\n\}\r?\n/);
 if (!m) { console.error('pageEvalJs not found'); process.exit(2); }
 const ctx = { Promise, setTimeout, clearTimeout, JSON, Error, String, Number, Math, Object, Function };
 vm.createContext(ctx);
@@ -4980,18 +4985,6 @@ vm.runInContext(m[0], ctx);
         import http.server
         import socketserver
 
-        exe = None
-        for cand in ("chrome", "msedge"):
-            try:
-                p = desktop_scope.launch_executable(cand)
-                if isinstance(p, Path) and p.is_file():
-                    exe = p
-                    break
-            except Exception:
-                continue
-        if exe is None:
-            self.skipTest("Chrome/Edge not installed.")
-
         spa_html = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>校招网申模拟 SPA</title>
 <style>
@@ -5045,39 +5038,19 @@ vm.runInContext(m[0], ctx);
             def log_message(self, *args):
                 pass
 
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2:
-            s1.bind(("127.0.0.1", 0))
-            http_port = int(s1.getsockname()[1])
-            s2.bind(("127.0.0.1", 0))
-            cdp_port = int(s2.getsockname()[1])
+        with browser_fixture.suite_browser.page() as cdp_port, tempfile.TemporaryDirectory(prefix="wgui-v26-spa-") as tmp:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1:
+                s1.bind(("127.0.0.1", 0))
+                http_port = int(s1.getsockname()[1])
 
-        socketserver.TCPServer.allow_reuse_address = True
-        srv = socketserver.TCPServer(("127.0.0.1", http_port), _H)
-        th = threading.Thread(target=srv.serve_forever, daemon=True)
-        th.start()
-
-        with tempfile.TemporaryDirectory(prefix="wgui-v26-spa-") as tmp:
+            socketserver.TCPServer.allow_reuse_address = True
+            srv = socketserver.TCPServer(("127.0.0.1", http_port), _H)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
             pdf_file = Path(tmp) / "campus_cv.pdf"
             pdf_file.write_bytes(b"%PDF-1.4\n%campus\n")
-            prof = Path(tmp) / "prof"
             url_spa = f"http://127.0.0.1:{http_port}/apply"
             url_next = f"http://127.0.0.1:{http_port}/next"
-            proc = subprocess.Popen(
-                [
-                    str(exe),
-                    "--headless=new",
-                    "--disable-gpu",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    f"--remote-debugging-port={cdp_port}",
-                    f"--user-data-dir={prof}",
-                    url_spa,
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
             try:
                 deadline = time.monotonic() + 12.0
                 ready = False
@@ -5160,11 +5133,7 @@ vm.runInContext(m[0], ctx);
                 self.assertTrue(nav_force["ok"] and "/next" in (nav_force.get("url") or ""), nav_force)
             finally:
                 srv.shutdown()
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=3)
-                except Exception:
-                    proc.kill()
+                srv.server_close()
 
     def test_dismiss_dialog_short_timeout_no_page_enable_and_win32_fallback(self):
         """Verify dismiss_dialog avoids blocking Page.enable and auto-falls back to Win32 Enter/Esc on timeout."""
@@ -5531,18 +5500,6 @@ class TestGroup16V26Wave2LiveFeedbackUpgrades(unittest.TestCase):
         import http.server
         import socketserver
 
-        exe = None
-        for cand in ("chrome", "msedge"):
-            try:
-                p = desktop_scope.launch_executable(cand)
-                if isinstance(p, Path) and p.is_file():
-                    exe = p
-                    break
-            except Exception:
-                continue
-        if exe is None:
-            self.skipTest("Chrome/Edge not installed.")
-
         main_html = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>Wave2 E2E Bench</title>
 <style>
@@ -5642,37 +5599,17 @@ class TestGroup16V26Wave2LiveFeedbackUpgrades(unittest.TestCase):
             daemon_threads = True
             allow_reuse_address = True
 
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2:
-            s1.bind(("127.0.0.1", 0))
-            http_port = int(s1.getsockname()[1])
-            s2.bind(("127.0.0.1", 0))
-            cdp_port = int(s2.getsockname()[1])
+        with browser_fixture.suite_browser.page() as cdp_port:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1:
+                s1.bind(("127.0.0.1", 0))
+                http_port = int(s1.getsockname()[1])
 
-        srv = _ThreadedHTTPServer(("127.0.0.1", http_port), _Wave2Handler)
-        th = threading.Thread(target=srv.serve_forever, daemon=True)
-        th.start()
-
-        with tempfile.TemporaryDirectory(prefix="wgui-v26-w2-") as tmp:
-            prof = Path(tmp) / "prof"
+            srv = _ThreadedHTTPServer(("127.0.0.1", http_port), _Wave2Handler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
             url_main = f"http://127.0.0.1:{http_port}/bench"
             url_arrived = f"http://127.0.0.1:{http_port}/arrived"
             url_blank = f"http://127.0.0.1:{http_port}/blank"
-            proc = subprocess.Popen(
-                [
-                    str(exe),
-                    "--headless=new",
-                    "--disable-gpu",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    f"--remote-debugging-port={cdp_port}",
-                    f"--user-data-dir={prof}",
-                    "about:blank",
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
             try:
                 deadline = time.monotonic() + 12.0
                 main_tab_id = None
@@ -5783,28 +5720,11 @@ class TestGroup16V26Wave2LiveFeedbackUpgrades(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=3)
-                except Exception:
-                    proc.kill()
 
     def test_live_headless_chrome_occluded_fallback_and_open_spy_e2e(self):
         """Real headless Chromium E2E for v2.6.1: occluded mousedown select_option, covered-trigger DOM retry, off-viewport fallback + window.open spy."""
         import http.server
         import socketserver
-
-        exe = None
-        for cand in ("chrome", "msedge"):
-            try:
-                p = desktop_scope.launch_executable(cand)
-                if isinstance(p, Path) and p.is_file():
-                    exe = p
-                    break
-            except Exception:
-                continue
-        if exe is None:
-            self.skipTest("Chrome/Edge not installed.")
 
         bench_html = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>v2.6.1 Occlusion & Fallback E2E</title>
@@ -5895,35 +5815,15 @@ class TestGroup16V26Wave2LiveFeedbackUpgrades(unittest.TestCase):
             daemon_threads = True
             allow_reuse_address = True
 
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2:
-            s1.bind(("127.0.0.1", 0))
-            http_port = int(s1.getsockname()[1])
-            s2.bind(("127.0.0.1", 0))
-            cdp_port = int(s2.getsockname()[1])
+        with browser_fixture.suite_browser.page() as cdp_port:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1:
+                s1.bind(("127.0.0.1", 0))
+                http_port = int(s1.getsockname()[1])
 
-        srv = _ThreadedSrv(("127.0.0.1", http_port), _H)
-        th = threading.Thread(target=srv.serve_forever, daemon=True)
-        th.start()
-
-        with tempfile.TemporaryDirectory(prefix="wgui-v261-e2e-") as tmp:
-            prof = Path(tmp) / "prof"
+            srv = _ThreadedSrv(("127.0.0.1", http_port), _H)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
             url_bench = f"http://127.0.0.1:{http_port}/bench"
-            proc = subprocess.Popen(
-                [
-                    str(exe),
-                    "--headless=new",
-                    "--disable-gpu",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    f"--remote-debugging-port={cdp_port}",
-                    f"--user-data-dir={prof}",
-                    url_bench,
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
             try:
                 deadline = time.monotonic() + 12.0
                 tab_id = None
@@ -6018,11 +5918,6 @@ class TestGroup16V26Wave2LiveFeedbackUpgrades(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=3)
-                except Exception:
-                    proc.kill()
 
     def test_activate_tab_focus_window_win32_disambiguation_fallback_and_cdp_parity(self):
         """Verify activate_tab(focus_window=False vs True): zero focus steal in bg, multi-window title/DPI disambiguation, Win32 force_focus, visibility convergence, graceful fallback, and CDP parity."""
@@ -6420,18 +6315,6 @@ vm.runInContext(bgSrc, ctx);
         """Real headless Chromium E2E verifying P0 (set_date false-positive fix + AntD v3 Date/Month/RangePicker + popup cleanup), P1 (strict CSP page), and P2 (multi-layer modal top-priority click_text) across BOTH cdp_bridge AND background.js functions."""
         import http.server
         import socketserver
-
-        exe = None
-        for cand in ("chrome", "msedge"):
-            try:
-                p = desktop_scope.launch_executable(cand)
-                if isinstance(p, Path) and p.is_file():
-                    exe = p
-                    break
-            except Exception:
-                continue
-        if exe is None:
-            self.skipTest("Chrome/Edge not installed.")
 
         antd_html = r"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>v2.6.3 AntD v3 DatePicker E2E</title>
@@ -6865,43 +6748,23 @@ vm.runInContext(bgSrc, ctx);
             daemon_threads = True
             allow_reuse_address = True
 
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2:
-            s1.bind(("127.0.0.1", 0))
-            http_port = int(s1.getsockname()[1])
-            s2.bind(("127.0.0.1", 0))
-            cdp_port = int(s2.getsockname()[1])
+        with browser_fixture.suite_browser.page() as cdp_port, tempfile.TemporaryDirectory(prefix="wgui-v263-e2e-") as tmp:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1:
+                s1.bind(("127.0.0.1", 0))
+                http_port = int(s1.getsockname()[1])
 
-        srv = _ThreadedSrv(("127.0.0.1", http_port), _H)
-        th = threading.Thread(target=srv.serve_forever, daemon=True)
-        th.start()
+            srv = _ThreadedSrv(("127.0.0.1", http_port), _H)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
 
-        bg_source = (PLUGIN_ROOT / "extensions" / "browser-bridge" / "background.js").read_text(encoding="utf-8")
-        page_set_date_src = self._extract_js_function(bg_source, "async function pageSetDate(")
-        page_click_text_src = self._extract_js_function(bg_source, "function pageClickText(")
-
-        with tempfile.TemporaryDirectory(prefix="wgui-v263-e2e-") as tmp:
-            prof = Path(tmp) / "prof"
+            bg_source = (PLUGIN_ROOT / "extensions" / "browser-bridge" / "background.js").read_text(encoding="utf-8")
+            page_set_date_src = self._extract_js_function(bg_source, "async function pageSetDate(")
+            page_click_text_src = self._extract_js_function(bg_source, "function pageClickText(")
             resume_pdf = Path(tmp) / "resume.pdf"
             resume_pdf.write_bytes(b"%PDF-1.4\n%test\n")
             url_antd = f"http://127.0.0.1:{http_port}/antd"
             url_modal = f"http://127.0.0.1:{http_port}/modal"
             url_csp = f"http://127.0.0.1:{http_port}/csp"
-            proc = subprocess.Popen(
-                [
-                    str(exe),
-                    "--headless=new",
-                    "--disable-gpu",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    f"--remote-debugging-port={cdp_port}",
-                    f"--user-data-dir={prof}",
-                    url_antd,
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
             try:
                 deadline = time.monotonic() + 12.0
                 tab_id = None
@@ -7116,11 +6979,6 @@ vm.runInContext(bgSrc, ctx);
             finally:
                 srv.shutdown()
                 srv.server_close()
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=3)
-                except Exception:
-                    proc.kill()
 
     def test_v263_background_cdp_zero_lease_and_zero_mutating_count_non_regression(self):
         """Verify background gui.cdp (set_date, click_text, eval_js, snapshot_form, get_text) keeps mutating_count == 0 and never acquires Desktop Lease."""
@@ -7505,18 +7363,6 @@ return w
         import http.server
         import socketserver
 
-        exe = None
-        for cand in ("chrome", "msedge"):
-            try:
-                p = desktop_scope.launch_executable(cand)
-                if isinstance(p, Path) and p.is_file():
-                    exe = p
-                    break
-            except Exception:
-                continue
-        if exe is None:
-            self.skipTest("Chrome/Edge not installed.")
-
         page_html = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>Direct CDP Wake E2E</title></head>
 <body>
@@ -7547,35 +7393,15 @@ return w
             daemon_threads = True
             allow_reuse_address = True
 
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2:
-            s1.bind(("127.0.0.1", 0))
-            http_port = int(s1.getsockname()[1])
-            s2.bind(("127.0.0.1", 0))
-            cdp_port = int(s2.getsockname()[1])
+        with browser_fixture.suite_browser.page() as cdp_port:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1:
+                s1.bind(("127.0.0.1", 0))
+                http_port = int(s1.getsockname()[1])
 
-        srv = _ThreadedSrv(("127.0.0.1", http_port), _H)
-        th = threading.Thread(target=srv.serve_forever, daemon=True)
-        th.start()
-
-        with tempfile.TemporaryDirectory(prefix="wgui-v264-wake-") as tmp:
-            prof = Path(tmp) / "prof"
+            srv = _ThreadedSrv(("127.0.0.1", http_port), _H)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
             url_page = f"http://127.0.0.1:{http_port}/detail"
-            proc = subprocess.Popen(
-                [
-                    str(exe),
-                    "--headless=new",
-                    "--disable-gpu",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    f"--remote-debugging-port={cdp_port}",
-                    f"--user-data-dir={prof}",
-                    url_page,
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
             try:
                 deadline = time.monotonic() + 12.0
                 tab_id = None
@@ -7627,11 +7453,6 @@ return w
                 cdp_bridge.release_wake_all_silent()
                 srv.shutdown()
                 srv.server_close()
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=3)
-                except Exception:
-                    proc.kill()
 
 
 # ---------------------------------------------------------------------------
@@ -10060,6 +9881,302 @@ Write-Output ($res | ConvertTo-Json -Depth 12 -Compress)
         self.assertEqual(s1["non_text_shapes"][0]["type_name"], "picture")
         self.assertEqual(s1["non_text_shapes"][0]["alt_text"], "Company Logo")
         self.assertTrue(s2["hidden"])
+
+
+@contextmanager
+def _dom_site(html: str):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(("<!doctype html>" + html).encode())
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .05}, daemon=True)
+        thread.start()
+        try:
+            yield server.server_port
+        finally:
+            server.shutdown()
+            thread.join(2)
+
+
+class TestBrowserFixtureIsolation(unittest.TestCase):
+    def test_profile_is_dedicated_stable_and_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, LOCALAPPDATA=tmp):
+            exe = Path("chrome.exe")
+            profile = browser_fixture._profile(exe)
+            self.assertEqual(browser_fixture._profile(exe), profile)
+            self.assertEqual(profile.parent.parent, Path(tmp))
+            (profile / ".test-browser").unlink()
+            with self.assertRaises(RuntimeError):
+                browser_fixture._profile(exe)
+
+    def test_launch_failure_does_not_create_a_loop(self):
+        fixture = browser_fixture.TestBrowser()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, LOCALAPPDATA=tmp), \
+                mock.patch.object(browser_fixture, "executable", return_value=Path("chrome.exe")), \
+                mock.patch.object(subprocess, "Popen", side_effect=OSError("test")) as launch:
+            with self.assertRaises(OSError):
+                fixture.start()
+            for _ in range(3):
+                with self.assertRaises(RuntimeError):
+                    fixture.start()
+            self.assertEqual(launch.call_count, 1)
+            self.assertIsNone(fixture.lock)
+
+    def test_shutdown_retains_lock_until_the_browser_has_stopped(self):
+        fixture = browser_fixture.TestBrowser()
+        fixture.proc = mock.Mock()
+        fixture.proc.poll.return_value = None
+        fixture.proc.wait.side_effect = subprocess.TimeoutExpired("test", 4)
+        lock = fixture.lock = mock.Mock()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            fixture.close()
+        fixture.proc.terminate.assert_called_once()
+        lock.close.assert_not_called()
+        fixture.proc.poll.return_value = 0
+        fixture.close()
+        lock.close.assert_called_once()
+
+    def test_context_cleanup_after_error_and_same_origin_isolation(self):
+        fixture = browser_fixture.suite_browser
+        with _dom_site("<title>Isolation</title>") as http:
+            url = f"http://127.0.0.1:{http}/"
+            with self.assertRaisesRegex(ValueError, "intentional"):
+                with fixture.page() as first:
+                    proc = fixture.proc
+                    tab_id = cdp_bridge.navigate(url, port=first)["tab_id"]
+                    self.assertTrue(cdp_bridge.eval_js(
+                        "localStorage.x='yes'; document.cookie='x=yes'; document.cookie==='x=yes'",
+                        port=first, tab_id=tab_id)["value"])
+                    with self.assertRaises(RuntimeError), fixture.page():
+                        pass
+                    extra = cdp_bridge.new_tab(url=url, port=first)
+                    self.assertTrue(extra["ok"])
+                    self.assertTrue(cdp_bridge.navigate(url, port=first, tab_id=extra["tab"]["id"])["ok"])
+                    self.assertTrue(cdp_bridge.eval_js(
+                        "localStorage.y='yes'; document.cookie='y=yes'; true",
+                        port=first, tab_id=extra["tab"]["id"])["value"])
+                    raise ValueError("intentional")
+            with fixture.page() as second:
+                self.assertEqual(first, second)
+                self.assertIs(proc, fixture.proc)
+                self.assertNotIn(tab_id, [t["id"] for t in cdp_bridge.list_tabs(port=second)["tabs"]])
+                self.assertNotIn(extra["tab"]["id"], [t["id"] for t in cdp_bridge.list_tabs(port=second)["tabs"]])
+                isolated = cdp_bridge.list_tabs(port=second)["tabs"][0]["id"]
+                self.assertNotEqual(isolated, fixture.anchor["id"])
+                another = cdp_bridge.new_tab(url=url, port=second)
+                self.assertTrue(another["ok"])
+                try:
+                    self.assertTrue(cdp_bridge.navigate(url, port=second, tab_id=another["tab"]["id"])["ok"])
+                    self.assertTrue(cdp_bridge.eval_js(
+                        "localStorage.y===undefined && document.cookie===''",
+                        port=second, tab_id=another["tab"]["id"])["value"])
+                finally:
+                    self.assertTrue(cdp_bridge.close_tab(another["tab"]["id"], port=second)["ok"])
+                nav = cdp_bridge.navigate(url, port=second, tab_id=isolated)
+                self.assertTrue(nav["ok"], nav)
+                self.assertTrue(cdp_bridge.eval_js(
+                    "localStorage.x===undefined && document.cookie===''", port=second, tab_id=nav["tab_id"])["value"])
+
+
+    def test_default_context_self_closed_and_navigated_popup(self):
+        fixture = browser_fixture.suite_browser
+
+        def open_default(port, url):
+            with cdp_bridge.CDPSession(fixture.ws) as session:
+                tid = session.send("Target.createTarget", {"url": "about:blank"})["targetId"]
+                def context(identity):
+                    return session.send("Target.getTargetInfo", {"targetId": identity})["targetInfo"]["browserContextId"]
+                self.assertEqual(context(tid), context(fixture.anchor["id"]))
+            self.assertTrue(cdp_bridge.navigate(url, port=port, tab_id=tid)["ok"])
+            return tid
+
+        with _dom_site("<title>Close</title>") as a, _dom_site("<title>Next</title>") as b:
+            first = f"http://127.0.0.1:{a}/"
+            second = f"http://127.0.0.1:{b}/"
+            with fixture.page() as port:
+                tid = open_default(port, first)
+                self.assertTrue(cdp_bridge.eval_js(
+                    "localStorage.marker='A'; document.cookie='a=yes'; true", port=port, tab_id=tid)["value"])
+                self.assertTrue(cdp_bridge.navigate(second, port=port, tab_id=tid)["ok"])
+                self.assertTrue(cdp_bridge.eval_js(
+                    "localStorage.marker='B'; true", port=port, tab_id=tid)["value"])
+                self.assertTrue(cdp_bridge.close_tab(tid, port=port)["ok"])
+            with fixture.page() as port:
+                for url in (first, second):
+                    tid = open_default(port, url)
+                    self.assertTrue(cdp_bridge.eval_js(
+                        "localStorage.marker===undefined && document.cookie===''", port=port, tab_id=tid)["value"])
+
+
+    def test_self_closing_popup_race_does_not_hide_real_close_errors(self):
+        fixture = browser_fixture.TestBrowser()
+        fixture.anchor = {"id": "idle", "ws_url": "unused"}
+        pages = {"idle": "about:blank", "extra": "about:blank"}
+        browser = mock.Mock(events=[])
+
+        def send(method, params=None):
+            if method == "Target.getTargets":
+                return {"targetInfos": [{"targetId": key, "type": "page", "url": value}
+                                        for key, value in pages.items()]}
+            if method == "Target.closeTarget":
+                if disappears:
+                    pages.pop(params["targetId"])
+                raise RuntimeError("close failed")
+
+        browser.send.side_effect = send
+        with mock.patch.object(cdp_bridge, "clear_connections", create=True), mock.patch.object(cdp_bridge, "CDPSession"):
+            disappears = False
+            with self.assertRaisesRegex(RuntimeError, "close failed"):
+                fixture._cleanup(browser, "example")
+            disappears = True
+            fixture._cleanup(browser, "example")
+            self.assertEqual(pages, {"idle": "about:blank"})
+
+
+class TestBrowserLaunchGuard(unittest.TestCase):
+    """All first-run and concurrency cases use simulated launches."""
+    switch = "--user-data-dir"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        env = mock.patch.dict(os.environ, LOCALAPPDATA=tmp.name)
+        env.start()
+        self.addCleanup(env.stop)
+        self.chrome = self.root / "chrome.exe"
+
+    def test_browser_discovery_skips_shortcuts_and_command_wrappers(self):
+        edge = self.root / "MSEdge.exe"
+        edge.touch()
+        for name in ("Chrome.lnk", "chrome.cmd", "chrome.bat", "other.exe"):
+            wrapper = self.root / name
+            wrapper.touch()
+            with mock.patch.object(desktop_scope, "launch_executable", side_effect=[wrapper, edge]):
+                self.assertEqual(browser_fixture.executable(), edge)
+
+    def test_redirected_test_profile_is_rejected_even_if_marked(self):
+        import stat
+        browser_fixture._profile(self.chrome)
+        redirect = mock.Mock(st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        with mock.patch.object(Path, "lstat", return_value=redirect):
+            with self.assertRaisesRegex(RuntimeError, "unowned browser profile"):
+                browser_fixture._profile(self.chrome)
+
+    def test_retries_after_failed_spawn_stop_before_process_creation(self):
+        with mock.patch.object(desktop_scope, "launch_executable", return_value=self.chrome), \
+                mock.patch.object(desktop_scope, "is_elevated", return_value=False), \
+                mock.patch.object(subprocess, "Popen", side_effect=OSError("spawn failed")) as spawn:
+            with self.assertRaisesRegex(OSError, "spawn failed"):
+                desktop_scope.launch_app("chrome", [f"{self.switch}=first"])
+            for i in range(10):
+                with self.assertRaises(desktop_scope.BrowserProfileLaunchBlocked):
+                    desktop_scope.launch_app("chrome", [f"{self.switch}=retry-{i}"])
+            spawn.assert_called_once()
+
+    def test_gate_is_shared_across_browsers_expires_and_preserves_reuse(self):
+        guard = desktop_scope._guard_browser_profile
+        (self.root / "empty").mkdir()
+        ready = self.root / "ready profile"
+        ready.mkdir()
+        (ready / "Local State").write_text("{}", encoding="utf-8")
+        with mock.patch.object(desktop_scope.time, "monotonic", return_value=100) as clock:
+            guard(self.chrome, [f"{self.switch}=empty"])
+            clock.return_value = 159.99
+            edge = self.root / "MsEdge.EXE"
+            for option in (self.switch, "-user-data-dir", "/USER-DATA-DIR"):
+                with self.assertRaises(desktop_scope.BrowserProfileLaunchBlocked):
+                    guard(edge, [f"{option}=fresh"])
+            with self.assertRaises(desktop_scope.BrowserProfileLaunchBlocked):
+                guard(self.chrome, [self.switch, "fresh"])
+            guard(self.chrome, [f"{self.switch}={ready}"])
+            guard(self.chrome, ["--new-tab", "https://example.test/"])
+            guard(self.chrome, ["--", f"{self.switch}=ignored"])
+            guard(self.root / "other.exe", [f"{self.switch}=unrelated"])
+            clock.return_value = 160
+            guard(edge, [f"{self.switch}=fresh"])
+
+    def test_concurrent_first_run_allows_one_attempt(self):
+        from concurrent.futures import ThreadPoolExecutor
+        gate = threading.Barrier(8, timeout=10)
+
+        def attempt(i):
+            gate.wait()
+            try:
+                desktop_scope._guard_browser_profile(self.chrome, [f"{self.switch}=empty-{i}"])
+            except desktop_scope.BrowserProfileLaunchBlocked:
+                return False
+            return True
+
+        with ThreadPoolExecutor(8) as pool:
+            self.assertEqual(sum(pool.map(attempt, range(8))), 1)
+
+    def test_separate_mcp_processes_share_the_same_reservation(self):
+        code = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import desktop_scope
+try:
+    desktop_scope._guard_browser_profile(Path(sys.argv[2]), [sys.argv[3]])
+except desktop_scope.BrowserProfileLaunchBlocked:
+    print('blocked')
+else:
+    print('reserved')
+"""
+        def attempt(directory):
+            return subprocess.Popen(
+                [sys.executable, "-I", "-B", "-c", code, str(SCRIPTS_DIR),
+                 str(self.chrome), f"{self.switch}={directory}"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+
+        with attempt("one") as first, attempt("two") as second:
+            results = []
+            for proc in (first, second):
+                out, err = proc.communicate(timeout=15)
+                self.assertEqual(proc.returncode, 0, err)
+                results.append(out.strip())
+        self.assertCountEqual(results, ["reserved", "blocked"])
+
+    def test_tool_reports_stop_without_exposing_profile_paths(self):
+        import inspect
+        launch = inspect.unwrap(mcp_server.gui_window_action)
+        desktop_scope._guard_browser_profile(self.chrome, [f"{self.switch}=first"])
+        with mock.patch.object(mcp_server, "_require_desktop"), \
+                mock.patch.object(mcp_server, "_list_live_windows", return_value=(True, [], None)), \
+                mock.patch.object(desktop_scope, "launch_executable", return_value=self.chrome), \
+                mock.patch.object(desktop_scope, "is_elevated", return_value=False), \
+                mock.patch.object(subprocess, "Popen") as spawn:
+            result = launch(action="launch", app="chrome", args=[f"{self.switch}={self.root / 'private'}"])
+            spawn.assert_not_called()
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["do_not_retry"])
+        self.assertEqual(result["error_code"], "BROWSER_PROFILE_LAUNCH_BLOCKED")
+        self.assertNotIn(str(self.root), str(result))
+
+    def test_second_suite_cannot_launch_into_a_busy_profile(self):
+        import msvcrt
+        profile = browser_fixture._profile(self.chrome)
+        fixture = browser_fixture.TestBrowser()
+        with (profile / ".suite.lock").open("a+b") as lock, \
+                mock.patch.object(browser_fixture, "executable", return_value=self.chrome), \
+                mock.patch.object(subprocess, "Popen") as spawn:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            with self.assertRaises(OSError):
+                fixture.start()
+        with self.assertRaises(RuntimeError):
+            fixture.start()
+        spawn.assert_not_called()
+        self.assertIsNone(fixture.lock)
 
 
 if __name__ == "__main__":

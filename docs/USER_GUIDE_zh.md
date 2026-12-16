@@ -128,6 +128,12 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Uninstall -Clients
 - **自动唤醒休眠与被遮挡标签页**：无论是浏览器省电休眠的后台标签页，还是被全屏窗口挡住后暂停渲染的现代网页，扩展都可以在纯后台将其唤醒继续操作，无需切换你的当前窗口（按需唤醒期间浏览器顶部会短暂出现调试提示条，空闲或任务结束后会自动消失）；
 - **随时可关、不影响使用**：关闭开关或卸载后，系统会自动切回常规桌面识别方式，不会报错。
 
+### 一次处理多个网页
+
+先用 `gui_browser_cdp(action="list_tabs")` 查看已连接的标签页。继续操作同一页就沿用 `tab_id`，打开其他网页用 `new_tab`。如果找不到浏览器，先检查扩展连接或 CDP 端口。直连 CDP 时，使用一个与个人配置分开的固定数据目录。每次重试都新建 `--user-data-dir` 会让浏览器反复执行首次初始化。
+
+通过 `gui_window_action` 直接启动 Chrome、Chromium 或 Edge 时，如果指定了尚未初始化的数据目录，同一 Windows 用户在 60 秒内最多尝试一次。收到 `BROWSER_PROFILE_LAUNCH_BLOCKED` 后请停止本次操作，不要重试或调用 `gui_recover`。下一次任务请直接连接已有浏览器。正常开标签页、复用已初始化的配置、从 MCP 以外启动程序均不受此限制。
+
 ### 安装与连接步骤
 1. 在 Chrome 地址栏输入 `chrome://extensions`（Edge 输入 `edge://extensions`）并回车。
 2. 打开页面中的 **开发者模式** 开关。

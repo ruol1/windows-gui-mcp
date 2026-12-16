@@ -93,6 +93,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -StdioOnly
 
 - 仅监听本地回环 **`127.0.0.1:18765/mcp`**，自动生成 48 位随机 Bearer Token（NTFS 权限仅限当前用户、`Administrators` 与 `SYSTEM`），并拒绝网页 `Origin` 防 CSRF；
 - **可选免重启 Chrome/Edge 轻扩展（`extensions/browser-bridge/`）**：在 `chrome://extensions` 或 `edge://extensions` 加载已解压的扩展程序并粘贴一次本地 Bearer Token，即可在不带 `--remote-debugging-port` 重启日常浏览器的前提下，通过 `gui_browser_cdp` 直接后台列出标签页、穿 Shadow DOM 读写正文与点击填表；未安装或断开时 `<0.1 ms` 透明回落 CDP / UIA / OCR；
+- **一次处理多个网页时，请[复用浏览器和标签页](docs/USER_GUIDE_zh.md#一次处理多个网页)。** 不要为每个网址或每次重试都新建 `--user-data-dir`，以免 Chrome 或 Edge 反复执行首次初始化。通过 MCP 直接启动时，每个 Windows 用户每分钟最多尝试一次新配置。
 - 默认通过 Windows 计划任务注册 **4 重可靠保障**（`AtLogOn` 登录自启、`ExecutionTimeLimit=0` 永不超时、`DontStopIfGoingOnBatteries` 拔电不断、`RestartCount=3` 崩溃自动重启），常驻时自带纯 Win32 **极简系统托盘图标**（一键关闭/开启 AI 控屏、切换 Esc 与物理甩鼠模式、查看脱敏操作审计日志、退出后台服务，也可随时从开始菜单重新开启）；
 - 提权状态下自动拉起 Chrome、微信、Office、微软商店 UWP 等日常软件及附着已开 Office 窗口时，会通过 Win32 **`CreateProcessWithTokenW`** 借用桌面 Shell 令牌**自动降权回 Medium Integrity（普通权限）**，防止拖拽失效或配置错位；
 - 安装完成后在 Antigravity 的 **Customizations → Installed → MCP Servers** 中启用或重启 **Windows GUI Automation** 即可。随时可运行 `.\scripts\uninstall_elevated_service.ps1` 卸载常驻服务，或运行 `.\scripts\setup.ps1 -Uninstall -AllClients` 干净移除多客户端配置。
@@ -173,13 +174,15 @@ v2.0 已通过**零 UIA / 零文字 / 禁用粘贴 HTML5 `<canvas>` 地狱压测
 
 ![v2.0 实战压测与六类异构桌面栈验收矩阵](docs/images/eval_matrix.png)
 
-随时可运行零外部测试依赖的自动化回归套件（**18 组 87/87 测试全绿**，覆盖 Antigravity 插件 Schema 与 `PLUGIN_DATA` 合规、多会话桌面租约与开局态势总览、外置零遮挡标尺与自适应 `D1/D2` `gui_annotate`、7 参数有状态沙箱 `gui_script` 与 `gui_batch` `on_error`/`$prev`、原生 Office 后台 COM 与 13 参数强校验、可选 MV3 浏览器扩展 ASGI 鉴权/CORS/轮询回落、SPA 表单与 AntD v3 后台动画/严格 CSP 自动回退/顶层弹窗优先、`TabDebuggerManager` 与被遮挡标签 `wake_tab`/`release_wake`、三段式后台胶囊、`pyproject.toml`/`uvx` 与多客户端 `setup.ps1` 干跑/备份/卸载、`WDA_EXCLUDEFROMCAPTURE` HUD、双槽焦点归还、硬件 `Esc`/甩鼠急停、Worker 强杀自愈及内置 Mock RFC 6455 CDP 服务器）：
+**避免批量启动 Chrome 或 Edge。** 运行回归前请先更新仓库。旧版测试脚本可能为每个用例新建配置并单独启动浏览器。
+
+如果装有 Chrome 或 Edge，默认回归就会运行真实的无头浏览器测试。**下面两条命令任选一条。** 每轮回归最多启动[一个专用测试浏览器](tests/browser_fixture.py)，附加测试也复用它。测试使用固定的专用配置，每个用例结束后销毁独立上下文，启动失败不循环重试，不使用个人配置。请串行运行回归。新增用例时请用 `browser_fixture.suite_browser.page()`，避免自行启动浏览器。
 
 ```powershell
-# 离线单元测试 + 集成测试 + Worker 强杀自愈 + Mock RFC 6455 CDP 验证
+# 常规回归，含本机可运行的浏览器测试
 python -X utf8 tests/run_tests.py
 
-# 追加真实无头 Chrome/Edge CDP 端到端测试（直穿 Shadow DOM + 中文 Input.insertText）
+# 常规回归，再加一项 Shadow DOM 和中文表单输入验证
 python -X utf8 tests/run_tests.py --live-cdp
 ```
 

@@ -852,6 +852,55 @@ def _launch_exe_as_medium_user(
         close_handle(h_proc)
 
 
+class BrowserProfileLaunchBlocked(RuntimeError):
+    """Stop an agent retry loop before a second Chromium first-run setup."""
+
+
+def _guard_browser_profile(target: Path, args: list[str]) -> None:
+    if target.name.casefold() not in {"chrome.exe", "msedge.exe", "chromium.exe"}:
+        return
+    profile = ""
+    for i, arg in enumerate(args):
+        if arg == "--":
+            break
+        name, sep, value = arg.partition("=")
+        if name.casefold() in {"--user-data-dir", "-user-data-dir", "/user-data-dir"}:
+            profile = value if sep else (args[i + 1] if i + 1 < len(args) else "")
+    if not profile:
+        return
+
+    # Chromium creates Local State during initial setup. An empty directory,
+    # including one made by a caller before each retry, is still a fresh profile.
+    root = target.parent / profile.strip('"')
+    if (root / "Local State").is_file():
+        return
+
+    # Share a single timestamp across stdio clients and the HTTP service.
+    # Reserve before spawning so that a failed launch cannot spin up a retry loop.
+    import msvcrt
+    base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    stamp = base / "windows-gui-mcp" / "browser-first-run.lock"
+    try:
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        with stamp.open("a+b") as f:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            now = time.monotonic()
+            last = f.read(32)
+            if last and 0 <= now - float(last) < 60:
+                raise BrowserProfileLaunchBlocked(
+                    "Another fresh browser profile was requested in the last 60 seconds. "
+                    "Reuse the browser or its tabs. Do not retry with a new --user-data-dir."
+                )
+            f.seek(0)
+            f.truncate()
+            f.write(str(now).encode("ascii"))
+    except (OSError, ValueError) as exc:
+        raise BrowserProfileLaunchBlocked(
+            "Cannot reserve a fresh browser profile. Reuse a running browser or an initialized profile."
+        ) from exc
+
+
 def launch_app(app: str, args: list[str] | None = None, as_admin: bool = False) -> tuple[int | None, str, str]:
     """
     Launch any installed app, .lnk shortcut, or URL cleanly.
@@ -865,6 +914,8 @@ def launch_app(app: str, args: list[str] | None = None, as_admin: bool = False) 
     want_elevated = as_admin or (isinstance(target, Path) and target.name.casefold() in _ADMIN_ONLY_APPS)
 
     if isinstance(target, Path):
+        if extra_args:
+            _guard_browser_profile(target, extra_args)
         if target.is_dir():
             subprocess.Popen(
                 ["explorer.exe", str(target)],

@@ -93,6 +93,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -StdioOnly
 
 - Listens **strictly on `127.0.0.1:18765/mcp`** with a 48-character random Bearer token (NTFS ACL-locked to your user + `Administrators` + `SYSTEM`) and rejects web `Origin` headers to prevent CSRF.
 - **Optional Zero-Restart Chrome/Edge Extension** (`extensions/browser-bridge/`): Load unpacked in `chrome://extensions` or `edge://extensions`, paste your local Bearer token once, and `gui_browser_cdp` automatically reads/clicks/fills background tabs on your everyday browser **without restarting with `--remote-debugging-port`**. Uninstalled or disconnected? Falls back transparently to CDP / UIA / OCR in `<0.1 ms`.
+- **Opening several pages?** [Reuse the browser and open tabs](docs/USER_GUIDE.md#working-with-multiple-pages). Launching Chrome or Edge with a fresh `--user-data-dir` for each URL or retry repeats first-run setup. The MCP limits direct launches with uninitialized profiles to one attempt per Windows user per minute.
 - Runs as a native interactive `AtLogOn` Windows Scheduled Task with 4 reliability safeguards (`AtLogOn`, `ExecutionTimeLimit=0`, `DontStopIfGoingOnBatteries`, `RestartCount=3`) and a minimal pure-Win32 **system tray icon** (one-click disable/enable AI control, Esc/mouse-override toggles, redacted audit log viewer, clean exit + Start Menu relaunch).
 - Even when elevated, auto-launching everyday apps (Chrome, WeChat, Office, UWP) and attaching to open Office windows uses Win32 **`CreateProcessWithTokenW`** with the desktop shell token so apps stay cleanly at **Medium Integrity** with zero admin quirks.
 - Restart or enable **Windows GUI Automation** in Antigravity (**Customizations → Installed → MCP Servers**). Revert to Stdio mode at any time via `.\scripts\uninstall_elevated_service.ps1` or remove multi-client entries with `.\scripts\setup.ps1 -Uninstall -AllClients`.
@@ -173,13 +174,15 @@ Every capability in v2.0 has been stress-tested across a **zero-UIA / zero-text 
 
 ![v2.0 Adversarial Eval & 6-Framework Real Desktop App Matrix](docs/images/eval_matrix.png)
 
-Run the zero-dependency `unittest` regression suite anytime (**18 test groups, 87/87 tests pass**, covering strict Antigravity plugin schema & `PLUGIN_DATA` compliance, multi-session Desktop Lease & global overview, external zero-occlusion margin ruler & adaptive `D1/D2` `gui_annotate`, stateful 7-param sandboxed `gui_script` + `gui_batch` `on_error`/`$prev`, native Office COM channel + 13-param strict validation, optional MV3 browser extension ASGI bridge & CORS/Token security, SPA primitives / AntD v3 background date animation / strict CSP fallback / top-modal `click_text`, `TabDebuggerManager` & occluded-tab `wake_tab`/`release_wake`, 3-segment background toast pills, `pyproject.toml`/`uvx` packaging & multi-client `setup.ps1` dry-run/backup/uninstall, `WDA_EXCLUDEFROMCAPTURE` HUD, dual-slot focus return, physical `Esc`/`double_esc`/`mouse_override`, worker `taskkill` recovery, and a built-in mock RFC 6455 CDP server):
+**Avoid batch-launching Chrome or Edge.** Use an up-to-date checkout. Older test scripts can launch a separate browser with a fresh profile for each case.
+
+The default suite includes real headless tests when Chrome or Edge is installed. **Choose one command below.** Both use [one dedicated test browser](tests/browser_fixture.py) per run, including the optional smoke test. The suite reuses its own profile across runs, isolates each case in a disposable browser context and stops launching after a failure. It leaves your personal profile alone. Run one suite at a time. When adding tests, use `browser_fixture.suite_browser.page()` instead of launching a browser yourself.
 
 ```powershell
-# Offline unit + integration + worker crash-recovery + mock RFC 6455 CDP tests
+# Regression suite, including local browser tests when available
 python -X utf8 tests/run_tests.py
 
-# Also run live headless Chrome/Edge CDP E2E (open Shadow DOM + CJK Input.insertText)
+# Same suite plus a Shadow DOM and CJK form input check
 python -X utf8 tests/run_tests.py --live-cdp
 ```
 

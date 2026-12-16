@@ -3,8 +3,8 @@
 One-command test runner for the Antigravity windows-gui plugin.
 
 Usage:
-  python -X utf8 tests/run_tests.py            # Offline unit + mock CDP + worker recovery suite
-  python -X utf8 tests/run_tests.py --live-cdp # Also verify real headless Chrome/Edge CDP end-to-end
+  python -X utf8 tests/run_tests.py            # Includes isolated local headless browser tests
+  python -X utf8 tests/run_tests.py --live-cdp # Add a final CDP smoke test in the same browser
 """
 
 from __future__ import annotations
@@ -13,8 +13,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import socket
-import subprocess
 import sys
 import tempfile
 import time
@@ -26,36 +24,20 @@ SCRIPTS_DIR = PLUGIN_ROOT / "skills" / "windows-gui" / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+# unittest.discover imports test_regression as a top-level module.
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+
 import cdp_bridge
-import desktop_scope
-
-
-def _pick_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
-
-
-def _find_chromium_exe() -> Path | None:
-    for name in ("chrome", "msedge"):
-        try:
-            p = desktop_scope.launch_executable(name)
-            if isinstance(p, Path) and p.is_file():
-                return p
-        except Exception:
-            continue
-    return None
+import browser_fixture
 
 
 def run_live_headless_cdp_test() -> bool:
-    exe = _find_chromium_exe()
-    if exe is None:
+    if browser_fixture.executable() is None:
         print("[SKIP] Neither Chrome nor Edge executable found for --live-cdp.")
         return True
 
-    port = _pick_free_port()
     with tempfile.TemporaryDirectory(prefix="wgui-live-cdp-") as tmp:
-        profile_dir = Path(tmp) / "profile"
         html_file = Path(tmp) / "cdp_bench.html"
         html_file.write_text(
             """<!doctype html>
@@ -77,23 +59,7 @@ def run_live_headless_cdp_test() -> bool:
             encoding="utf-8",
         )
         file_url = html_file.as_uri()
-        proc = subprocess.Popen(
-            [
-                str(exe),
-                "--headless=new",
-                "--disable-gpu",
-                "--no-first-run",
-                "--no-default-browser-check",
-                f"--remote-debugging-port={port}",
-                f"--user-data-dir={profile_dir}",
-                file_url,
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        try:
+        with browser_fixture.suite_browser.page() as port:
             disc = None
             deadline = time.monotonic() + 10.0
             while time.monotonic() < deadline:
@@ -142,20 +108,11 @@ def run_live_headless_cdp_test() -> bool:
                 ),
             )
             return True
-        finally:
-            try:
-                proc.terminate()
-                proc.wait(timeout=3)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run windows-gui regression tests.")
-    parser.add_argument("--live-cdp", action="store_true", help="Also run real headless Chrome/Edge CDP E2E test.")
+    parser.add_argument("--live-cdp", action="store_true", help="Add the final CDP smoke test to the local browser tests.")
     args = parser.parse_args()
 
     orig_plugin_data = os.environ.get("PLUGIN_DATA")
@@ -184,6 +141,7 @@ def main() -> int:
             ok = run_live_headless_cdp_test()
         return 0 if ok else 1
     finally:
+
         if gui_overlay is not None:
             try:
                 gui_overlay.shutdown()
@@ -208,6 +166,10 @@ def main() -> int:
                 tmp_state.cleanup()
             except Exception:
                 pass
+        browser = browser_fixture.suite_browser
+        browser.close()
+        if browser.contexts:
+            print(f"[Browser] PID {browser.proc.pid}, {browser.contexts} isolated contexts")
 
 
 if __name__ == "__main__":

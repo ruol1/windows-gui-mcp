@@ -126,6 +126,12 @@ Without the extension, the AI can still operate browsers via screen recognition 
 - **Wake sleeping or hidden tabs automatically**: if Chrome's Memory Saver put an idle tab to sleep, or if an occluded background tab stops rendering behind another full-screen window, the extension can wake it silently in the background without switching your active window (Chrome may briefly display its built-in debugging bar while awake and removes it automatically once idle or finished).
 - **Easy to turn off**: disabling or removing the extension seamlessly falls back to standard desktop control with no errors.
 
+### Working with multiple pages
+
+Use `gui_browser_cdp(action="list_tabs")` to find a connected tab. Reuse its `tab_id` or use `new_tab` for another page. If the browser is missing, check the extension connection or the CDP port. For direct CDP, keep one dedicated data directory separate from your everyday profile. Creating a fresh `--user-data-dir` on every retry repeats first-run setup.
+
+When `gui_window_action` launches Chrome, Chromium or Edge directly with an uninitialized data directory, it allows one such attempt per Windows user per 60 seconds. On `BROWSER_PROFILE_LAUNCH_BLOCKED`, stop the current operation. Do not retry or call `gui_recover`. On the next task, connect to the existing browser. This limit does not affect normal tabs, initialized profiles, or programs launched outside the MCP.
+
 ### Setup Steps
 1. Open `chrome://extensions` (or `edge://extensions`) and turn on **Developer mode**.
 2. Click **Load unpacked** and select `<project-folder>\extensions\browser-bridge`.

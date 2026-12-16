@@ -370,9 +370,9 @@ def _unavailable_response(ports_tried: list[int], detail: str | None = None) -> 
         "ports_tried": ports_tried,
         "error": detail or f"No Chrome/Edge CDP debugging endpoint detected on localhost ports {ports_tried}.",
         "hint": (
-            "Launch Chrome/Edge with --remote-debugging-port=9222 and a dedicated --user-data-dir "
-            "(via gui_window_action action='launch'), or continue using UIA/OCR tools "
-            "(gui_extract_text, gui_snapshot, gui_annotate)."
+            "Check the browser extension or existing CDP port, or use UIA/OCR. "
+            "If direct CDP is needed, start Chrome/Edge once with --remote-debugging-port=9222 "
+            "and reuse one dedicated --user-data-dir. Do not relaunch in a loop."
         ),
     }
     return out

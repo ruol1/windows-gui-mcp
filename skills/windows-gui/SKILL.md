@@ -27,12 +27,11 @@ windows like Task Manager or installers).
 
 ## Autonomy, human-handoff & emergency-stop rules
 
-- **STRICT STOP on user interruption (`USER_CANCELLED_ESC` / `USER_CANCELLED_MOUSE`)**:
-  - Whenever ANY tool returns `user_interrupted: true` or `do_not_retry: true`
-    (the user physically pressed `Esc` or moved the mouse to take over control),
+- **STRICT STOP on user interruption (`USER_CANCELLED_ESC` / `USER_CANCELLED_MOUSE`) or `do_not_retry`**:
+  - Whenever ANY tool returns `user_interrupted: true` or `do_not_retry: true`,
     **STOP ALL GUI ACTIONS IMMEDIATELY**. Do NOT retry, do NOT call `gui_recover`,
-    and do NOT call `gui_control(action="resume")` on your own! Tell the user
-    you have stopped desktop control and ask how they want to proceed.
+    and do NOT call `gui_control(action="resume")` on your own! Report the actual
+    reason for stopping and ask the user how they want to proceed.
   - Physical `Esc` / mouse-override fences automatically reset after `cancel_window_s`
     (default `6.0 s`) so future user tasks run seamlessly without manual unlocking;
     if the user explicitly asks to resume sooner (or after a persistent manual
@@ -175,6 +174,7 @@ windows like Task Manager or installers).
    - **Word**: `word_list`, `word_read` (structured paragraphs + tables), `word_replace` (`find_text`, `replace_text`, `match_case`, `replace_all`), `word_insert` (`text` or 2D `table_data` at `start`/`end`/`after_text`/`before_text`, `style`), `word_save`.
    - **PowerPoint**: `ppt_list`, `ppt_read` (all slides or 1-based `slide_index`, title/shapes/notes), `ppt_write` (`target='title'|'body'|'notes'`, `shape_index`, `shape_name`, or `find_text`/`replace_text`), `ppt_add_slide` (`title`, `body`, `notes`, `layout`, 1-based `position`), `ppt_save`.
 7. **Optional Chrome/Edge hybrid bridge (`gui_browser_cdp` / `gui.cdp(...)` — Extension → CDP → UIA/OCR)**:
+   - Reuse a connected browser and its `tab_id`. For more pages use `new_tab`. Never loop browser launches or create a fresh `--user-data-dir` per page or retry.
    - **Multi-step 1-turn speedup (`gui_script` + `gui.cdp`)**: for multi-step web SPA flows (e.g. fill form → `select_option` → `set_date` → `click_text` → `set_files` → `wait_for` → verify), chain **`gui.cdp(action, ...)` + `gui.sleep(...)` inside ONE `gui_script` turn** instead of calling `gui_browser_cdp` step by step! Background `gui.cdp(...)` calls (including `activate_tab` with default `focus_window=False`) do NOT grab Desktop Lease or show the full-screen edge aura, and `gui.cdp` accepts forgiving parameter aliases (`js`/`script`→`expression`, `files`/`file_path`→`file_paths`, `option`/`options`→`option_text`, `date`→`text`, `wait`→`wait_until`).
    - **Zero-restart MV3 extension (optional)**: if the user loads the optional unpacked extension from `extensions/browser-bridge/` and connects it with the local HTTP Bearer token, `gui_browser_cdp` automatically routes through the live extension (`bridge: "extension"`) with **no browser restart or `--remote-debugging-port` required**.
    - **SPA form, popup & throttling primitives (Extension & Direct CDP parity)**:

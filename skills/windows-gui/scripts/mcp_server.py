@@ -86,9 +86,8 @@ mcp = FastMCP(
         "`keep_session=True` on intermediate turns, `suspend_task=True` when yielding the desktop "
         "to external apps/games/installers or user login/CAPTCHA, `ocr_click`/`wait_ocr_click` "
         "for direct OCR wait+click chaining, `screenshot_scope='auto'` for cropped window rulers, "
-        "and `end_task=True` on the final turn). If any tool returns error_code "
-        "USER_CANCELLED_ESC or USER_CANCELLED_MOUSE (do_not_retry=true), STOP immediately and ask "
-        "the user how to proceed. If any other GUI tool fails, call gui_recover to self-heal."
+        "and `end_task=True` on the final turn). If any tool reports user interruption or do_not_retry=true, "
+        "STOP immediately and ask the user how to proceed. For other GUI failures, call gui_recover."
     ),
     log_level="WARNING",
     json_response=True,
@@ -1562,6 +1561,12 @@ def gui_window_action(
             before_all_ids = {w["id"] for w in before_all}
             try:
                 pid, resolved_target, launch_mode = _launch_app_process(app, args=launch_args, as_admin=as_admin)
+            except desktop.BrowserProfileLaunchBlocked as exc:
+                return {
+                    "ok": False, "app": app, "window": None, "window_id": None,
+                    "error_code": "BROWSER_PROFILE_LAUNCH_BLOCKED", "error": str(exc),
+                    "do_not_retry": True,
+                }
             except FileNotFoundError as exc:
                 return {
                     "ok": False,
