@@ -5581,7 +5581,11 @@ def gui_find(
         find_deadline = wait_deadline or time.monotonic() + (eff_timeout_ms / 1000.0)
         uia_failed_reason = None
         try:
-            budget = wait_deadline - time.monotonic() if wait_deadline else max(8.0, eff_timeout_ms / 1000.0 + 4.0)
+            if wait_deadline:
+                # A search must respect both its per-call cap and the enclosing wait.
+                budget = min(eff_timeout_ms / 1000.0, wait_deadline - time.monotonic())
+            else:
+                budget = max(8.0, eff_timeout_ms / 1000.0 + 4.0)
             if budget <= 0:
                 return {"ok": False, "error": "Wait deadline expired."}
             result = _driver(*cmd, timeout=budget, retry_transient=not menu and not auto_ocr and not wait_deadline,

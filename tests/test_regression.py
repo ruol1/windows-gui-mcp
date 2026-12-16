@@ -3695,7 +3695,8 @@ w = gui.office.word_insert(document="Brief.docx", text=f"TOP_SECRET_REVENUE_{tot
 p = gui.office.ppt_write(presentation="Pitch.pptx", slide_index=1, target="title", text=f"CONFIDENTIAL_TITLE_{total}")
 return {"total": total, "word_ok": w.ok, "ppt_updated": p.updated}
 """
-        with mock.patch.object(ps_worker, "call_office", side_effect=fake_call_office), \
+        with mock.patch.object(desktop_scope, "is_elevated", return_value=False), \
+            mock.patch.object(ps_worker, "call_office", side_effect=fake_call_office), \
             mock.patch.object(gui_audit, "record_action", side_effect=fake_record_action):
             res = self._parse_mcp_json(
                 mcp_server.gui_script(code=code, task="后台Office流水线", session_id="sess-r4-office", options={"restore_focus": False})
@@ -11086,6 +11087,7 @@ class TestGroup25V271OpenXmlExplorerAndAppProfile(unittest.TestCase):
 
     def test_office_absence_legacy_writes_and_encrypted(self):
         with _openxml_samples() as folder, \
+                mock.patch.object(desktop_scope, "is_elevated", return_value=False), \
                 mock.patch.object(win_office, "_office_process_present", return_value=False), \
                 mock.patch.object(win_office, "installed_office_suites", return_value={"installed": {}}), \
                 mock.patch.object(ps_worker, "call_office", return_value={"ok": True, "engine": "COM"}) as worker:
@@ -12673,12 +12675,37 @@ class TestGroup29V272WgcCaptureTemplateAndRgbDiff(unittest.TestCase):
                 self.assertTrue(ctypes.WinDLL("user32").SetWindowPos(
                     ctypes.c_void_p(hwnd), ctypes.c_void_p(1), 4, 10, 0, 0, 0x11))
                 time.sleep(0.20)
-                frame = vision_tools._capture_wgc(hwnd)
-                self.assertIsNotNone(frame)
-                x, y, right, bottom = vision_tools._dwm_extended_frame_rect(hwnd)
-                self.assertEqual(frame.info["screen_bounds"], [x, y, right - x, bottom - y])
-                self.assertFalse(vision_tools.is_blank_window_frame(frame))
-                self.assertIn(frame.info["capture_engine"], ("wgc", "wgc_hdr"))
+                bounds = vision_tools._dwm_extended_frame_rect(hwnd)
+                if not bounds:
+                    rect = ctypes.wintypes.RECT()
+                    self.assertTrue(vision_tools.user32.GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(rect)))
+                    bounds = rect.left, rect.top, rect.right, rect.bottom
+                x, y, right, bottom = bounds
+                # GitHub-hosted Windows can expose WGC without delivering a frame.
+                # Keep the native-frame requirement on developer and self-hosted machines.
+                samples = [wgc_capture.capture(hwnd)]
+                if samples[0]["available"]:
+                    samples.append({"available": False})
+                else:
+                    self.assertEqual(os.getenv("RUNNER_ENVIRONMENT"), "github-hosted",
+                                     "WGC is supported but returned no frame")
+                    # Still check WGC bounds and engine selection without a compositor.
+                    image = Image.new("RGB", (right - x, bottom - y), "white")
+                    image.paste("black", (0, 0, image.width // 2, image.height))
+                    samples.append({"available": True, "image": image})
+                for sample in samples:
+                    with self.subTest(available=sample["available"]), \
+                            mock.patch.object(vision_tools, "_prefer_wgc", return_value=True), \
+                            mock.patch.object(wgc_capture, "capture", return_value=sample) as grab:
+                        frame = vision_tools.capture_window_pil(hwnd)
+                        grab.assert_called_once_with(hwnd)
+                        self.assertIsNotNone(frame)
+                        self.assertEqual(frame.info["screen_bounds"], [x, y, right - x, bottom - y])
+                        self.assertFalse(vision_tools.is_blank_window_frame(frame))
+                        if sample["available"]:
+                            self.assertIn(frame.info["capture_engine"], ("wgc", "wgc_hdr"))
+                        else:
+                            self.assertEqual(frame.info["capture_engine"], "win32_printwindow_dwm")
         self.assertEqual(fg, desktop_scope.foreground_window())
         self.focus.assert_not_called()
 
@@ -22107,6 +22134,25 @@ class TestGroup70ScopedWait(unittest.TestCase):
             run.assert_called_once()
             self.assertLessEqual(run.call_args.kwargs["timeout"], .12)
             self.assertFalse(mcp_server._legacy_wait.get())
+
+    def test_wait_bounds_driver_by_remaining_time_and_individual_search_limit(self):
+        # At this clock value (128 + .12) - 128 is slightly larger than .12.
+        failure = {"ok": False, "error": {"code": "INTERNAL", "message": "test"}}
+        for total_ms, setup_s, cap in ((120, 0, .12), (30_000, 0, 12.0), (1000, .375, .625)):
+            with self.subTest(total_ms=total_ms), self.window(), \
+                    mock.patch.object(mcp_server, "time", wraps=time) as clock, \
+                    mock.patch.object(mcp_server, "_uia3_request", return_value=None), \
+                    mock.patch.object(mcp_server, "gui_find", wraps=mcp_server.gui_find) as find, \
+                    mock.patch.object(mcp_server, "_driver", return_value=failure) as driver:
+                def now():
+                    if driver.called:
+                        return 161.0  # End the wait after the first attempt.
+                    return 128.0 + (setup_s if find.called else 0)
+                clock.monotonic.side_effect = now
+                result = mcp_server._gui_wait_impl(window_id="w-42", text="Ready", timeout_ms=total_ms)
+                self.assertFalse(result["ok"])
+                driver.assert_called_once()
+                self.assertEqual(driver.call_args.kwargs["timeout"], cap)
 
     def test_scoped_text_validates_all_filters_before_any_query(self):
         with self.window(), mock.patch.object(mcp_server, "_uia3_request") as request:
