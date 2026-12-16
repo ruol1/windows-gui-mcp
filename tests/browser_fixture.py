@@ -77,6 +77,7 @@ class TestBrowser:
         self.port = None
         self.contexts = 0
         self.anchor = None
+        self.target_id = None
         self.active = False
 
     def start(self):
@@ -212,9 +213,11 @@ class TestBrowser:
                     else:
                         raise RuntimeError("Isolated test tab did not become the default target")
                     self.contexts += 1
+                    self.target_id = target
                     yield self.port
                 finally:
                     try:
+                        self.target_id = None
                         self._cleanup(browser, ctx)
                     except BaseException:
                         self.close()

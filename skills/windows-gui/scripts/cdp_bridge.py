@@ -1238,6 +1238,27 @@ def eval_js(
         return {"ok": False, "cdp_available": True, "port": resolved_port, "tab_id": tab["id"], "error": err_msg}
 
 
+def _observed_main_load(events, requested, frame):
+    """Require an ordered chain on this top-level frame for fast redirects."""
+    current = frame.get("loaderId")
+    if current == requested:
+        return True
+    if not frame.get("id") or not current:
+        return False
+    seen = False
+    for event in events:
+        if event.get("method") != "Page.frameNavigated":
+            continue
+        info = event.get("params", {}).get("frame", {})
+        if info.get("id") != frame["id"] or info.get("parentId"):
+            continue
+        if info.get("loaderId") == requested:
+            seen = True
+        elif seen and info.get("loaderId") == current:
+            return True
+    return False
+
+
 def navigate(
     url: str,
     port: int | None = None,
@@ -1310,6 +1331,7 @@ def navigate(
             # Page.navigate itself can block on response headers. In none mode
             # a pending command is a dispatch receipt, not a completed load.
             wait = remaining()
+            first_event = len(sess.events)
             sent = True
             nav = sess.send("Page.navigate", {"url": url}, timeout=min(.18, wait) if eff_wait == "none" else wait)
             if nav.get("errorText"):
@@ -1320,18 +1342,15 @@ def navigate(
             while eff_wait != "none" or wake:
                 # A previous complete document may still be scriptable. Match
                 # the committed main-frame loader before accepting its status.
-                if loader:
-                    tree = sess.send("Page.getFrameTree", timeout=min(.14, remaining()) if eff_wait == "none" else remaining())
-                    committed = tree["frameTree"]["frame"].get("loaderId") == loader or any(
-                        e.get("method") == "Page.frameNavigated" and
-                        e.get("params", {}).get("frame", {}).get("loaderId") == loader for e in sess.events)
-                    if not committed:
-                        if eff_wait == "none":
-                            return dispatched()
-                        time.sleep(min(0.04, remaining()))
-                        continue
-                    loader = None
                 try:
+                    if loader:
+                        tree = sess.send("Page.getFrameTree", timeout=min(.14, remaining()) if eff_wait == "none" else remaining())
+                        frame = tree["frameTree"]["frame"]
+                        if not _observed_main_load(sess.events[first_event:], loader, frame):
+                            if eff_wait == "none":
+                                return dispatched()
+                            time.sleep(min(.04, remaining()))
+                            continue
                     st = _eval_in_session(
                         sess,
                         """({ready:document.readyState, url:location.href, title:document.title,
@@ -1340,6 +1359,8 @@ def navigate(
                             text_len:document.hidden ? (document.body?.innerText || '').trim().length : -1})""",
                         await_promise=False, timeout=min(.14, remaining()) if eff_wait == "none" else remaining(),
                     )
+                except BrowserDialogBlockedError:
+                    raise
                 except RuntimeError as exc:
                     if not _is_nav_destroyed_error(str(exc)):
                         raise
@@ -1348,6 +1369,18 @@ def navigate(
                     return dispatched()
                 remaining()
                 if isinstance(st, dict):
+                    # On a renderer swap the old document can still answer a
+                    # read after the browser process reports a new loader.
+                    # Only repeat the read. Never issue another navigation.
+                    if loader and frame.get("url") and (
+                            str(st.get("url") or "").partition("#")[0] != frame["url"].partition("#")[0]):
+                        if eff_wait == "none":
+                            return dispatched()
+                        time.sleep(min(.04, remaining()))
+                        continue
+                    # The requested document has now been observed. Subsequent
+                    # same-tab redirects can replace its loader before load.
+                    loader = None
                     ready_state = st.get("ready")
                     final_url = st.get("url") or final_url
                     final_title = st.get("title") or ""
@@ -1392,7 +1425,8 @@ def navigate(
     except TimeoutError:
         return dispatched() if sent and sess.navigation_sent and eff_wait == "none" else timed_out()
     except Exception as exc:
-        return {"ok": False, "cdp_available": True, "port": resolved_port, "tab_id": tab["id"], "error": str(exc)}
+        return {"ok": False, "cdp_available": True, "port": resolved_port, "tab_id": tab["id"],
+                "do_not_retry": sent, "error": str(exc)}
 
 
 

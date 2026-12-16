@@ -10018,9 +10018,15 @@ def _headless_dom(html: str):
     with tempfile.TemporaryDirectory(prefix="wgui-dom-") as tmp, browser_fixture.suite_browser.page() as port:
         page = Path(tmp) / "fixture.html"
         page.write_text('<!doctype html><meta charset="utf-8">' + html, encoding="utf-8")
-        nav = cdp_bridge.navigate(page.as_uri(), port=port, timeout_ms=5000)
-        if not nav.get("ok") or nav.get("url") != page.as_uri():
-            raise AssertionError("Isolated Chromium fixture failed to load")
+        target = browser_fixture.suite_browser.target_id
+        nav = cdp_bridge.navigate(page.as_uri(), port=port, tab_id=target, timeout_ms=5000)
+        if not (target and nav.get("ok") and nav.get("url") == page.as_uri()
+                and nav.get("tab_id") == target and nav.get("ready_state") == "complete"):
+            raise AssertionError(
+                f"Isolated Chromium fixture failed to load (code={nav.get('error_code')}, "
+                f"ok={nav.get('ok')}, ready={nav.get('ready_state')}, "
+                f"target={nav.get('tab_id') == target}, blank={nav.get('url') == 'about:blank'}, "
+                f"expected_url={nav.get('url') == page.as_uri()}, elapsed_ms={nav.get('elapsed_ms')})")
         yield port
 
 
@@ -28524,6 +28530,79 @@ class TestGroup94SupportedPythonVersions(unittest.TestCase):
             # The fallback must also work on a machine with accelerators.
             with mock.patch.object(vision_tools, "_np", None), mock.patch.object(vision_tools, "_cv2", None):
                 self.assertTrue(vision_tools.is_blank_window_frame(Image.new("RGB", (32, 32), "white")))
+
+
+class TestGroup95RendererCommit(unittest.TestCase):
+    def test_old_frame_event_and_stale_script_context_do_not_prove_a_load(self):
+        url = "https://fixture.invalid/synthetic"
+        tab = {"ws_url": "mock", "id": "isolated"}
+        old = {"frameTree": {"frame": {"loaderId": "old", "url": "about:blank"}}}
+        current = {"frameTree": {"frame": {"loaderId": "new", "url": url}}}
+        with mock.patch.object(cdp_bridge, "_pick_tab", return_value=(9222, tab, None)), \
+                mock.patch.object(cdp_bridge, "CDPSession") as factory, \
+                mock.patch.object(cdp_bridge, "_eval_in_session") as read:
+            sess = factory.return_value.__enter__.return_value
+            sess.events = [{"method": "Page.frameNavigated", "params": {"frame": {"loaderId": "new"}}}]
+            sess.send.side_effect = [{}, {"loaderId": "new"}, old, current, current]
+            read.side_effect = [{"ready": "complete", "url": "about:blank"},
+                                {"ready": "complete", "url": url + "#ok"}]
+            out = cdp_bridge.navigate(url, timeout_ms=1500)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["url"], url + "#ok")
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual([c.args[0] for c in sess.send.call_args_list],
+                         ["Page.enable", "Page.navigate", "Page.getFrameTree",
+                          "Page.getFrameTree", "Page.getFrameTree"])
+
+    def test_transient_tree_failure_and_script_redirect_do_not_redispatch(self):
+        url = "https://fixture.invalid/landing"
+        tab = {"ws_url": "mock", "id": "isolated"}
+        first = {"frameTree": {"frame": {"loaderId": "landing", "url": url}}}
+        with mock.patch.object(cdp_bridge, "_pick_tab", return_value=(9222, tab, None)), \
+                mock.patch.object(cdp_bridge, "CDPSession") as factory, \
+                mock.patch.object(cdp_bridge, "_eval_in_session") as read:
+            sess = factory.return_value.__enter__.return_value
+            sess.send.side_effect = [{}, {"loaderId": "landing"},
+                                     RuntimeError("Inspected target navigated or closed"), first]
+            read.side_effect = [{"ready": "loading", "url": url},
+                                {"ready": "complete", "url": url + "/redirected"}]
+            out = cdp_bridge.navigate(url, timeout_ms=1500)
+            self.assertTrue(out["ok"], out)
+            self.assertEqual(out["url"], url + "/redirected")
+            self.assertEqual([c.args[0] for c in sess.send.call_args_list].count("Page.navigate"), 1)
+            sess.send.side_effect = [{}, {"loaderId": "landing"}, RuntimeError("target read failed")]
+            failed = cdp_bridge.navigate(url, timeout_ms=1500)
+            self.assertFalse(failed["ok"])
+            self.assertTrue(failed["do_not_retry"])
+
+    def test_redirect_before_first_read_requires_ordered_main_frame_evidence(self):
+        def event(loader, identity="top", **other):
+            return {"method": "Page.frameNavigated",
+                    "params": {"frame": {"loaderId": loader, "id": identity, **other}}}
+
+        url = "https://fixture.invalid/final"
+        current = {"id": "top", "loaderId": "B", "url": url}
+        for malformed in ([event("A")], [event("B"), event("A")],
+                          [event("A"), event("B", "other")],
+                          [event("A", parentId="outer"), event("B")]):
+            self.assertFalse(cdp_bridge._observed_main_load(malformed, "A", current))
+        with mock.patch.object(cdp_bridge, "_pick_tab", return_value=(9222, {"ws_url": "mock", "id": "tab"}, None)), \
+                mock.patch.object(cdp_bridge, "CDPSession") as factory, \
+                mock.patch.object(cdp_bridge, "_eval_in_session", return_value={"url": url, "ready": "complete"}):
+            sess = factory.return_value.__enter__.return_value
+            sess.events = [event("A"), event("B")]
+
+            def send(method, *args, **kwargs):
+                if method == "Page.navigate":
+                    sess.events.extend([event("A"), event("B")])
+                    return {"frameId": "top", "loaderId": "A"}
+                return {"frameTree": {"frame": current}} if method == "Page.getFrameTree" else {}
+
+            sess.send.side_effect = send
+            result = cdp_bridge.navigate("https://fixture.invalid/initial", timeout_ms=500)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["url"], url)
+            self.assertEqual([c.args[0] for c in sess.send.call_args_list].count("Page.navigate"), 1)
 
 
 if __name__ == "__main__":
