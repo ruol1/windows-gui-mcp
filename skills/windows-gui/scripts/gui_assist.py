@@ -4324,7 +4324,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_shot.add_argument("--quality", type=int, default=85, help="JPEG quality (40-95)")
     p_shot.add_argument("--grid", dest="grid", action="store_true", default=None, help="Frame with external zero-occlusion 4-edge physical coordinate ruler (default on with --center)")
     p_shot.add_argument("--no-grid", dest="grid", action="store_false", help="Disable external coordinate ruler (even when using --center)")
-    p_shot.add_argument("--no-grid-lines", dest="grid_lines", action="store_false", default=True, help="Keep interior UI pixels 100% untouched (external frame ruler ticks only, no faint internal hairlines)")
+    p_shot.add_argument("--no-grid-lines", dest="grid_lines", action="store_false", default=True, help="Keep interior UI pixels 100%% untouched (external frame ruler ticks only, no faint internal hairlines)")
     p_shot.set_defaults(func=cmd_screenshot)
 
     # ocr-find

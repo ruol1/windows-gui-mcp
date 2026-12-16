@@ -9152,7 +9152,7 @@ def gui_office(
     ] = None,
     text: Annotated[
         str | None,
-        Field(description="Word paragraph or PowerPoint text."),
+        Field(description='Word paragraph or PowerPoint text. ppt_write defaults to body. For a slide title pass options={"target":"title"}.'),
     ] = None,
     slide_index: Annotated[
         int | None,
@@ -9173,7 +9173,7 @@ def gui_office(
                 "word_insert{position:start|end|after_text|before_text, anchor_text, style, table_data, bold_header}. "
                 "ppt_read{start_slide, max_slides} includes hidden slides. "
                 "ppt_write{target:title|body|notes, shape_index, shape_name, find_text, replace_text}. "
-                "Omit selectors to replace across top-level slide text frames. ppt_add_slide{title, body, notes, layout, position}. "
+                "Only find_text + replace_text without selectors applies across top-level slide text frames. ppt_add_slide{title, body, notes, layout, position}. "
                 "outlook_list{source:inbox|current, limit, max_chars} (default 10, no body). "
                 "outlook_read{entry_id, store_id, max_chars} or {source:current} for open/selected mail."
             )

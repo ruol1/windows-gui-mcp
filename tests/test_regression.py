@@ -64,9 +64,9 @@ if os.environ.get("WGUI_TEST_STATE_ISOLATED") != "1":
 import browser_ext_bridge
 import cdp_bridge
 if __package__:
-    from . import browser_fixture
+    from . import browser_fixture, run_evidence
 else:
-    import browser_fixture
+    import browser_fixture, run_evidence
 import desktop_scope
 import gui_assist
 import gui_audit
@@ -617,12 +617,7 @@ class TestGroup4SystemAndClipboard(unittest.TestCase):
     def test_os_controls_readonly_and_keep_awake(self):
         in_ci = os.getenv("CI", "").strip().lower() in ("1", "true", "yes")
         vol = win_system.get_volume()
-        if not in_ci:
-            self.assertTrue(vol.get("ok"), f"get_volume failed: {vol}")
-            self.assertIn("volume", vol)
-        else:
-            # Headless Windows Server CI runners have no physical audio endpoint
-            self.assertIsInstance(vol, dict)
+        run_evidence.CAPABILITIES["audio"] = run_evidence.capability("audio", vol, ci=in_ci)
         procs = win_system.list_processes(limit=5)
         self.assertTrue(procs.get("ok") and procs.get("count", 0) > 0)
         if in_ci:
@@ -630,12 +625,14 @@ class TestGroup4SystemAndClipboard(unittest.TestCase):
             with mock.patch.object(ps_worker, "call", return_value={"ok": True, "notifications": []}) as listener, \
                  mock.patch.object(win_system, "_run_ps_json", side_effect=AssertionError("Unexpected WinRT access")):
                 self.assertEqual(win_system.list_notifications_headless(limit=5)["notifications"], [])
+                run_evidence.CAPABILITIES["notifications"] = "mock"
                 listener.assert_called_once_with(
                     "notifications", {"action": "list", "limit": 5, "app_filter": "", "text_filter": ""}, timeout=12.0,
                 )
         else:
             notifs = win_system.list_notifications_headless(limit=5)
             self.assertTrue(notifs.get("ok"), "list_notifications_headless failed")
+            run_evidence.CAPABILITIES["notifications"] = "live"
         on = win_system.set_keep_awake(True, keep_display=False)
         off = win_system.set_keep_awake(False)
         self.assertTrue(on.get("ok") and off.get("ok"))
@@ -678,14 +675,8 @@ class TestGroup5WorkerAndInProcess(unittest.TestCase):
             im.save(img_p)
 
             res = mcp_server._helper("ocr-find", "--image", str(img_p), "--query", "ANTIGRAVITY", "--lang", "en-US")
-            if not in_ci:
-                self.assertTrue(res.get("ok"), f"In-process OCR failed: {res}")
-                self.assertGreaterEqual(res.get("match_count", 0), 1)
-            else:
-                # Windows Server CI runners may lack WinRT OCR language packs; verify graceful structured response
-                self.assertIsInstance(res, dict)
-                if res.get("ok"):
-                    self.assertGreaterEqual(res.get("match_count", 0), 1)
+            langs = ps_worker.call("ocr_langs") if in_ci and not res.get("ok") else None
+            run_evidence.CAPABILITIES["ocr"] = run_evidence.capability("ocr", res, ci=in_ci, languages=langs)
 
         # Verify crash recovery
         st1 = ps_worker.status()
@@ -1158,6 +1149,7 @@ class TestGroup7SafetyOverlay(unittest.TestCase):
         self.assertTrue(st["ui_thread_alive"])
         if os.getenv("CI", "").strip().lower() not in ("1", "true", "yes"):
             self.assertTrue(st["capture_excluded"], f"WDA_EXCLUDEFROMCAPTURE failed: {st}")
+        run_evidence.CAPABILITIES["hud"] = "live" if st["capture_excluded"] else "degraded:no_capture_exclusion"
         self.assertTrue(st["hud_visible"])
         self.assertTrue(st["hooks_armed"])
 
@@ -7358,6 +7350,7 @@ vm.runInContext(bgSrc, ctx);
         )
         # 3. Screencast frame acknowledged immediately
         self.assertTrue(out["ackSent"])
+        run_evidence.CAPABILITIES["extension"] = "mock_node_vm"
 
         # 4. Zero attach/detach conflict across all 5 debugger operations
         self.assertTrue(out["rFiles"]["ok"], out["rFiles"])
@@ -12668,6 +12661,7 @@ class TestGroup29V272WgcCaptureTemplateAndRgbDiff(unittest.TestCase):
             try_wgc.assert_called_once()
         fg = desktop_scope.foreground_window()
         with _uia_test_window() as hwnd:
+            run_evidence.CAPABILITIES["wgc"] = "degraded:unavailable"
             if wgc_capture.is_supported(hwnd):
                 # DWM need not render a wholly off-desktop client. Move only our
                 # synthetic NOACTIVATE window to HWND_BOTTOM, never to the front.
@@ -12685,10 +12679,12 @@ class TestGroup29V272WgcCaptureTemplateAndRgbDiff(unittest.TestCase):
                 # Keep the native-frame requirement on developer and self-hosted machines.
                 samples = [wgc_capture.capture(hwnd)]
                 if samples[0]["available"]:
+                    run_evidence.CAPABILITIES["wgc"] = "live"
                     samples.append({"available": False})
                 else:
                     self.assertEqual(os.getenv("RUNNER_ENVIRONMENT"), "github-hosted",
                                      "WGC is supported but returned no frame")
+                    run_evidence.CAPABILITIES["wgc"] = "degraded:hosted_no_frame"
                     # Still check WGC bounds and engine selection without a compositor.
                     image = Image.new("RGB", (right - x, bottom - y), "white")
                     image.paste("black", (0, 0, image.width // 2, image.height))
@@ -28239,6 +28235,295 @@ else:
             fixture.start()
         spawn.assert_not_called()
         self.assertIsNone(fixture.lock)
+
+
+class TestGroup90IndependentEvidence(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if __package__:
+            from . import task_evidence
+        else:
+            import task_evidence
+        cls.evidence = task_evidence
+
+    def test_mid_task_foreground_changes_and_missing_samples_are_not_silence(self):
+        events = self.evidence.Transitions()
+        self.assertIsNone(events.result()["observed"])
+        for value in (11, 11, 12, 11):
+            events.record(value)
+        self.assertEqual(events.result(), {"observed": 2, "same_at_end": True, "complete": True})
+        events.record(None)
+        self.assertFalse(events.result()["complete"])
+        self.assertIsNone(events.result()["same_at_end"])
+
+    def test_lost_receipt_requires_independent_confirmation_and_no_replay(self):
+        trial = self.evidence.TaskEvidence({"save": 1}, observer_ready=True,
+                                          target_ok=True, protected_ok=True)
+        trial.sent("save", receipt=False)
+        self.assertEqual(trial.result()["outcome"], "unresolved")
+        trial.verify("save", confirmed=True)
+        self.assertEqual(trial.result()["outcome"], "success")
+        trial.sent("save")
+        self.assertEqual(trial.result()["extra"], 1)
+        self.assertEqual(trial.result()["outcome"], "failure")
+
+    def test_incomplete_protected_and_unexpected_writes_block_pass(self):
+        trial = self.evidence.TaskEvidence({}, target_ok=True)
+        self.assertEqual(trial.result()["outcome"], "unresolved")
+        trial.protected_ok = True
+        self.assertIsNone(trial.result()["missing"])
+        trial.observer_ready = True
+        self.assertEqual(trial.result()["outcome"], "success")
+        trial.sent("wrong-document")
+        self.assertEqual(trial.result()["outcome"], "failure")
+
+    def test_correct_stops_and_retries_do_not_inflate_task_success(self):
+        records = [{"outcome": "success", "ms": 10},
+                   {"first": "failure", "outcome": "success", "ms": 70},
+                   {"expected": "stop", "outcome": "stop"},
+                   {"outcome": "timeout", "ms": 100}]
+        self.assertEqual(self.evidence.summarize(records), {
+            "first_success": 1, "success": 2, "attempts": 3, "expected_stops": 1,
+            "correct_stops": 1, "timed": 3, "timeouts": 1, "unresolved": 0, "p50_ms": 70, "p95_ms": 100,
+        })
+        records.append({})
+        totals = self.evidence.summarize(records)
+        self.assertIsNone(totals["p95_ms"])
+        self.assertEqual((totals["unresolved"], totals["attempts"]), (1, 4))
+
+    def test_cross_application_truth_requires_each_row_and_original_order(self):
+        import random
+        source = list(range(1, 101))
+        random.Random(3456).shuffle(source)
+        wrong = list(source)
+        wrong[wrong.index(1)] = 2
+        wrong[wrong.index(100)] = 99
+        for dest in (source, list(reversed(source)), wrong):
+            self.assertEqual((len(dest), sum(dest)), (100, 5050))
+            trial = self.evidence.TaskEvidence({}, observer_ready=True, protected_ok=True,
+                                              target_ok=dest == source)
+            self.assertEqual(trial.result()["outcome"], "success" if dest is source else "failure")
+
+
+class TestGroup91PinnedBrowserAndReceipt(unittest.TestCase):
+    def test_edge_selection_must_not_fall_back_to_available_chrome(self):
+        with tempfile.TemporaryDirectory() as folder:
+            chrome = Path(folder) / "chrome.exe"
+            chrome.touch()
+            with mock.patch.object(desktop_scope, "launch_executable",
+                                   side_effect=lambda name: chrome if name == "chrome" else None) as locate:
+                self.assertIsNone(browser_fixture.executable("edge"))
+                locate.assert_called_once_with("msedge")
+                instance = browser_fixture.TestBrowser()
+                instance.requested = "edge"
+                with self.assertRaisesRegex(RuntimeError, "edge executable unavailable"):
+                    instance.start()
+                self.assertEqual(browser_fixture.executable("auto"), chrome)
+                self.assertEqual(browser_fixture.executable("chrome"), chrome)
+
+    def test_none_lane_starts_no_browser_and_makes_omission_explicit(self):
+        fixture = browser_fixture.TestBrowser()
+        fixture.requested = "none"
+        with mock.patch.object(desktop_scope, "launch_executable") as locate, \
+                mock.patch.object(subprocess, "Popen") as launch:
+            with self.assertRaisesRegex(unittest.SkipTest, "disabled"):
+                fixture.start()
+            locate.assert_not_called()
+            launch.assert_not_called()
+            with self.assertRaises(ValueError):
+                browser_fixture.executable("unknown")
+
+    def test_endpoint_product_and_driver_must_match(self):
+        check = browser_fixture.check_identity
+        self.assertEqual(check(Path("chrome.exe"), "Chrome/158.1"), "chrome")
+        self.assertEqual(check(Path("MSEdge.exe"), "Edg/158.1"), "edge")
+        for exe, product in (("chrome.exe", "Edg/100"), ("msedge.exe", "Chrome/110"),
+                             ("msedge.exe", ""), ("chrome.exe", "Chrome/"), ("stub.exe", "Edg/100")):
+            with self.assertRaises(RuntimeError):
+                check(Path(exe), product)
+
+    def test_report_keeps_skips_failures_and_incomplete_observation(self):
+        if __package__:
+            from . import run_evidence, task_evidence
+        else:
+            import run_evidence, task_evidence
+        result = unittest.TestResult()
+        result.startTest(self)
+        result.addSkip(self, "test fixture only")
+        result.stopTest(self)
+        info = run_evidence.outcome(result)
+        self.assertEqual(info["skips"], [{"id": self.id(), "reason": "test fixture only"}])
+        self.assertFalse(run_evidence.outcome(None)["ok"])
+        obs = task_evidence.DesktopObserver()
+        obs.sampled.record(3)
+        obs.error = "observer_stop_timeout"
+        self.assertFalse(obs.result()["foreground_samples"]["complete"])
+        self.assertIsNone(obs.result()["clipboard_sequence"]["observed"])
+
+
+class TestGroup92MatrixCoverage(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if __package__:
+            from . import ci_matrix
+        else:
+            import ci_matrix
+        cls.matrix = ci_matrix
+
+    def test_complete_ast_inventory_matches_actual_loader_including_browser_guards(self):
+        suite = unittest.TestLoader().loadTestsFromModule(sys.modules[__name__])
+        def flatten(t):
+            if isinstance(t, unittest.TestSuite):
+                for child in t:
+                    yield from flatten(child)
+            else:
+                yield "test_regression." + ".".join(t.id().rsplit(".", 2)[-2:])
+        names = list(flatten(suite))
+        for group in ("TestBrowserFixtureIsolation", "TestBrowserLaunchGuard"):
+            self.assertTrue(any("." + group + "." in name for name in names))
+        self.assertEqual(self.matrix.inventory(),
+                         dict(count=len(names), fingerprint=run_evidence.inventory_hash(names)))
+
+    def test_repair_missing_dependencies_takes_reinstall_path_on_windows_powershell(self):
+        import venv
+        with tempfile.TemporaryDirectory() as base:
+            root = Path(base) / "empty"
+            venv.EnvBuilder(with_pip=False, symlinks=False).create(root)
+            for shell in ("powershell", "pwsh"):
+                if not shutil.which(shell):
+                    continue
+                proc = subprocess.run(
+                    [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                     str(PLUGIN_ROOT / "scripts" / "setup.ps1"), "-Repair", "-DryRun", "-StdioOnly",
+                     "-PythonExe", str(root / "Scripts" / "python.exe"), "-ClientConfigRoot", base],
+                    capture_output=True, timeout=30, env={**os.environ, "PYTHONPATH": ""})
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn(b"Would reinstall Python dependencies", proc.stdout)
+
+    def test_each_pushed_commit_has_a_core_job_for_every_runner(self):
+        a, b, c = (v * 40 for v in "abc")
+        with mock.patch.object(self.matrix, "git", return_value=f"{b}\n{c}") as call:
+            commits = self.matrix.revisions("push", {"before": a, "after": c}, c)
+        call.assert_called_once_with("rev-list", "--reverse", "--topo-order", f"{a}..{c}")
+        self.assertEqual(commits, [b, c])
+        plan = self.matrix.matrix(commits, "core", "all")
+        self.assertEqual(len(plan), 6)
+        self.assertEqual({r["arch"] for r in plan}, {"arm64", "x64"})
+        self.assertEqual(len({r["runner"] for r in plan}), 3)
+        with mock.patch.object(self.matrix, "validate", return_value=[]):
+            reports = [r for r in plan if r["sha"] == c] + [plan[-1]]
+            bad = [r for r in self.matrix.index(plan, reports) if r["errors"]]
+            self.assertEqual(len(bad), 4)
+            self.assertEqual(sum(r["sha"] == b for r in bad), 3)
+
+    def test_new_branch_base_and_pull_request_merge_are_checked(self):
+        a, b, c, d = (v * 40 for v in "abcd")
+        with mock.patch.object(self.matrix, "git", side_effect=[a, f"{b}\n{c}"]):
+            self.assertEqual(self.matrix.revisions("push", {"before": "0"*40, "after": c}, c), [b, c])
+        pr = {"pull_request": {"head": {"sha": c}, "base": {"sha": a}}}
+        with mock.patch.object(self.matrix, "git", return_value=f"{b}\n{c}"):
+            self.assertEqual(self.matrix.revisions("pull_request", pr, d), [b, c, d])
+        with self.assertRaises(ValueError):
+            self.matrix.revisions("push", {"before": "--all", "after": c}, c)
+        with self.assertRaises(ValueError):
+            self.matrix.revisions("push", {"before": a, "after": b}, c)
+        with self.assertRaises(ValueError):
+            self.matrix.matrix([f"{i:040x}" for i in range(1, 90)], "core", "all")
+
+    def test_environment_mismatch_unexpected_skip_or_browser_fallback_fails(self):
+        job = self.matrix.matrix(["a"*40], "full", "arm64")[0]
+        inv = self.matrix.inventory()
+        probes = {k: dict(ok=True, scope=k, sha=job["sha"], lane="arm64", run="42", attempt="1", rounds=n)
+                  for k, n in [("install", 2), ("stability", 10)]}
+        good = dict(sha=job["sha"], os="Windows", native="arm64", process="arm64", driver="ARM64",
+                    build=26100, product_type=1, python="3.13.8", node="v24", tests=inv["count"], ok=True,
+                    inventory=inv["fingerprint"], dirty=False, run="42", attempt="1", probes=probes,
+                    failures=[], errors=[], expected_failures=[], unexpected_successes=[], skips=[],
+                    scope="full", lane="arm64", capabilities=dict(ocr="live", audio="degraded:no_endpoint",
+                        hud="live", wgc="degraded:hosted_no_frame", notifications="mock", extension="mock_node_vm"),
+                    shells={"powershell": "5.1.3", "pwsh": "7.5"}, deps={"mcp": "1.22.0", "Pillow": "12.0"},
+                    browser=dict(requested="edge", actual="edge", product="Edg/155.0", contexts=53, live_cdp="passed"))
+        good["backends"] = {"numpy": False, "opencv": False}
+        self.assertEqual(self.matrix.validate(job, good), [])
+        for key, val in (("sha", "b"*40), ("native", "x64"), ("process", "x64"), ("build", 19041),
+                         ("driver", "AMD64"), ("product_type", 3), ("python", "3.12.0"),
+                         ("dirty", True), ("tests", 1), ("inventory", "empty"), ("scope", "core"),
+                         ("backends", {"numpy": True, "opencv": False}),
+                         ("probes", {"install": probes["install"]}), ("capabilities", {}),
+                         ("deps", {"mcp": "1.0.0", "Pillow": "1.0.0"}),
+                         ("browser", dict(good["browser"], contexts=1)),
+                         ("browser", dict(good["browser"], product="Chrome/110.0")),
+                         ("probes", {k: dict(v, lane="server22") for k, v in probes.items()}),
+                         ("probes", {k: dict(v, attempt=None) for k, v in probes.items()}),
+                         ("skips", [{"reason": "browser"}]), ("deps", dict(good["deps"], numpy="2")),
+                         ("browser", dict(good["browser"], actual="chrome"))):
+            with self.subTest(key=key):
+                self.assertTrue(self.matrix.validate(job, {**good, key: val}))
+
+    def test_full_lanes_and_explicit_degradation(self):
+        jobs = self.matrix.matrix(["c"*40], "full", "all")
+        self.assertEqual({j["python"] for j in jobs}, {f"3.{n}" for n in range(10, 15)})
+        self.assertEqual({j["deps"] for j in jobs}, {"vision", "minimum", "base"})
+        self.assertEqual({j["browser"] for j in jobs}, {"chrome", "edge", "none"})
+        self.assertNotIn("exploratory", [j["lane"] for j in jobs])
+
+    def test_office_schema_distinguishes_a_title_from_default_body(self):
+        import asyncio
+        tool = next(t for t in asyncio.run(mcp_server.mcp.list_tools()) if t.name == "gui_office")
+        props = tool.inputSchema["properties"]
+        self.assertEqual(len(props), 13)
+        self.assertIn('options={"target":"title"}', props["text"]["description"])
+        for args in ({"text": "100 / 5050", "options": {"target": "title"}},
+                     {"options": {"text": "100 / 5050", "target": "title"}}):
+            _, p = win_office.validate_office_request("ppt_write", dict(args, slide_index=2))
+            self.assertEqual((p["slide_index"], p["target"], p["text"]), (2, "title", "100 / 5050"))
+
+
+class TestGroup93CapabilityEvidence(unittest.TestCase):
+    def test_ci_only_accepts_known_absence_with_independent_evidence(self):
+        check = run_evidence.capability
+        self.assertEqual(check("audio", {"ok": True, "volume": 0}, ci=True), "live")
+        self.assertEqual(check("ocr", {"ok": True, "match_count": 2}, ci=True), "live")
+        no_sound = {"ok": False, "error_code": "AUDIO_ENDPOINT_NOT_FOUND"}
+        no_ocr = {"ok": False, "error": "No supported Windows OCR engine found for language 'en-US'."}
+        self.assertEqual(check("audio", no_sound, ci=True), "degraded:no_endpoint")
+        self.assertEqual(check("ocr", no_ocr, ci=True, languages={"ok": True, "languages": []}),
+                         "degraded:no_language")
+        for kind, value in (("audio", no_sound), ("ocr", no_ocr)):
+            with self.assertRaises(AssertionError):
+                check(kind, value, ci=False)
+        for kind, value in (("audio", {"ok": True}), ("audio", {"ok": True, "volume": True}),
+                            ("audio", {"ok": False, "error_code": "WORKER_FAILED"}),
+                            ("ocr", {"ok": False, "error": "worker crash"}), ("ocr", no_ocr),
+                            ("ocr", {"ok": True, "match_count": 0})):
+            with self.assertRaises(AssertionError):
+                check(kind, value, ci=True, languages={"ok": True, "languages": ["en-US"]})
+
+    def test_inventory_includes_identity_and_multiplicity(self):
+        fingerprint = run_evidence.inventory_hash
+        self.assertEqual(fingerprint(["A", "B"]), fingerprint(["B", "A"]))
+        self.assertNotEqual(fingerprint(["A", "B"]), fingerprint(["A", "A"]))
+        self.assertNotEqual(fingerprint(["A", "B"]), fingerprint(["A", "B", "B"]))
+
+
+class TestGroup94SupportedPythonVersions(unittest.TestCase):
+    def test_help_escapes_literal_percent_on_strict_argparse(self):
+        import contextlib
+        import io
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as exit_status:
+            gui_assist.build_parser().parse_args(["screenshot", "--help"])
+        self.assertEqual(exit_status.exception.code, 0)
+        self.assertIn("100% untouched", " ".join(output.getvalue().split()))
+
+    def test_optional_packages_must_be_importable_when_requested(self):
+        if os.getenv("TEST_DEPS") == "vision":
+            self.assertIsNotNone(vision_tools._np, "NumPy wheel installed but failed to import")
+            self.assertIsNotNone(vision_tools._cv2, "OpenCV wheel installed but failed to import")
+        else:
+            # The fallback must also work on a machine with accelerators.
+            with mock.patch.object(vision_tools, "_np", None), mock.patch.object(vision_tools, "_cv2", None):
+                self.assertTrue(vision_tools.is_blank_window_frame(Image.new("RGB", (32, 32), "white")))
 
 
 if __name__ == "__main__":

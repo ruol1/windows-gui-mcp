@@ -22,7 +22,7 @@
 
 **`windows-gui`** is a production-grade [Antigravity](https://antigravity.google) plugin and standalone MCP server that gives AI agents fast, reliable, semantic-first control over **the entire Windows desktop** — from standard WinUI/UWP/Tauri/Electron apps, native Microsoft Office (Excel/Word/PowerPoint via background COM), and everyday Chrome/Edge tabs (via optional zero-restart MV3 extension or CDP), to zero-UIA self-drawn apps (e.g. WeChat 4.x Qt5, HTML5 `<canvas>`), Windows 11 OS controls, rich clipboards, and (optionally) elevated Administrator windows.
 
-All **29 MCP tools** run with **zero GPU, zero OpenCV, zero NumPy, zero Playwright, zero Node, and zero third-party Office packages** — only Python stdlib, `Pillow`, `mcp<2`, native Win32/WinRT/COM APIs, and the upstream Rust CLI [`vercel-labs/agent-desktop`](https://github.com/vercel-labs/agent-desktop) (downloaded and SHA-256 verified automatically by `uvx windows-gui-mcp` or `scripts/setup.ps1`).
+All **29 MCP tools** run with **zero GPU, zero OpenCV, zero NumPy, zero Playwright, zero Node, and zero third-party Office packages** — only Python stdlib, `Pillow`, `mcp>=1.22,<2`, native Win32/WinRT/COM APIs, and the upstream Rust CLI [`vercel-labs/agent-desktop`](https://github.com/vercel-labs/agent-desktop) (downloaded and SHA-256 verified automatically by `uvx windows-gui-mcp` or `scripts/setup.ps1`).
 
 ![Windows GUI MCP v2.0 4-Tier Perception Architecture & 6–45× Warm Benchmarks](docs/images/architecture_benchmarks.png)
 
@@ -68,7 +68,7 @@ git clone https://github.com/ruol1/windows-gui-mcp.git "$env:USERPROFILE\.gemini
 
 ### 2. Run One-Command Setup (Persistent Mode A Default + Multi-Client Auto-Config)
 
-> For repository cleanliness and security, the upstream third-party binary `agent-desktop.exe` is **not** committed to Git. `scripts/setup.ps1` (or `uvx windows-gui-mcp` on first run) installs `mcp<2` + `Pillow`, downloads `v1.3.1` directly from official `vercel-labs/agent-desktop` GitHub Releases with SHA-256 verification, and configures the persistent local Streamable HTTP daemon (**Mode A**, recommended) with auto-start at logon, zero battery/timeout throttling, automatic crash recovery, a Start Menu relaunch shortcut, and the minimal system tray icon.
+> For repository cleanliness and security, the upstream third-party binary `agent-desktop.exe` is **not** committed to Git. `scripts/setup.ps1` (or `uvx windows-gui-mcp` on first run) installs `mcp>=1.22,<2` + `Pillow`, downloads `v1.3.1` directly from official `vercel-labs/agent-desktop` GitHub Releases with SHA-256 verification, and configures the persistent local Streamable HTTP daemon (**Mode A**, recommended) with auto-start at logon, zero battery/timeout throttling, automatic crash recovery, a Start Menu relaunch shortcut, and the minimal system tray icon.
 
 ```powershell
 cd "$env:USERPROFILE\.gemini\config\plugins\windows-gui"
@@ -169,6 +169,8 @@ v2.0 executes `gui_assist` commands **in-process** (eliminating ~250–350 ms `p
 ---
 
 ## Verification, Stress Testing & Automated Regression Suite
+
+See [the testing guide](docs/TESTING.md) for browser pinning, per-commit Windows x64 and ARM64 checks, release checks and evidence limits.
 
 Every capability in v2.0 has been stress-tested across a **zero-UIA / zero-text / paste-blocked HTML5 `<canvas>` adversarial bench (`CanvasLab`)** and **6 heterogeneous Windows UI stacks** (WeChat 4.x Qt 5.15, Codex MSIX/UWP, Clash Verge Tauri/WebView2, Antigravity heavy Electron with 5,000+ nodes, Chrome 158 CDP, and elevated WinUI/Admin apps). See the full report in [docs/TEST_REPORT_v2.md](docs/TEST_REPORT_v2.md).
 

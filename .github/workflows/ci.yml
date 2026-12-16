@@ -2,61 +2,145 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'codex/**']
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      scope:
+        type: choice
+        description: Core regression, optional package, stability or all checks
+        options: [core, install, stability, full]
+        default: core
+      lane:
+        type: choice
+        description: All required environments or a specific environment
+        options: [all, server22, server25, arm64, minimum, optional, standard, offline, exploratory]
+        default: all
+
+permissions:
+  contents: read
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.generate.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: generate
+        env:
+          SCOPE: ${{ inputs.scope || 'core' }}
+          LANE: ${{ inputs.lane || 'all' }}
+        run: python3 tests/ci_matrix.py plan --scope "$SCOPE" --lane "$LANE"
+
   windows-regression:
-    name: Windows Regression Suite (Python ${{ matrix.python-version }})
-    runs-on: windows-latest
+    needs: plan
+    name: ${{ matrix.lane }} / ${{ matrix.sha }}
+    runs-on: ${{ matrix.runner == 'windows-11-arm' && 'windows-11-arm' || matrix.runner == 'windows-2022' && 'windows-2022' || 'windows-2025' }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
-      matrix:
-        python-version: ["3.12"]
-
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      CI: "true"
+      PYTHONUTF8: "1"
+      TEST_SHA: ${{ matrix.sha }}
+      TEST_LANE: ${{ matrix.lane }}
+      TEST_SCOPE: ${{ matrix.scope }}
+      TEST_DEPS: ${{ matrix.deps }}
+      WGUI_TEST_BROWSER: ${{ matrix.browser }}
+    defaults:
+      run:
+        shell: pwsh
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Install dependencies
-        shell: pwsh
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: ${{ matrix.python }}
+          architecture: ${{ matrix.arch }}
+      - name: Verify revision and prepare an isolated Python environment
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
-
-      - name: Validate plugin manifest, package metadata & repo hygiene
-        shell: pwsh
+          if ((git rev-parse HEAD) -ne $env:TEST_SHA) { throw 'Unexpected checkout' }
+          python -m venv "$env:RUNNER_TEMP\testenv"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "$env:RUNNER_TEMP\testenv\Scripts" >> $env:GITHUB_PATH
+      - name: Install dependencies for this lane
         run: |
-          python -X utf8 -c "import json, pathlib; d = json.loads(pathlib.Path('plugin.json').read_text('utf-8')); assert d['name'] == 'windows-gui' and d['version'] == '2.6.4'; print('plugin.json OK:', d['version'])"
+          $extra = @()
+          if ($env:TEST_DEPS -eq 'minimum') { $extra = @('mcp==1.22.0','Pillow==10.0.0') }
+          if ($env:TEST_DEPS -eq 'vision') { $extra = @('numpy','opencv-python-headless') }
+          python -m pip install -r requirements.txt @extra
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pip check
+      - name: Validate metadata, repository hygiene, PowerShell and extension syntax
+        run: |
+          python -X utf8 -c "import json, pathlib, windows_gui_mcp as w; d = json.loads(pathlib.Path('plugin.json').read_text('utf-8')); assert d['name'] == 'windows-gui' and d['version'] == w.__version__; print('plugin.json OK', w.__version__)"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -X utf8 -m windows_gui_mcp --version
-          $bad = git ls-files | Where-Object { $_ -match '\.(exe|log)$' -or $_ -match 'http_token\.txt$' }
-          if ($bad) {
-            Write-Error "Unexpected binary or secret tracked in git: $($bad -join ', ')"
-            exit 1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $bad = git ls-files | Where-Object { $_ -match '\.(exe|log)$|(^|/)(http_token\.txt|state/)' }
+          if ($bad) { throw 'Unexpected local runtime files' }
+          foreach ($path in (git ls-files '*.ps1')) {
+            $parseErrors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $path), [ref]$null, [ref]$parseErrors)
+            if ($parseErrors) { throw "PowerShell syntax error in $path" }
           }
-
+          foreach ($path in (git ls-files 'extensions/browser-bridge/*.js')) {
+            node --check $path
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
       - name: Smoke-test multi-client setup dry-run
-        shell: pwsh
         run: |
-          $tmpHome = Join-Path ([System.IO.Path]::GetTempPath()) ("wgui-ci-setup-" + [guid]::NewGuid().ToString("N"))
-          New-Item -ItemType Directory -Force -Path (Join-Path $tmpHome ".cursor") | Out-Null
-          New-Item -ItemType Directory -Force -Path (Join-Path $tmpHome ".codex") | Out-Null
-          try {
-            powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -DryRun -AllClients -SkipPip -StdioOnly -ClientConfigRoot $tmpHome
-          } finally {
-            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpHome
+          $tmpHome = Join-Path $env:RUNNER_TEMP "wgui-setup-test"
+          foreach ($client in '.cursor','.codex') {
+            New-Item -ItemType Directory -Force -Path (Join-Path $tmpHome $client) | Out-Null
           }
-
-      - name: Run automated regression suite
-        shell: pwsh
-        env:
-          CI: "true"
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -DryRun -AllClients -SkipPip -StdioOnly -ClientConfigRoot $tmpHome
+      - name: Package check
+        if: matrix.scope == 'install' || matrix.scope == 'full'
+        run: python -X utf8 tests/package_probe.py --report probe-install.json
+      - name: Repeated startup and teardown check
+        if: matrix.scope == 'stability' || matrix.scope == 'full'
+        run: python -X utf8 tests/package_probe.py --stress --report probe-stability.json
+      - name: Run regression suite and verify the measured environment
         run: |
-          python -X utf8 tests/run_tests.py
+          $opts = @()
+          if ($env:WGUI_TEST_BROWSER -ne 'none') { $opts = @('--live-cdp') }
+          python -X utf8 tests/run_tests.py --report receipt.json @opts
+          $exit = $LASTEXITCODE
+          python -X utf8 tests/ci_matrix.py check --lane $env:TEST_LANE --scope $env:TEST_SCOPE --commit $env:TEST_SHA --path receipt.json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          exit $exit
+      - name: Keep test evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: check-${{ matrix.sha }}-${{ matrix.lane }}
+          path: receipt.json
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  evidence:
+    needs: [plan, windows-regression]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: check-*
+          path: receipts
+      - name: Index all expected commits and reject gaps
+        env:
+          EXPECTED_MATRIX: ${{ needs.plan.outputs.matrix }}
+        run: python3 tests/ci_matrix.py index --path receipts

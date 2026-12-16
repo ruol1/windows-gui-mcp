@@ -22,7 +22,7 @@
 
 **`windows-gui`** 是一套面向 [Antigravity](https://antigravity.google) 及任意标准 MCP 客户端的生产级 **Windows 全桌面自动化引擎**。它让 AI Agent 以「语义优先、低 Token、低延迟」的方式可靠操作整个 Windows 桌面——覆盖常规 WinUI/UWP/Tauri/Electron 软件、原生 Microsoft Office（Excel/Word/PowerPoint 后台 COM 直连）、日常已登录 Chrome/Edge 标签页（支持可选免重启 MV3 扩展或 CDP）、无 UIA 控件树的自绘软件（如微信 4.x Qt5、HTML5 `<canvas>`）、Windows 11 原生系统控制、富媒体剪贴板，以及（可选的）管理员权限窗口。
 
-全部 **29 个 MCP 工具** 均在 **零 GPU、零 OpenCV、零 NumPy、零 Playwright、零 Node、零第三方 Office 依赖** 下运行——仅需 Python 标准库、`Pillow`、`mcp<2`、Windows 原生 Win32/WinRT/COM API 以及上游开源 Rust 引擎 [`vercel-labs/agent-desktop`](https://github.com/vercel-labs/agent-desktop)（由 `uvx windows-gui-mcp` 或 `scripts/setup.ps1` 自动下载并校验 SHA-256）。
+全部 **29 个 MCP 工具** 均在 **零 GPU、零 OpenCV、零 NumPy、零 Playwright、零 Node、零第三方 Office 依赖** 下运行——仅需 Python 标准库、`Pillow`、`mcp>=1.22,<2`、Windows 原生 Win32/WinRT/COM API 以及上游开源 Rust 引擎 [`vercel-labs/agent-desktop`](https://github.com/vercel-labs/agent-desktop)（由 `uvx windows-gui-mcp` 或 `scripts/setup.ps1` 自动下载并校验 SHA-256）。
 
 ![Windows GUI MCP v2.0 四层感知路由与 6–45× 实测提速对比](docs/images/architecture_benchmarks.png)
 
@@ -68,7 +68,7 @@ git clone https://github.com/ruol1/windows-gui-mcp.git "$env:USERPROFILE\.gemini
 
 ### 2. 运行一键初始化脚本（默认启用模式 A 常驻后台服务 + 多客户端自动发现配置）
 
-> 为保持仓库轻量与透明安全，第三方二进制 `agent-desktop.exe` **未直接提交进仓库**。`scripts/setup.ps1`（或首次执行 `uvx windows-gui-mcp`）会自动安装 `mcp<2` 和 `Pillow`，从 `vercel-labs/agent-desktop` 官方 GitHub Release 下载 `v1.3.1` 并校验 SHA-256，随后直接配置**模式 A 常驻本地 HTTP 服务**（含开机登录自启、断电/永不超时、崩溃自动重启四重保障、极简系统托盘图标与开始菜单快捷启动）。
+> 为保持仓库轻量与透明安全，第三方二进制 `agent-desktop.exe` **未直接提交进仓库**。`scripts/setup.ps1`（或首次执行 `uvx windows-gui-mcp`）会自动安装 `mcp>=1.22,<2` 和 `Pillow`，从 `vercel-labs/agent-desktop` 官方 GitHub Release 下载 `v1.3.1` 并校验 SHA-256，随后直接配置**模式 A 常驻本地 HTTP 服务**（含开机登录自启、断电/永不超时、崩溃自动重启四重保障、极简系统托盘图标与开始菜单快捷启动）。
 
 ```powershell
 cd "$env:USERPROFILE\.gemini\config\plugins\windows-gui"
@@ -169,6 +169,8 @@ v2.0 将 `gui_assist` 改为 **In-Process 进程内直调**（砍掉每次 ~250�
 ---
 
 ## 实战压测与自动化回归测试
+
+[测试指南](docs/TESTING.md)列出浏览器选择、逐提交 Windows x64 与 ARM64 检查、发布矩阵和实机补测范围。
 
 v2.0 已通过**零 UIA / 零文字 / 禁用粘贴 HTML5 `<canvas>` 地狱压测台（`CanvasLab`）**及 **6 类异构桌面技术栈**（微信 4.x Qt 5.15、Codex MSIX/UWP、Clash Verge Tauri/WebView2、Antigravity 5,000+ 节点重型 Electron、Chrome 158 CDP、高权限系统工具）全链路实机验证，完整报告见 [docs/TEST_REPORT_v2.md](docs/TEST_REPORT_v2.md)。
 

@@ -23,6 +23,7 @@ $ErrorActionPreference = "Stop"
 $ScriptsDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PluginRoot = Split-Path -Parent $ScriptsDir
 $ReqFile = Join-Path $PluginRoot "requirements.txt"
+$DependencyCheck = "from importlib.metadata import version; from mcp.server.fastmcp import FastMCP; from mcp.server.transport_security import TransportSecuritySettings; from PIL import Image; m = tuple(map(int, version('mcp').split('.')[:2])); print('OK' if (1, 22) <= m < (2, 0) and int(version('Pillow').split('.')[0]) >= 10 else 'UPGRADE')"
 $BinDir = Join-Path $PluginRoot "skills\windows-gui\bin"
 $ExePath = Join-Path $BinDir "agent-desktop.exe"
 $McpServerPy = Join-Path $PluginRoot "skills\windows-gui\scripts\mcp_server.py"
@@ -368,15 +369,24 @@ if ($ClientsOnly) {
 # --- Repair Mode ---
 if ($Repair) {
     Write-Host "[Repair] Verifying windows-gui installation using $py..."
-    $depOk = & $py -c "from mcp.server.fastmcp import FastMCP; import PIL; print('OK')" 2>$null
-    if ($depOk -ne "OK") {
+    # Windows PowerShell 5.1 can surface redirected native stderr as a terminating
+    # error when a clean environment has no SDK. Repair must still reach pip.
+    $healthy = $false
+    try {
+        $depOk = & $py -c $DependencyCheck 2>$null
+        $healthy = ($LASTEXITCODE -eq 0 -and $depOk -eq "OK")
+    } catch { $healthy = $false }
+    if (-not $healthy) {
         if ($DryRun) {
             Write-Host "  [DRY-RUN] Would reinstall Python dependencies from $ReqFile"
         } else {
             & $py -m pip install --upgrade --quiet -r $ReqFile
+            if ($LASTEXITCODE -ne 0) { throw "Repair failed to install Python dependencies." }
+            $verified = & $py -c $DependencyCheck
+            if ($LASTEXITCODE -ne 0 -or $verified -ne "OK") { throw "Dependency repair verification failed." }
         }
     } else {
-        Write-Host "  [OK] Python dependencies (mcp<2, Pillow) healthy."
+        Write-Host "  [OK] Python dependencies (mcp>=1.22,<2, Pillow>=10) healthy."
     }
     if (Test-Path -LiteralPath $ExePath) {
         Write-Host "  [OK] agent-desktop.exe present: $ExePath"
@@ -385,6 +395,7 @@ if ($Repair) {
     }
     if (-not $DryRun) {
         & $py -X utf8 $McpServerPy --self-test
+        if ($LASTEXITCODE -ne 0) { throw "Repair self-test failed with exit code $LASTEXITCODE." }
     } else {
         Write-Host "  [DRY-RUN] Would run: $py -X utf8 $McpServerPy --self-test"
     }
@@ -405,14 +416,14 @@ if (-not $SkipPip) {
     if ($DryRun) {
         Write-Host "[2/$totalSteps] [DRY-RUN] Would install Python dependencies from $ReqFile"
     } else {
-        Write-Host "[2/$totalSteps] Installing Python dependencies (mcp<2, Pillow)..."
+        Write-Host "[2/$totalSteps] Installing Python dependencies (mcp>=1.22,<2, Pillow>=10)..."
         & $py -m pip install --upgrade --quiet -r $ReqFile
         if ($LASTEXITCODE -ne 0) {
             throw "pip install failed with exit code $LASTEXITCODE"
         }
-        $ok = & $py -c "from mcp.server.fastmcp import FastMCP; import PIL; print('OK')"
-        if ($ok -ne "OK") {
-            throw "Dependency verification failed: FastMCP (mcp<2) or Pillow could not be imported."
+        $ok = & $py -c $DependencyCheck
+        if ($LASTEXITCODE -ne 0 -or $ok -ne "OK") {
+            throw "Dependency verification failed: FastMCP (mcp>=1.22,<2) or Pillow could not be imported."
         }
         Write-Host "      Python dependencies verified."
     }

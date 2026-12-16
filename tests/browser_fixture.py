@@ -19,8 +19,13 @@ import cdp_bridge
 import desktop_scope
 
 
-def executable():
-    for name in ("chrome", "msedge"):
+BROWSERS = {"auto": ("chrome", "msedge"), "chrome": ("chrome",), "edge": ("msedge",), "none": ()}
+
+
+def executable(requested="auto"):
+    if requested not in BROWSERS:
+        raise ValueError("Unknown browser selection")
+    for name in BROWSERS[requested]:
         try:
             path = desktop_scope.launch_executable(name)
             # Shell shortcuts and command wrappers may drop the profile flags.
@@ -29,6 +34,17 @@ def executable():
         except (OSError, ValueError):
             continue
     return None
+
+
+def check_identity(exe: Path, product: str) -> str:
+    """Require the chosen binary AND a matching product in /json/version."""
+    name = {"chrome.exe": "chrome", "msedge.exe": "edge"}.get(exe.name.casefold())
+    vendor, _, version = (product or "").partition("/")
+    reported = {"Chrome": "chrome", "HeadlessChrome": "chrome",
+                "Edg": "edge", "Edge": "edge", "Microsoft Edge": "edge"}.get(vendor)
+    if not name or name != reported or not version[:1].isdigit():
+        raise RuntimeError(f"CDP product does not match requested browser ({name})")
+    return name
 
 
 def _profile(exe):
@@ -54,6 +70,8 @@ class TestBrowser:
     __test__ = False
 
     def __init__(self):
+        self.requested = "auto"
+        self.identity = self.product = None
         self.attempted = False
         self.proc = self.lock = self.ws = None
         self.port = None
@@ -66,9 +84,12 @@ class TestBrowser:
             if self.ws and self.proc.poll() is None:
                 return
             raise RuntimeError("Test browser unavailable. Refusing to relaunch it in this suite.")
-        exe = executable()
+        exe = executable(self.requested)
         if exe is None:
-            raise unittest.SkipTest("Chromium unavailable")
+            if self.requested in ("chrome", "edge"):
+                raise RuntimeError(f"Requested {self.requested} executable unavailable")
+            reason = "Browser disabled for this lane" if self.requested == "none" else "Chromium unavailable"
+            raise unittest.SkipTest(reason)
         self.attempted = True
         profile = _profile(exe)
         try:
@@ -83,11 +104,14 @@ class TestBrowser:
             active = profile / "DevToolsActivePort"
             # Only accept an endpoint newly published by our own live process.
             previous = active.read_bytes() if active.is_file() else None
+            # Edge otherwise relaunches through its compatibility layer on some
+            # builds. Keep the owned child as the CDP process and lock owner.
+            flags = ["--edge-skip-compat-layer-relaunch"] if exe.name.lower() == "msedge.exe" else []
             self.proc = subprocess.Popen([
                 str(exe), "--headless=new", "--disable-gpu", "--no-first-run",
                 "--no-default-browser-check", "--disable-background-networking",
                 "--disable-sync", "--site-per-process", "--remote-debugging-port=0",
-                f"--user-data-dir={profile}", "about:blank",
+                f"--user-data-dir={profile}", *flags, "about:blank",
             ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             until = time.monotonic() + 15
@@ -103,6 +127,10 @@ class TestBrowser:
                                 and self.proc.poll() is None):
                             if len(info["tabs"]) != 1 or info["tabs"][0]["url"] != "about:blank":
                                 raise RuntimeError("Unexpected initial tabs in dedicated test profile")
+                            self.product = info["endpoints"][0].get("browser")
+                            self.identity = check_identity(exe, self.product)
+                            if self.requested not in ("auto", self.identity):
+                                raise RuntimeError("Browser does not match test lane")
                             self.anchor = info["tabs"][0]
                             self.port, self.ws = port, ws
                             return
