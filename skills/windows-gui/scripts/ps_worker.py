@@ -1,9 +1,9 @@
 """
-Thread-safe, self-healing persistent PowerShell JSON-RPC worker client.
+Thread-safe persistent PowerShell clients with independent fast and slow queues.
 
 Eliminates ~500-1200ms cold-start overhead on WinRT OCR, UIA text extraction,
 headless WinRT notifications, Core Audio volume, WMI brightness, and Get-StartApps.
-Automatically respawns on pipe crash/timeout and exposes reset() for gui_recover.
+Read requests can respawn after a broken pipe. Writes require an acknowledgement.
 """
 
 from __future__ import annotations
@@ -31,6 +31,83 @@ WIN_WORKER_PS1 = SCRIPT_DIR / "win_worker.ps1"
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
+def _may_write(op: str, params: dict[str, Any]) -> bool:
+    # PowerShell property names and switch labels are case insensitive.
+    op = op.lower()
+    if op in ("office", "notifications", "volume", "brightness"):
+        fields = {k.lower(): v for k, v in params.items()}
+        if op == "office":
+            from win_office import OFFICE_ACTIONS, OFFICE_WRITE_ACTIONS
+
+            action = str(fields.get("action", "")).lower()
+            return (bool(fields.get("save_as") or fields.get("visible"))
+                    or action not in OFFICE_ACTIONS or action in OFFICE_WRITE_ACTIONS)
+        if op == "notifications":
+            return str(fields.get("action", "")).lower() != "list"
+        return str(fields.get("op", "")).lower() != "get"
+    return False
+
+
+class _LaunchFailed(RuntimeError):
+    """The standard-user worker could not be launched. No request was sent."""
+
+
+def _call_worker(worker, op: str, params: dict[str, Any] | None, timeout: float, *, warm_only: bool = False) -> dict[str, Any]:
+    params = params or {}
+    with worker._lock:
+        for attempt in range(2):
+            sent = False
+            try:
+                write = _may_write(op, params)
+                if warm_only:
+                    if not worker._is_alive():
+                        return {"ok": False}
+                else:
+                    worker._ensure_started_locked()
+                worker._req_id += 1
+                rid = worker._req_id
+                frame = (json.dumps({"id": rid, "op": op, "params": params}, ensure_ascii=False) + "\n").encode("utf-8")
+                # A write/flush/sendall exception can follow a complete dispatch.
+                sent = True
+                worker._send_locked(frame)
+                deadline = time.monotonic() + timeout
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise queue.Empty
+                    line = worker._lines.get(timeout=rem)
+                    if line is None:
+                        raise BrokenPipeError(f"Worker exited during '{op}'.")
+                    try:
+                        reply = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(reply, dict) or type(reply.get("id")) is not int or reply["id"] != rid:
+                        continue
+                    result = reply.get("result")
+                    if not isinstance(result, dict) or type(result.get("ok")) is not bool:
+                        raise ValueError("Invalid worker response.")
+                    if (result["ok"] and result.get("error_code")) or result.get("error_code") == "WORKER_NOT_STARTED":
+                        raise ValueError("Contradictory worker response.")
+                    result.pop("launch_failed", None)  # Only the local launcher can authorize fallback.
+                    worker.calls_served += 1
+                    return result
+            except Exception as exc:
+                worker._kill_locked()
+                if sent and write:
+                    return {"ok": False, "error_code": "ACTION_UNCERTAIN", "do_not_retry": True,
+                            "error": f"Lost confirmation for '{op}'. Check the result before retrying."}
+                if isinstance(exc, OSError) and attempt == 0 and not warm_only:
+                    continue
+                error = f"Worker '{op}' timed out after {timeout}s." if isinstance(exc, queue.Empty) else str(exc)
+                failure = {"ok": False, "error": error}
+                if not sent:
+                    failure["error_code"] = "WORKER_NOT_STARTED"
+                    if isinstance(exc, _LaunchFailed):
+                        failure["launch_failed"] = True
+                return failure
+
+
 class PersistentPowerShellWorker:
     def __init__(self, script_path: Path = WIN_WORKER_PS1):
         self.script_path = script_path
@@ -47,8 +124,9 @@ class PersistentPowerShellWorker:
 
     def _reader_loop(self, stdout_stream, q: queue.Queue):
         try:
-            for raw in stdout_stream:
-                q.put(raw.decode("utf-8", errors="replace").strip())
+            with stdout_stream:
+                for raw in stdout_stream:
+                    q.put(raw.decode("utf-8", errors="replace").strip())
         except Exception:
             pass
         finally:
@@ -59,15 +137,16 @@ class PersistentPowerShellWorker:
         self._proc = None
         self._reader = None
         if proc is not None:
-            try:
-                if proc.stdin:
-                    proc.stdin.close()
-            except Exception:
-                pass
             if proc.poll() is None:
                 try:
                     proc.kill()
                     proc.wait(timeout=3)
+                except Exception:
+                    pass
+            for stream in (proc.stdin, proc.stderr):
+                try:
+                    if stream:
+                        stream.close()
                 except Exception:
                     pass
 
@@ -126,10 +205,12 @@ class PersistentPowerShellWorker:
                 pass
             stderr_txt = ""
             try:
-                if proc.stderr:
+                if proc.stderr and proc.poll() is not None:
                     stderr_txt = proc.stderr.read().decode("utf-8", errors="replace").strip()[:400]
             except Exception:
                 pass
+            self._proc = proc
+            self._kill_locked()
             raise RuntimeError(f"Persistent PowerShell worker failed to initialize: {stderr_txt or 'timeout'}")
 
         self._proc = proc
@@ -137,54 +218,13 @@ class PersistentPowerShellWorker:
         self._reader = t
         self.restarts += 1
 
-    def call(self, op: str, params: dict[str, Any] | None = None, timeout: float = 15.0) -> dict[str, Any]:
-        with self._lock:
-            for attempt in range(2):
-                try:
-                    self._ensure_started_locked()
-                    assert self._proc is not None and self._proc.stdin is not None
-                    self._req_id += 1
-                    rid = self._req_id
-                    payload = json.dumps({"id": rid, "op": op, "params": params or {}}, ensure_ascii=False) + "\n"
-                    self._proc.stdin.write(payload.encode("utf-8"))
-                    self._proc.stdin.flush()
+    def _send_locked(self, frame: bytes):
+        assert self._proc is not None and self._proc.stdin is not None
+        self._proc.stdin.write(frame)
+        self._proc.stdin.flush()
 
-                    deadline = time.monotonic() + timeout
-                    while True:
-                        rem = deadline - time.monotonic()
-                        if rem <= 0:
-                            self._kill_locked()
-                            return {"ok": False, "error": f"PowerShell worker op '{op}' timed out after {timeout}s and was recycled."}
-                        try:
-                            line = self._lines.get(timeout=rem)
-                        except queue.Empty:
-                            self._kill_locked()
-                            return {"ok": False, "error": f"PowerShell worker op '{op}' timed out after {timeout}s and was recycled."}
-                        if line is None:
-                            # Pipe closed unexpectedly — kill and retry once if this was attempt 0
-                            self._kill_locked()
-                            if attempt == 0:
-                                break
-                            return {"ok": False, "error": f"PowerShell worker exited unexpectedly during '{op}'."}
-                        if not line:
-                            continue
-                        try:
-                            resp = json.loads(line)
-                        except ValueError:
-                            continue
-                        if isinstance(resp, dict) and resp.get("id") == rid:
-                            self.calls_served += 1
-                            res = resp.get("result")
-                            return res if isinstance(res, dict) else {"ok": False, "error": "Invalid worker response."}
-                except (BrokenPipeError, OSError):
-                    self._kill_locked()
-                    if attempt == 0:
-                        continue
-                    return {"ok": False, "error": f"PowerShell worker broken pipe during '{op}'."}
-                except Exception as exc:
-                    self._kill_locked()
-                    return {"ok": False, "error": str(exc)}
-            return {"ok": False, "error": f"PowerShell worker failed for '{op}' after respawn."}
+    def call(self, op: str, params: dict[str, Any] | None = None, timeout: float = 15.0) -> dict[str, Any]:
+        return _call_worker(self, op, params, timeout)
 
     def reset(self) -> bool:
         with self._lock:
@@ -193,14 +233,16 @@ class PersistentPowerShellWorker:
             return was_alive
 
     def status(self) -> dict[str, Any]:
-        with self._lock:
-            alive = self._is_alive()
-            return {
-                "alive": alive,
-                "pid": int(self._proc.pid) if (alive and self._proc is not None) else None,
-                "calls_served": self.calls_served,
-                "restarts": self.restarts,
-            }
+        # Diagnostics must not wait behind a long provider call. Take a local
+        # reference so reset()/a respawn cannot swap PIDs part-way through.
+        proc = self._proc
+        alive = proc is not None and proc.poll() is None
+        return {
+            "alive": alive,
+            "pid": int(proc.pid) if alive else None,
+            "calls_served": self.calls_served,
+            "restarts": self.restarts,
+        }
 
 
 def _terminate_pid(pid: int | None) -> None:
@@ -323,7 +365,7 @@ class MediumIntegrityOfficeWorker:
                 hide_window=True,
             )
             if not pid:
-                raise RuntimeError("Failed to launch Medium-Integrity Office COM worker via Shell token.")
+                raise _LaunchFailed("Failed to launch Medium-Integrity Office COM worker via Shell token.")
 
             try:
                 conn, addr = srv.accept()
@@ -387,52 +429,12 @@ class MediumIntegrityOfficeWorker:
             except Exception:
                 pass
 
-    def call(self, op: str, params: dict[str, Any] | None = None, timeout: float = 20.0) -> dict[str, Any]:
-        with self._lock:
-            for attempt in range(2):
-                try:
-                    self._ensure_started_locked()
-                    assert self._sock is not None
-                    self._req_id += 1
-                    rid = self._req_id
-                    payload = (json.dumps({"id": rid, "op": op, "params": params or {}}, ensure_ascii=False) + "\n").encode("utf-8")
-                    self._sock.sendall(payload)
+    def _send_locked(self, frame: bytes):
+        assert self._sock is not None
+        self._sock.sendall(frame)
 
-                    deadline = time.monotonic() + timeout
-                    while True:
-                        rem = deadline - time.monotonic()
-                        if rem <= 0:
-                            self._kill_locked()
-                            return {"ok": False, "error": f"Office COM worker op '{op}' timed out after {timeout}s and was recycled."}
-                        try:
-                            line = self._lines.get(timeout=rem)
-                        except queue.Empty:
-                            self._kill_locked()
-                            return {"ok": False, "error": f"Office COM worker op '{op}' timed out after {timeout}s and was recycled."}
-                        if line is None:
-                            self._kill_locked()
-                            if attempt == 0:
-                                break
-                            return {"ok": False, "error": f"Office COM worker exited unexpectedly during '{op}'."}
-                        if not line:
-                            continue
-                        try:
-                            resp = json.loads(line)
-                        except ValueError:
-                            continue
-                        if isinstance(resp, dict) and resp.get("id") == rid:
-                            self.calls_served += 1
-                            res = resp.get("result")
-                            return res if isinstance(res, dict) else {"ok": False, "error": "Invalid Office worker response."}
-                except OSError:
-                    self._kill_locked()
-                    if attempt == 0:
-                        continue
-                    return {"ok": False, "error": f"Office COM worker socket closed during '{op}'."}
-                except Exception as exc:
-                    self._kill_locked()
-                    return {"ok": False, "error": str(exc)}
-            return {"ok": False, "error": f"Office COM worker failed for '{op}' after respawn."}
+    def call(self, op: str, params: dict[str, Any] | None = None, timeout: float = 20.0) -> dict[str, Any]:
+        return _call_worker(self, op, params, timeout)
 
     def reset(self) -> bool:
         with self._lock:
@@ -441,53 +443,74 @@ class MediumIntegrityOfficeWorker:
             return was_alive
 
     def status(self) -> dict[str, Any]:
-        with self._lock:
-            alive = self._is_alive()
-            return {
-                "alive": alive,
-                "pid": self._pid if alive else None,
-                "integrity": "medium",
-                "calls_served": self.calls_served,
-                "restarts": self.restarts,
-            }
+        # Do not let status/doctor join the COM request queue.
+        pid = self._pid
+        alive = pid is not None and self._sock is not None
+        return {
+            "alive": alive,
+            "pid": pid if alive else None,
+            "integrity": "medium",
+            "calls_served": self.calls_served,
+            "restarts": self.restarts,
+        }
 
 
+# Processes are lazy. Keep UIA calls and same-integrity Office COM on the
+# same slow worker so they reuse compiled types without holding up OCR.
 _WORKER = PersistentPowerShellWorker()
+_SLOW_WORKER = PersistentPowerShellWorker()
+_SLOW_OPS = frozenset({"uia_text", "uia_ready", "office"})
 _OFFICE_WORKER = MediumIntegrityOfficeWorker()
 atexit.register(_WORKER.reset)
+atexit.register(_SLOW_WORKER.reset)
 atexit.register(_OFFICE_WORKER.reset)
 
 
 def call(op: str, params: dict[str, Any] | None = None, timeout: float = 15.0) -> dict[str, Any]:
-    return _WORKER.call(op, params=params, timeout=timeout)
+    worker = _SLOW_WORKER if op in _SLOW_OPS else _WORKER
+    return worker.call(op, params=params, timeout=timeout)
+
+
+def try_ocr(params: dict[str, Any]) -> dict[str, Any]:
+    """Optional detail pass. Never wait for a busy lane or start a process."""
+    worker = _WORKER
+    if not worker._lock.acquire(blocking=False):
+        return {"ok": False}
+    try:
+        return _call_worker(worker, "ocr", params, 1.0, warm_only=True)
+    finally:
+        worker._lock.release()
 
 
 def call_office(op: str, params: dict[str, Any] | None = None, timeout: float = 20.0) -> dict[str, Any]:
     """
     Call an Office COM worker operation at the user's standard Medium Integrity level.
     When running elevated, routes via the lazy Medium-Integrity worker so COM ROT matches
-    normal user Excel/Word/PowerPoint windows; falls back to `_WORKER` if standard-mode or unavailable.
+    normal user Excel/Word/PowerPoint windows; falls back to `_SLOW_WORKER` if standard-mode or unavailable.
     """
     if desktop_scope.is_elevated():
         res = _OFFICE_WORKER.call(op, params=params, timeout=timeout)
-        if res.get("ok") or not str(res.get("error") or "").startswith("Failed to launch Medium-Integrity"):
+        if (res.get("ok") or res.get("do_not_retry") or res.get("error_code") != "WORKER_NOT_STARTED"
+                or res.get("launch_failed") is not True):
             return res
-    return _WORKER.call(op, params=params, timeout=timeout)
+    return _SLOW_WORKER.call(op, params=params, timeout=timeout)
 
 
 def reset() -> bool:
     a = _WORKER.reset()
-    b = _OFFICE_WORKER.reset()
-    return a or b
+    b = _SLOW_WORKER.reset()
+    c = _OFFICE_WORKER.reset()
+    return a or b or c
 
 
 def status() -> dict[str, Any]:
-    return _WORKER.status()
+    fast = _WORKER.status()
+    return {**fast, "lanes": {"fast": fast, "slow": _SLOW_WORKER.status()}}
 
 
 def office_status() -> dict[str, Any]:
     if desktop_scope.is_elevated():
         return _OFFICE_WORKER.status()
-    st = _WORKER.status()
+    st = _SLOW_WORKER.status()
     st["integrity"] = "shared_medium"
     return st

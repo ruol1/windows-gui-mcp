@@ -71,11 +71,28 @@ function Get-ClientCatalog([string]$RootOverride) {
 function Backup-ConfigFile([string]$Path, [bool]$IsDryRun) {
     if (-not (Test-Path -LiteralPath $Path)) { return $null }
     $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-    $bakPath = "$Path.bak.$stamp"
+    $source = (Get-Item -LiteralPath $Path -Force).FullName
+    $base = "$source.bak.$stamp"
+    $bakPath = $base
+    $index = 0
+    while ($true) {
+        if ($IsDryRun) {
+            if (-not (Test-Path -LiteralPath $bakPath)) { break }
+        } else {
+            try {
+                [IO.File]::Copy($source, $bakPath, $false)
+                break
+            } catch [IO.IOException] {
+                # Retry only ERROR_FILE_EXISTS and ERROR_ALREADY_EXISTS.
+                if (($_.Exception.HResult -band 0xffff) -notin 80, 183) { throw }
+            }
+        }
+        $index++
+        $bakPath = "$base.$index"
+    }
     if ($IsDryRun) {
         Write-Host "      [DRY-RUN] Would back up: $Path -> $bakPath"
     } else {
-        Copy-Item -LiteralPath $Path -Destination $bakPath -Force
         Write-Host "      Backed up: $bakPath"
     }
     return $bakPath

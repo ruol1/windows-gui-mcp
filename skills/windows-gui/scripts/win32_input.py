@@ -17,7 +17,9 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 import math
+import threading
 import time
+from dataclasses import dataclass
 from typing import Iterable
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -460,7 +462,9 @@ def _send_inputs(items: list[INPUT]) -> int:
     sent = _send_input(len(items), arr, ctypes.sizeof(INPUT))
     if sent != len(items):
         err = ctypes.get_last_error()
-        raise ctypes.WinError(err) if err else RuntimeError(f"SendInput sent {sent}/{len(items)} events.")
+        exc = ctypes.WinError(err) if err else RuntimeError(f"SendInput sent {sent}/{len(items)} events.")
+        exc.sent = int(sent)
+        raise exc
     mark_ai_input()
     return int(sent)
 
@@ -575,30 +579,89 @@ def resolve_modifier_vks(modifiers: Iterable[str] | None) -> list[int]:
 # ---------------------------------------------------------------------------
 # Public Keyboard API
 # ---------------------------------------------------------------------------
-def press_key(combo: str, repeat: int = 1, hold_ms: int = 0) -> dict:
-    """Press and release a key or shortcut combo using Win32 SendInput."""
-    if not 1 <= repeat <= 50:
-        raise ValueError("repeat must be between 1 and 50.")
-    if not 0 <= hold_ms <= 10000:
-        raise ValueError("hold_ms must be between 0 and 10000.")
+def validate_key_action(key, action, repeat, hold_ms):
+    if not isinstance(key, str) or not key.strip() or len(key.strip()) > 64:
+        raise ValueError("Provide a key or shortcut such as ctrl+c.")
+    if type(repeat) is not int or not 1 <= repeat <= 50:
+        raise ValueError("repeat must be an integer between 1 and 50.")
+    if type(hold_ms) is not int or not 0 <= hold_ms <= 10000:
+        raise ValueError("hold_ms must be an integer between 0 and 10000.")
+    if action == "press":
+        return parse_key_combo(key)
+    if action not in ("down", "up") or repeat != 1 or hold_ms:
+        raise ValueError("Use press for repeats or holds, or down/up for one key.")
+    return _resolve_single_key(key)
 
-    mod_vks, main_vk, main_ext = parse_key_combo(combo)
-    mods_down = [_kb_input(vk, key_up=False) for vk in mod_vks]
-    mods_up = [_kb_input(vk, key_up=True) for vk in reversed(mod_vks)]
 
-    if mods_down:
-        _send_inputs(mods_down)
+def press_key(combo: str, repeat: int = 1, hold_ms: int = 0, *,
+              cancel_check=None, verify_target=None, session_id="default", scope=None) -> dict:
+    """Check the original recipient before each down. Releases never depend on focus."""
+    mod_vks, main_vk, main_ext = validate_key_action(combo, "press", repeat, hold_ms)
+    with _KEY_LOCK:
+        if _held_identity(main_vk, main_ext) in _HELD_KEYS or any(sid != session_id for sid, _ in _HELD_KEYS.values()):
+            return _key_error("KEY_BUSY")
+        needed = _new_modifiers(mod_vks)
+    down = _kb_input(main_vk, extended=main_ext)
+
+    def release(keys):
+        with _KEY_LOCK:
+            return _release_keys(keys, pending_owner=(session_id, scope))
+
+    held = []
+    completed = 0
+    error = None
+
+    def valid():
+        if cancel_check:
+            cancel_check()
+        return verify_target is None or verify_target()
+
+    def wait_for_release():
+        if not hold_ms:
+            return True
+        deadline = time.monotonic() + hold_ms / 1000.0
+        while valid():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return True
+            time.sleep(min(.025, left) if cancel_check or verify_target else left)
+        return False
+
+    def send_down(item):
+        if not valid():
+            return "TARGET_CHANGED"
+        try:
+            _send_inputs([item])
+        except (OSError, RuntimeError):
+            return "ACTION_UNCERTAIN"
+        return None
+
     try:
-        for i in range(repeat):
-            _send_inputs([_kb_input(main_vk, key_up=False, extended=main_ext)])
-            if hold_ms > 0:
-                time.sleep(hold_ms / 1000.0)
-            _send_inputs([_kb_input(main_vk, key_up=True, extended=main_ext)])
-            if i + 1 < repeat:
-                time.sleep(0.025)
+        for vk in needed:
+            error = send_down(_kb_input(vk))
+            if error:
+                break
+            held.append((vk, vk in EXTENDED_VKS))
+        while not error and completed < repeat:
+            error = send_down(down)
+            if error:
+                break
+            try:
+                if not wait_for_release():
+                    error = "TARGET_CHANGED"
+            finally:
+                if not release([(main_vk, main_ext)]):
+                    error = "ACTION_UNCERTAIN"
+            if not error:
+                completed += 1
+                if completed < repeat:
+                    time.sleep(.025)
     finally:
-        if mods_up:
-            _send_inputs(mods_up)
+        if held and not release(held):
+            error = "ACTION_UNCERTAIN"
+    if error:
+        return {"ok": False, "error_code": error, "do_not_retry": True, "count": completed,
+                "error": "Key target changed." if error == "TARGET_CHANGED" else "Key input not confirmed."}
 
     return {
         "ok": True,
@@ -612,18 +675,113 @@ def press_key(combo: str, repeat: int = 1, hold_ms: int = 0) -> dict:
     }
 
 
-def key_down(key: str) -> dict:
+# Physical key state is global. Remember only the virtual keys this process
+# actually held, with a session and a short-lived operation identity for cleanup.
+_KEY_LOCK = threading.RLock()
+_HELD_KEYS = {}
+_HELD_BUTTONS = {}
+
+
+# Generic Ctrl, Alt and Shift are dispatched as their left-hand keys.
+# Preserve the exact VK for the UP but compare physical identities.
+_LEFT_ALIAS = {0xA2: 0x11, 0xA0: 0x10, 0xA4: 0x12}
+
+
+def _held_identity(vk, ext):
+    if vk in _LEFT_ALIAS or vk in _LEFT_ALIAS.values():
+        for key in _HELD_KEYS:
+            if key[1] == ext and _LEFT_ALIAS.get(key[0], key[0]) == _LEFT_ALIAS.get(vk, vk):
+                return key
+    return vk, ext
+
+
+def _new_modifiers(vks):
+    taken = {_LEFT_ALIAS.get(vk, vk) for vk, _ in _HELD_KEYS}
+    result = []
+    for vk in vks:
+        label = _LEFT_ALIAS.get(vk, vk)
+        if label not in taken:
+            result.append(vk)
+            taken.add(label)
+    return result
+
+
+def has_held_keys() -> bool:
+    return bool(_HELD_KEYS)
+
+
+def _key_error(code="ACTION_UNCERTAIN"):
+    return {"ok": False, "do_not_retry": True, "error_code": code, "count": 0,
+            "error": "A required key is already held." if code == "KEY_BUSY" else "Key input not confirmed."}
+
+
+def key_down(key: str, *, session_id="default", scope=None, check_edge=None) -> dict:
     """Hold down a single key (pair with key_up to release)."""
-    vk, _, is_ext = _resolve_single_key(key)
-    _send_inputs([_kb_input(vk, key_up=False, extended=is_ext)])
+    vk, _, ext = _resolve_single_key(key)
+    with _KEY_LOCK:
+        if _HELD_BUTTONS or any(sid != session_id for sid, _ in _HELD_KEYS.values()):
+            return _key_error("KEY_BUSY")
+        if _held_identity(vk, ext) != (vk, ext):
+            return _key_error("KEY_BUSY")
+        if check_edge:
+            check_edge()
+        try:
+            _send_inputs([_kb_input(vk, extended=ext)])
+        except (OSError, RuntimeError):
+            return _key_error()
+        _HELD_KEYS.setdefault((vk, ext), (session_id, scope))
     return {"ok": True, "engine": "win32_sendinput", "action": "key_down", "key": key, "vk": vk}
 
 
-def key_up(key: str) -> dict:
-    """Release a previously held key."""
-    vk, _, is_ext = _resolve_single_key(key)
-    _send_inputs([_kb_input(vk, key_up=True, extended=is_ext)])
+def key_up(key: str, *, session_id="default", paired_only=False, scope=None) -> dict | None:
+    """A matching release is cleanup, even if the original target no longer exists."""
+    vk, _, ext = _resolve_single_key(key)
+    with _KEY_LOCK:
+        vk, ext = _held_identity(vk, ext)
+        current = _HELD_KEYS.get((vk, ext))
+        if not current and paired_only:
+            return None
+        if current and (current[0] != session_id or isinstance(current[1], _ButtonHold)):
+            return _key_error("KEY_BUSY")
+        if current and scope is not None:
+            # This call takes responsibility for an earlier press if UP fails.
+            _HELD_KEYS[(vk, ext)] = (session_id, scope)
+        if not _release_keys([(vk, ext)]):
+            return _key_error()
     return {"ok": True, "engine": "win32_sendinput", "action": "key_up", "key": key, "vk": vk}
+
+
+def _release_keys(keys, *, pending_owner=None):
+    # Preserve a failed UP for scope or emergency cleanup. A successful
+    # compensating UP still reports uncertainty, but must never be replayed.
+    clean = True
+    for vk, ext in reversed(keys):
+        remaining = []
+        if not _release_inputs([_kb_input(vk, True, ext)], remaining):
+            clean = False
+        if pending_owner is None and not remaining:
+            _HELD_KEYS.pop((vk, ext), None)
+        elif pending_owner and remaining:
+            _HELD_KEYS.setdefault((vk, ext), pending_owner)
+    return clean
+
+
+def release_key_scope(scope, *, end_session=None, buttons_only=False) -> bool:
+    with _KEY_LOCK:
+        # Release buttons before keys. Button-owned modifiers are released
+        # with their button, never again by the outer scope.
+        keys = [] if buttons_only else [
+            key for key, (sid, token) in _HELD_KEYS.items()
+            if not isinstance(token, _ButtonHold) and (token is scope or sid == end_session)]
+        clean = True
+        for name, hold in list(_HELD_BUTTONS.items()):
+            if (hold.scope is scope or hold.session_id == end_session) and not _release_button(name):
+                clean = False
+        return _release_keys(keys) and clean
+
+
+def release_session_inputs(session_id) -> bool:
+    return release_key_scope(object(), end_session=session_id)
 
 
 def _effective_unicode_delay_ms(text: str, delay_ms: int) -> int:
@@ -638,11 +796,35 @@ def _effective_unicode_delay_ms(text: str, delay_ms: int) -> int:
     return 0
 
 
+def _release_partial_text(events, sent, session_id, scope):
+    # SendInput reports the length of the delivered prefix. Never repeat a DOWN.
+    pending = {}
+    for item in events[:sent]:
+        key = item.ki
+        token = (key.wVk, key.wScan)
+        if key.dwFlags & KEYEVENTF_KEYUP:
+            pending.pop(token, None)
+        else:
+            pending[token] = key.dwFlags
+    for (vk, scan), flags in pending.items():
+        if flags & KEYEVENTF_UNICODE:
+            up = KEYBDINPUT(wVk=0, wScan=scan, dwFlags=flags | KEYEVENTF_KEYUP)
+            _release_inputs([INPUT(type=INPUT_KEYBOARD, ki=up)])
+        else:
+            with _KEY_LOCK:
+                _release_keys([(vk, bool(flags & KEYEVENTF_EXTENDEDKEY))], pending_owner=(session_id, scope))
+
+
 def type_unicode(
     text: str,
     delay_ms: int = 0,
     press_enter: bool = False,
     cancel_check=None,
+    *,
+    before_send=None,
+    on_sent=None,
+    session_id="default",
+    scope=None,
 ) -> dict:
     """
     Type exact Unicode text (ASCII, Chinese/CJK, and surrogate-pair Emoji) directly via
@@ -660,7 +842,24 @@ def type_unicode(
 
     def _emit_batch(events: list[INPUT]):
         if events:
-            _send_inputs(events)
+            if before_send:
+                before_send()
+            try:
+                _send_inputs(events)
+            except (OSError, RuntimeError) as exc:
+                _release_partial_text(events, getattr(exc, "sent", 0), session_id, scope)
+                raise
+            if on_sent:
+                on_sent(char_count)
+
+    def wait(seconds):
+        if not cancel_check or seconds <= .025:
+            time.sleep(seconds)
+            return
+        until = time.monotonic() + seconds
+        while (left := until - time.monotonic()) > 0:
+            time.sleep(min(left, .025))
+            cancel_check()
 
     batch: list[INPUT] = []
     for ch in normalized:
@@ -691,7 +890,7 @@ def type_unicode(
                 ]
         if effective_delay_ms > 0:
             _emit_batch(ev)
-            time.sleep(effective_delay_ms / 1000.0)
+            wait(effective_delay_ms / 1000.0)
         else:
             batch.extend(ev)
             if len(batch) >= 16:
@@ -710,9 +909,11 @@ def type_unicode(
         time.sleep(0.05)
         if cancel_check is not None:
             cancel_check()
-        _send_inputs([_kb_input(0x0D, False, False)])
-        time.sleep(0.015)
-        _send_inputs([_kb_input(0x0D, True, False)])
+        if before_send:
+            before_send()
+        if not press_key("return", hold_ms=15, cancel_check=cancel_check,
+                         session_id=session_id, scope=scope).get("ok"):
+            raise RuntimeError("Enter was not confirmed.")
 
     return {
         "ok": True,
@@ -737,18 +938,22 @@ _BUTTON_FLAGS: dict[str, tuple[int, int, int]] = {
 }
 
 
-def _abs_virtual_coords(x: int, y: int) -> tuple[int, int]:
+def _abs_virtual_coords(x: int, y: int, *, strict=False) -> tuple[int, int]:
     vx = _get_system_metrics(SM_XVIRTUALSCREEN)
     vy = _get_system_metrics(SM_YVIRTUALSCREEN)
-    vw = max(1, _get_system_metrics(SM_CXVIRTUALSCREEN))
-    vh = max(1, _get_system_metrics(SM_CYVIRTUALSCREEN))
+    vw = _get_system_metrics(SM_CXVIRTUALSCREEN)
+    vh = _get_system_metrics(SM_CYVIRTUALSCREEN)
+    if strict and not (vx <= x < vx + vw and vy <= y < vy + vh):
+        raise ValueError("Point is outside the current virtual desktop.")
     nx = int(round((int(x) - vx) * 65535.0 / max(1, vw - 1)))
     ny = int(round((int(y) - vy) * 65535.0 / max(1, vh - 1)))
     return max(0, min(65535, nx)), max(0, min(65535, ny))
 
 
-def _move_pointer_abs(x: int, y: int):
-    nx, ny = _abs_virtual_coords(x, y)
+def _move_pointer_abs(x: int, y: int, *, before_send=None):
+    nx, ny = _abs_virtual_coords(x, y, strict=before_send is not None)
+    if before_send is not None:
+        before_send()
     _send_inputs(
         [
             INPUT(
@@ -848,62 +1053,117 @@ def mouse_glide_to(
     }
 
 
-def mouse_move(x: int, y: int) -> dict:
+def mouse_move(x: int, y: int, *, before_send=None) -> dict:
     """Move cursor smoothly to exact physical screen coordinate (x, y)."""
-    _move_pointer_abs(x, y)
+    if before_send is None:
+        _move_pointer_abs(x, y)
+    else:
+        _move_pointer_abs(x, y, before_send=before_send)
     return {"ok": True, "engine": "win32_sendinput", "action": "mouse_move", "x": int(x), "y": int(y)}
 
 
+@dataclass(eq=False, slots=True)
+class _ButtonHold:
+    session_id: str
+    scope: object
+    target: dict | None
+    closing: bool = False
+    button_released: bool = False
+
+
+def has_held_button():
+    # Hook callbacks must not wait for the input lock during SendInput.
+    return bool(_HELD_BUTTONS)
+
+
+def held_button(button=None):
+    with _KEY_LOCK:
+        if button is None:
+            return next(iter(_HELD_BUTTONS.values()), None)
+        return _HELD_BUTTONS.get(button)
+
+
+def has_held_inputs(session_id):
+    with _KEY_LOCK:
+        return (any(h.session_id == session_id for h in _HELD_BUTTONS.values())
+                or any(sid == session_id for sid, _ in _HELD_KEYS.values()))
+
+
+def _release_button(button):
+    """Under _KEY_LOCK release only the button and keys introduced by this DOWN."""
+    hold = _HELD_BUTTONS[button]
+    hold.closing = True
+    clean = True
+    if not hold.button_released:
+        _, flag, data = _button_spec(button)
+        remaining = []
+        up = INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(mouseData=data, dwFlags=flag))
+        clean = _release_inputs([up], remaining)
+        hold.button_released = not remaining
+    # Until the last UP is confirmed, only cleanup may use this gesture.
+    keys = [key for key, (_, owner) in _HELD_KEYS.items() if owner is hold]
+    clean = _release_keys(keys) and clean
+    if hold.button_released and not any(key in _HELD_KEYS for key in keys):
+        del _HELD_BUTTONS[button]
+    return clean
+
+
 def mouse_down(
-    x: int | None = None,
-    y: int | None = None,
-    button: str = "left",
-    modifiers: Iterable[str] | None = None,
+    x: int | None = None, y: int | None = None,
+    button: str = "left", modifiers: Iterable[str] | None = None, **kwargs,
 ) -> dict:
-    """Press and hold a mouse button at (x, y) or current pointer position."""
-    down_flag, _, mdata = _button_spec(button)
-    mod_vks = resolve_modifier_vks(modifiers)
-    if x is not None and y is not None:
-        _move_pointer_abs(x, y)
-        time.sleep(0.01)
-    if mod_vks:
-        _send_inputs([_kb_input(vk, False) for vk in mod_vks])
-    _send_inputs([INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=mdata, dwFlags=down_flag, time=0, dwExtraInfo=0))])
-    return {
-        "ok": True,
-        "engine": "win32_sendinput",
-        "action": "mouse_down",
-        "button": button,
-        "x": x,
-        "y": y,
-        "modifiers": list(modifiers or []),
-    }
+    """Share the click path up to and including the first DOWN."""
+    if x is None or y is None:
+        x, y = get_cursor_pos()
+    return mouse_click(x, y, button=button, modifiers=modifiers, hold=True, **kwargs)
+
+
+def move_held(target, x, y, check_edge):
+    """A cancelled gesture or a moved pointer must never be pulled back."""
+    with _KEY_LOCK:
+        current = _HELD_BUTTONS.get(target["button"])
+        if not current or current.target is not target or current.closing or get_cursor_pos() != target["xy"]:
+            return False
+        check_edge()
+        if (x, y) != target["xy"]:
+            _move_pointer_abs(x, y)
+        return True
+
+
+def release_held(entry):
+    with _KEY_LOCK:
+        for button, current in _HELD_BUTTONS.items():
+            if current is entry:
+                return _release_button(button)
+        return False
 
 
 def mouse_up(
-    x: int | None = None,
-    y: int | None = None,
-    button: str = "left",
-    modifiers: Iterable[str] | None = None,
+    x: int | None = None, y: int | None = None,
+    button: str = "left", modifiers: Iterable[str] | None = None,
+    *, session_id="default", position=None,
 ) -> dict:
-    """Release a mouse button at (x, y) or current pointer position."""
-    _, up_flag, mdata = _button_spec(button)
-    mod_vks = resolve_modifier_vks(modifiers)
-    if x is not None and y is not None:
-        _move_pointer_abs(x, y)
-        time.sleep(0.01)
-    _send_inputs([INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=mdata, dwFlags=up_flag, time=0, dwExtraInfo=0))])
-    if mod_vks:
-        _send_inputs([_kb_input(vk, True) for vk in reversed(mod_vks)])
-    return {
-        "ok": True,
-        "engine": "win32_sendinput",
-        "action": "mouse_up",
-        "button": button,
-        "x": x,
-        "y": y,
-        "modifiers": list(modifiers or []),
-    }
+    """Never activate the old target to release a held button."""
+    button = button.strip().lower()
+    _button_spec(button)
+    entry = held_button(button)
+    if not entry or entry.session_id != session_id:
+        return {"ok": False, "error_code": "BUTTON_BUSY" if entry else "NO_HELD_BUTTON",
+                "error": "No matching mouse down for this session.", "do_not_retry": True}
+    valid = True
+    try:
+        if position:
+            valid = position(entry.target)
+        elif x is not None and y is not None:
+            _move_pointer_abs(x, y)
+    finally:
+        with _KEY_LOCK:
+            released = _HELD_BUTTONS.get(button) is entry and _release_button(button)
+    if not released or not valid:
+        return {"ok": False, "do_not_retry": True, "error_code": "TARGET_CHANGED" if released else "ACTION_UNCERTAIN",
+                "error": "Released in place after target change." if released else "Mouse release not fully confirmed."}
+    return {"ok": True, "engine": "win32_sendinput", "action": "mouse_up", "button": button,
+            "x": x, "y": y, "modifiers": list(modifiers or [])}
 
 
 def mouse_click(
@@ -915,44 +1175,127 @@ def mouse_click(
     smooth_ms: int = 0,
     settle_ms: int = 0,
     cancel_check=None,
+    *, verify_positioned=None, session_id="default", scope=None, hold=False, target=None, check_edge=None,
 ) -> dict:
-    """Click physical screen coordinate (x, y) with optional smooth glide, pre-click settle, and modifiers."""
+    """Click a screen point. With verify_positioned the caller already moved
+    the cursor. Never pull it back if the user takes over during the pause.
+    """
     if count not in (1, 2, 3):
         raise ValueError("Click count must be 1, 2, or 3.")
+    if hold and count != 1:
+        raise ValueError("A separate mouse down only accepts count=1.")
+    button = button.strip().lower()
     down_flag, up_flag, mdata = _button_spec(button)
     mod_vks = resolve_modifier_vks(modifiers)
+    with _KEY_LOCK:
+        if _HELD_BUTTONS or any(sid != session_id for sid, _ in _HELD_KEYS.values()):
+            return _key_error("KEY_BUSY")
+        mod_vks = _new_modifiers(mod_vks)
 
-    if smooth_ms > 0:
-        mouse_glide_to(x, y, duration_ms=smooth_ms, settle_ms=settle_ms, cancel_check=cancel_check)
-    else:
+    if verify_positioned is None:
+        if smooth_ms > 0:
+            mouse_glide_to(x, y, duration_ms=smooth_ms, settle_ms=settle_ms, cancel_check=cancel_check)
+        else:
+            if cancel_check is not None:
+                cancel_check()
+            _move_pointer_abs(x, y)
+    time.sleep(0.012)
+
+    def check_target():
+        valid = verify_positioned()
         if cancel_check is not None:
             cancel_check()
-        _move_pointer_abs(x, y)
-    time.sleep(0.012)
+        return valid
+
+    def failed(code, message):
+        return {"ok": False, "count": completed, "error_code": code, "error": message,
+                "do_not_retry": bool(completed or held) or code == "ACTION_UNCERTAIN"}
+
     if cancel_check is not None:
         cancel_check()
-    if mod_vks:
-        _send_inputs([_kb_input(vk, False) for vk in mod_vks])
-        time.sleep(0.015)
+    completed = 0
+    held = []
+    pair = [INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=mdata, dwFlags=flag,
+                                                  time=0, dwExtraInfo=0)) for flag in (down_flag, up_flag)]
+    error = None
     try:
+        for vk in mod_vks:
+            if verify_positioned and not check_target():
+                error = failed("TARGET_CHANGED", "The click target changed.")
+                break
+            if cancel_check is not None:
+                cancel_check()
+            with _KEY_LOCK:
+                if check_edge:
+                    check_edge()
+                try:
+                    _send_inputs([_kb_input(vk, False)])
+                except (OSError, RuntimeError):
+                    if not verify_positioned:
+                        raise
+                    error = failed("ACTION_UNCERTAIN", "Modifier input was not fully confirmed.")
+                    break
+                held.append(vk)
+        if held:
+            time.sleep(0.015)
         for i in range(count):
-            _send_inputs(
-                [
-                    INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=mdata, dwFlags=down_flag, time=0, dwExtraInfo=0)),
-                    INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=mdata, dwFlags=up_flag, time=0, dwExtraInfo=0)),
-                ]
-            )
-            if i + 1 < count:
+            if error:
+                break
+            if cancel_check is not None:
+                cancel_check()
+            if verify_positioned and not check_target():
+                error = failed("TARGET_CHANGED", "The click target changed.")
+                break
+            if hold:
+                with _KEY_LOCK:
+                    if _HELD_BUTTONS:
+                        return _key_error("KEY_BUSY")
+                    if check_edge:
+                        check_edge()
+                    try:
+                        _send_inputs(pair[:1])
+                    except (OSError, RuntimeError):
+                        error = failed("ACTION_UNCERTAIN", "Mouse down not confirmed.")
+                        break
+                    entry = _ButtonHold(session_id, scope, target)
+                    _HELD_BUTTONS[button] = entry
+                    for vk in held:
+                        _HELD_KEYS[(vk, vk in EXTENDED_VKS)] = (session_id, entry)
+                    held.clear()
+                completed += 1
+                break
+            try:
+                _send_inputs(pair)
+            except (OSError, RuntimeError) as exc:
+                if getattr(exc, "sent", 0) == 1:
+                    # Only DOWN was accepted. Never repeat it.
+                    try:
+                        _send_inputs(pair[1:])
+                    except (OSError, RuntimeError):
+                        pass
+                if not verify_positioned:
+                    raise
+                error = failed("ACTION_UNCERTAIN", "Mouse input was not fully confirmed.")
+                break
+            completed += 1
+            if completed < count:
                 time.sleep(0.045)
     finally:
-        if mod_vks:
+        if held:
             time.sleep(0.015)
-            _send_inputs([_kb_input(vk, True) for vk in reversed(mod_vks)])
+            with _KEY_LOCK:
+                released = _release_keys([(vk, vk in EXTENDED_VKS) for vk in held], pending_owner=(session_id, scope))
+            if not released:
+                if not verify_positioned:
+                    raise RuntimeError("Modifier release was not fully confirmed.")
+                error = failed("ACTION_UNCERTAIN", "Modifier release was not fully confirmed.")
+    if error:
+        return error
 
     return {
         "ok": True,
         "engine": "win32_sendinput",
-        "action": "mouse_click",
+        "action": "mouse_down" if hold else "mouse_click",
         "button": button,
         "count": count,
         "x": int(x),
@@ -961,37 +1304,100 @@ def mouse_click(
     }
 
 
+def _release_modifiers(held: list[int]) -> bool:
+    return _release_inputs([_kb_input(vk, True) for vk in reversed(held)])
+
+
+def _release_inputs(pending: list[INPUT], remaining=None) -> bool:
+    """Attempt the remaining UP events without replaying actions or masking cancellation."""
+    clean = True
+    while pending:
+        try:
+            _send_inputs(pending)
+            break
+        except (OSError, RuntimeError) as exc:
+            clean = False
+            sent = getattr(exc, "sent", 0)
+            if sent > 0:
+                pending = pending[sent:]
+                continue
+            # When a batch makes no progress, try each remaining key once.
+            for up in pending:
+                try:
+                    _send_inputs([up])
+                except (OSError, RuntimeError):
+                    if remaining is not None:
+                        remaining.append(up)
+            break
+    return clean
+
+
 def mouse_wheel(
     x: int,
     y: int,
     dx: int = 0,
     dy: int = 0,
     modifiers: Iterable[str] | None = None,
+    *, cancel_check=None, verify_positioned=None,
 ) -> dict:
-    """Scroll vertical (dy) / horizontal (dx) wheel notches at (x, y) with optional modifiers (e.g. ['ctrl'] to zoom)."""
+    """Verify the wheel target after moving, before modifiers and before each notch."""
     mod_vks = resolve_modifier_vks(modifiers)
+    completed = 0
+    held = []
+
+    def verified():
+        if cancel_check:
+            cancel_check()
+        valid = not verify_positioned or verify_positioned()
+        if cancel_check:
+            cancel_check()
+        return valid
+
+    def failed(code="ACTION_UNCERTAIN"):
+        return {"ok": False, "error_code": code, "count": completed,
+                "do_not_retry": bool(completed) or code == "ACTION_UNCERTAIN",
+                "error": "Wheel target changed." if code == "TARGET_CHANGED" else "Wheel input not confirmed."}
+
+    if cancel_check:
+        cancel_check()
     _move_pointer_abs(x, y)
     time.sleep(0.012)
-    if mod_vks:
-        _send_inputs([_kb_input(vk, False) for vk in mod_vks])
-        time.sleep(0.015)
+    if mod_vks and not verified():
+        return failed("TARGET_CHANGED")
+    error = None
     try:
-        if dy != 0:
-            step = 1 if dy > 0 else -1
-            for _ in range(abs(int(dy))):
-                delta = ctypes.c_uint32(step * WHEEL_DELTA).value
-                _send_inputs([INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=delta, dwFlags=MOUSEEVENTF_WHEEL, time=0, dwExtraInfo=0))])
-                time.sleep(0.012)
-        if dx != 0:
-            step = 1 if dx > 0 else -1
-            for _ in range(abs(int(dx))):
-                delta = ctypes.c_uint32(step * WHEEL_DELTA).value
-                _send_inputs([INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=delta, dwFlags=MOUSEEVENTF_HWHEEL, time=0, dwExtraInfo=0))])
+        for vk in mod_vks:
+            if cancel_check:
+                cancel_check()
+            try:
+                _send_inputs([_kb_input(vk, False)])
+            except (OSError, RuntimeError):
+                error = failed()
+                break
+            held.append(vk)
+        if held:
+            time.sleep(0.015)
+        for n, flag in ((dy, MOUSEEVENTF_WHEEL), (dx, MOUSEEVENTF_HWHEEL)):
+            delta = ctypes.c_uint32(WHEEL_DELTA if n > 0 else -WHEEL_DELTA).value
+            event = INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(mouseData=delta, dwFlags=flag))
+            for _ in range(abs(int(n))):
+                if error:
+                    break
+                if not verified():
+                    error = failed("TARGET_CHANGED")
+                    break
+                try:
+                    _send_inputs([event])
+                except (OSError, RuntimeError):
+                    error = failed()
+                    break
+                completed += 1
                 time.sleep(0.012)
     finally:
-        if mod_vks:
-            time.sleep(0.015)
-            _send_inputs([_kb_input(vk, True) for vk in reversed(mod_vks)])
+        if not _release_modifiers(held):
+            error = failed()
+    if error:
+        return error
 
     return {
         "ok": True,
@@ -1011,6 +1417,7 @@ def mouse_drag_path(
     button: str = "left",
     modifiers: Iterable[str] | None = None,
     cancel_check=None,
+    *, already_positioned=False, verify_positioned=None, verify_destination=None,
 ) -> dict:
     """
     Smoothly drag through 2 or more physical screen waypoints [(x1, y1), (x2, y2), ...].
@@ -1044,29 +1451,87 @@ def mouse_drag_path(
             interpolated.append((int(round(x0 + (x1 - x0) * t)), int(round(y0 + (y1 - y0) * t))))
 
     start_x, start_y = points[0]
-    if cancel_check is not None:
-        cancel_check()
-    _move_pointer_abs(start_x, start_y)
-    time.sleep(0.02)
-    if mod_vks:
-        _send_inputs([_kb_input(vk, False) for vk in mod_vks])
-        time.sleep(0.015)
+    held = []
+    pressed = False
+    error = None
 
-    _send_inputs([INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=mdata, dwFlags=down_flag, time=0, dwExtraInfo=0))])
-    time.sleep(0.025)
+    def check():
+        if cancel_check is not None:
+            cancel_check()
+
+    def positioned():
+        check()
+        ready = not verify_positioned or verify_positioned()
+        check()
+        return ready
+
+    def failed(code="ACTION_UNCERTAIN"):
+        return {"ok": False, "error_code": code, "do_not_retry": code == "ACTION_UNCERTAIN",
+                "error": "Drag target changed." if code == "TARGET_CHANGED" else "Drag input not confirmed."}
+
+    def mouse(flag):
+        return INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(mouseData=mdata, dwFlags=flag))
+
+    check()
+    if not already_positioned:
+        _move_pointer_abs(start_x, start_y)
+        time.sleep(0.02)
+    if not positioned():
+        return failed("TARGET_CHANGED")
     try:
-        per_step_s = max(0.002, (duration_ms / 1000.0) / max(1, len(interpolated)))
-        for px, py in interpolated:
-            if cancel_check is not None:
-                cancel_check()
-            _move_pointer_abs(px, py)
-            time.sleep(per_step_s)
-        time.sleep(0.03)
-    finally:
-        _send_inputs([INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=mdata, dwFlags=up_flag, time=0, dwExtraInfo=0))])
-        if mod_vks:
+        for vk in mod_vks:
+            check()
+            try:
+                _send_inputs([_kb_input(vk, False)])
+            except (OSError, RuntimeError):
+                error = failed()
+                break
+            held.append(vk)
+        if held and not error:
             time.sleep(0.015)
-            _send_inputs([_kb_input(vk, True) for vk in reversed(mod_vks)])
+            if not positioned():
+                error = failed("TARGET_CHANGED")
+        if not error:
+            check()
+            try:
+                _send_inputs([mouse(down_flag)])
+                pressed = True
+            except (OSError, RuntimeError):
+                error = failed()
+        if pressed:
+            time.sleep(0.025)
+            per_step_s = max(0.002, duration_ms / 1000.0 / len(interpolated))
+            for px, py in interpolated:
+                check()
+                try:
+                    _move_pointer_abs(px, py)
+                except (OSError, RuntimeError):
+                    error = failed()
+                    break
+                time.sleep(per_step_s)
+            if not error:
+                time.sleep(0.03)
+                check()
+                if verify_destination and not verify_destination():
+                    error = failed()
+                check()
+    finally:
+        try:
+            if pressed:
+                # Only retry an unsent button-up. Never repeat the press or motion.
+                for _ in range(2):
+                    try:
+                        _send_inputs([mouse(up_flag)])
+                        break
+                    except (OSError, RuntimeError) as exc:
+                        error = failed()
+                        if getattr(exc, "sent", 0):
+                            break
+        finally:
+            if not _release_modifiers(held):
+                error = failed()
+    if error:
+        return error
 
     return {
         "ok": True,
@@ -1080,7 +1545,7 @@ def mouse_drag_path(
     }
 
 
-def release_all_inputs() -> dict:
+def release_all_inputs(*, active=None) -> dict:
     """
     Emergency safety cleanup: release any depressed modifier keys (Ctrl/Shift/Alt/Win)
     or mouse buttons (left/right/middle) so an emergency Esc stop never leaves stuck keys.
@@ -1104,23 +1569,55 @@ def release_all_inputs() -> dict:
     released_buttons: list[str] = []
     events: list[INPUT] = []
 
-    for vk, label in mod_vks:
-        if get_key(vk) & 0x8000:
-            events.append(_kb_input(vk, key_up=True))
-            released_keys.append(label)
-    for vk, up_flag, label in mouse_checks:
-        if get_key(vk) & 0x8000:
-            events.append(INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=up_flag, time=0, dwExtraInfo=0)))
-            released_buttons.append(label)
+    with _KEY_LOCK:
+        if active is not None and not active():
+            return {"ok": True, "released_keys": [], "released_buttons": []}
+        tracked_keys = {_LEFT_ALIAS.get(vk, vk) for vk, _ in _HELD_KEYS}
+        tracked_buttons = set(_HELD_BUTTONS)
+        keys = [key for key, (_, owner) in _HELD_KEYS.items() if not isinstance(owner, _ButtonHold)]
+        clean = True
+        for name in list(_HELD_BUTTONS):
+            if not _release_button(name):
+                clean = False
+            if name not in _HELD_BUTTONS:
+                released_buttons.append(name)
+        clean = _release_keys(keys) and clean
+        pending_buttons = _HELD_BUTTONS.copy()
+        pending_keys = {key: _HELD_KEYS[key] for key in keys if key in _HELD_KEYS}
 
-    if events:
-        try:
-            _send_inputs(events)
-        except Exception:
-            pass
+        for vk, label in mod_vks:
+            if _LEFT_ALIAS.get(vk, vk) not in tracked_keys and get_key(vk) & 0x8000:
+                events.append(_kb_input(vk, key_up=True))
+                released_keys.append(label)
+        for vk, up_flag, label in mouse_checks:
+            if label not in tracked_buttons and get_key(vk) & 0x8000:
+                events.append(INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=up_flag)))
+                released_buttons.append(label)
+        if events:
+            try:
+                _send_inputs(events)
+            except Exception:
+                clean = False
+
+    # A stop has discarded the old lease. Retry *only* its outstanding
+    # records, never a new press of the same key, even in the same session.
+    for delay in (.04, .16):
+        if not pending_buttons and not pending_keys:
+            break
+        time.sleep(delay)
+        with _KEY_LOCK:
+            for name, entry in list(pending_buttons.items()):
+                if _HELD_BUTTONS.get(name) is entry:
+                    _release_button(name)
+                    if name not in _HELD_BUTTONS:
+                        released_buttons.append(name)
+                if _HELD_BUTTONS.get(name) is not entry:
+                    pending_buttons.pop(name)
+            _release_keys([k for k, entry in pending_keys.items() if _HELD_KEYS.get(k) is entry])
+            pending_keys = {k: v for k, v in pending_keys.items() if _HELD_KEYS.get(k) is v}
 
     return {
-        "ok": True,
+        "ok": clean,
         "released_keys": released_keys,
         "released_buttons": released_buttons,
     }

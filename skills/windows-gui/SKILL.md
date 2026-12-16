@@ -198,6 +198,10 @@ Apply these verified shortcuts to avoid trial-and-error delays:
 
 - **Popup overlays / dropdowns / menus (Qt, Chromium, Electron)**:
   - Search dropdowns, autocomplete menus, and context menus often render in a **separate top-level popup HWND**. Single-window capture (`window_id=...`) will NOT see them! Always inspect or OCR popups with **`screen=True` + `region=[x, y, w, h]`** (~7–20 ms via Win32 GDI) once the window is foreground.
+- **Hover-to-reveal controls (sidebar section headers & list rows in Codex, Notion, Linear, Slack, VS Code, web apps)**:
+  - Many minimalist UIs hide create/filter/edit/delete icons (e.g. `+` beside a sidebar section header) until hovered. When expected action icons are absent on a static screenshot:
+    1. Check explicit entry points first (top menu bar, keyboard shortcuts, or right-clicking the section header/row).
+    2. For targeted hover reveal, **never hover using stale coordinates from an earlier scroll/layout frame** — first resolve the anchor label's **live** coordinates via `gui_ocr_find(window_id=..., region=..., query="<section/row text>")` (or `gui_find`), hover that live anchor, wait ~200 ms, then capture the local row band (`screen=True, region=...`, `grid=True`) to click the newly revealed icon (optionally hover an unlabeled revealed icon ~400 ms to read its tooltip). Never blind-sweep every row on screen.
 - **WeChat 4.x (`Weixin.exe`, Qt 5.15 — zero UIA tree)**:
   - **Never waste calls on `gui_snapshot` / `gui_find`** (WeChat 4.x exposes `0` UIA children even with `force_electron_a11y=True`). Use `gui_ocr_find` or `gui_screenshot(center=[x, y])` / `gui_screenshot(screen=True, region=...)` directly.
   - **Fast & safe message send (~4 s, zero mis-sends)**:

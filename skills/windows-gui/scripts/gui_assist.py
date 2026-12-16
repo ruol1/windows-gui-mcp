@@ -19,6 +19,7 @@ import json
 import math
 import os
 import re
+import stat
 import struct
 import subprocess
 import sys
@@ -79,22 +80,85 @@ def _get_ps_worker():
         return None
 
 
+def _temp_image(prefix: str, suffix: str, image=None, **save_options) -> Path:
+    """Bind cleanup to the file created here. A name match alone is insufficient."""
+    TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    info = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=TEMP_DIR, prefix=prefix + "_", suffix=suffix, delete=False) as tmp:
+            path = Path(tmp.name)
+            info = os.fstat(tmp.fileno())
+            if image is not None:
+                image.save(tmp, **save_options)
+        # No stable ID means no automatic deletion.
+        if not info.st_ino:
+            return path
+        target = path.with_name(f"{path.stem}.wg-{info.st_dev:x}-{info.st_ino:x}{suffix}")
+        if not _finalize_temp_image(path, original=info, rename_to=target):
+            raise OSError("Could not verify the newly created image.")
+        return target
+    except BaseException:
+        if info is not None:
+            _finalize_temp_image(path, original=info)
+        raise
+
+
+_file_api = ctypes.WinDLL("kernel32")
+_file_api.CreateFileW.restype = wintypes.HANDLE
+
+
+def _finalize_temp_image(path: Path | None, cutoff: float | None = None, *,
+                         original=None, rename_to: Path | None = None) -> bool:
+    """Bind a generated name or delete via one exclusive handle, never by path alone."""
+    if path is None:
+        return False
+    import msvcrt
+
+    # DELETE | FILE_READ_ATTRIBUTES, no sharing, OPEN_EXISTING, OPEN_REPARSE_POINT.
+    handle = _file_api.CreateFileW(str(path), 0x10080, 0, None, 3, 0x00200000, None)
+    if handle == wintypes.HANDLE(-1).value:
+        return False
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_BINARY | os.O_RDONLY)
+    except OSError:
+        _file_api.CloseHandle(wintypes.HANDLE(handle))
+        return False
+    try:
+        info = os.fstat(fd)
+        if (not info.st_ino or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            return False
+        if cutoff is not None and info.st_mtime > cutoff:
+            return False
+        if original is not None:
+            if not os.path.samestat(original, info):
+                return False
+            if rename_to is not None:
+                # FILE_RENAME_INFO with ReplaceIfExists=False and a full UTF-16 path.
+                name = str(rename_to.absolute()).encode("utf-16-le")
+                data = struct.pack("@IPI", 0, 0, len(name)) + name + b"\0\0"
+                return bool(_file_api.SetFileInformationByHandle(wintypes.HANDLE(handle), 3, data, len(data)))
+        elif not path.stem.endswith(f".wg-{info.st_dev:x}-{info.st_ino:x}"):
+            return False
+        # FileDispositionInfo marks this open file for deletion on final close.
+        mark = ctypes.c_ubyte(1)
+        return bool(_file_api.SetFileInformationByHandle(wintypes.HANDLE(handle), 4, ctypes.byref(mark), 1))
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def cleanup_temp_files(max_age_seconds: int = 1800) -> int:
-    """Remove stale temporary images left inside TEMP_DIR older than max_age_seconds."""
-    removed = 0
-    if not TEMP_DIR.is_dir():
+    """Only sweep stale images whose marker still matches the original file ID."""
+    cutoff = time.time() - int(max_age_seconds) if max_age_seconds > 0 else math.inf
+    try:
+        if getattr(TEMP_DIR.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return 0
+        return sum(_finalize_temp_image(path, cutoff) for path in TEMP_DIR.iterdir()
+                   if ".wg-" in path.name and path.suffix in (".jpg", ".png", ".bmp"))
+    except OSError:
         return 0
-    cutoff = time.time() - max(0, int(max_age_seconds))
-    for entry in TEMP_DIR.iterdir():
-        if not entry.is_file():
-            continue
-        try:
-            if max_age_seconds <= 0 or entry.stat().st_mtime <= cutoff:
-                entry.unlink()
-                removed += 1
-        except OSError:
-            pass
-    return removed
 
 
 def _maybe_sweep_temp_files():
@@ -357,6 +421,67 @@ def clipboard_restore(saved: dict[int, bytes], owner: int) -> bool:
         return True
 
 
+class PasteBuffer:
+    """Own temporary text. Snapshot lazily, once per uninterrupted run of pastes."""
+
+    def __init__(self):
+        self.owner = None
+        self.saved = None
+        self.restored = None
+        self.writes = 0
+        self.merged = False
+
+    def write(self, text, restore=True):
+        if not self.owner:
+            self.owner = _clipboard_owner_window()
+            self.saved = None
+            self.restored = None
+        if restore:
+            sequence = user32.GetClipboardSequenceNumber()
+            if self.saved is None or user32.GetClipboardOwner() != self.owner:
+                # A copy in between pastes (including Ctrl+C in this batch)
+                # becomes the new value to preserve.
+                self.saved, sequence = clipboard_backup()
+            else:
+                self.merged = True
+            clipboard_set_text(text, self.saved, sequence, self.owner)
+        else:
+            with _open_clipboard(self.owner):
+                _replace_open_clipboard({CF_UNICODETEXT: text.encode("utf-16-le") + b"\x00\x00"})
+        self.writes += 1
+
+    def close(self):
+        if self.owner:
+            try:
+                if self.saved is not None and self.writes:
+                    self.restored = clipboard_restore(self.saved, self.owner)
+            finally:
+                user32.DestroyWindow(self.owner)
+                self.owner = None
+
+
+@contextmanager
+def paste_batch(buffer):
+    previous = getattr(_INPROCESS_CTX, "paste_batch", None)
+    _INPROCESS_CTX.paste_batch = buffer
+    try:
+        yield
+    finally:
+        _INPROCESS_CTX.paste_batch = previous
+
+
+@contextmanager
+def paste_text(text, restore):
+    batch = getattr(_INPROCESS_CTX, "paste_batch", None) if restore else None
+    buffer = batch or PasteBuffer()
+    try:
+        buffer.write(text, restore)
+        yield buffer
+    finally:
+        if batch is None:
+            buffer.close()
+
+
 def clipboard_write_text(text: str):
     """Persistently write exact UTF-16LE text to Windows clipboard."""
     raw = text.encode("utf-16-le") + b"\x00\x00"
@@ -418,18 +543,30 @@ def clipboard_get_files() -> list[str]:
             raw = ctypes.string_at(ptr, size)
         finally:
             kernel32.GlobalUnlock(handle)
+    return _decode_drop_files(raw)[0]
+
+
+def _decode_drop_files(raw: bytes) -> tuple[list[str], bool]:
+    if len(raw) < 20:
+        return [], bool(raw)
     p_files, _, _, _, f_wide = struct.unpack_from("<IiiII", raw, 0)
+    if not 20 <= p_files <= len(raw):
+        return [], True
     payload = raw[p_files:]
     if f_wide:
         text = payload.decode("utf-16-le", errors="replace")
     else:
         text = payload.decode("mbcs", errors="replace")
     files = []
-    for entry in text.split("\x00"):
+    entries = text.split("\x00")
+    # Never expose a partially copied path as a complete file name.
+    for entry in entries[:-1]:
         if not entry:
-            break
+            return files, False
         files.append(entry)
-    return files
+    # A valid DROPFILES list ends in a second NUL. Do not turn a cut
+    # suffix into a plausible file name, even for a malformed short handle.
+    return files, True
 
 
 def _cf_html_id() -> int:
@@ -625,11 +762,48 @@ def clipboard_get_rtf() -> str | None:
     return raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
 
 
-def clipboard_get_info() -> dict:
-    """Inspect current clipboard contents (text, files, image dimensions, HTML/RTF presence, format IDs)."""
-    cf_html = _cf_html_id()
-    cf_rtf = _cf_rtf_id()
-    cf_png = _cf_png_id()
+def _clipboard_prefix(fmt: int, limit: int) -> tuple[bytes, bool]:
+    """Read at most limit bytes of an HGLOBAL while the caller owns the clipboard."""
+    if not fmt:
+        return b"", False
+    handle = user32.GetClipboardData(fmt)
+    size = kernel32.GlobalSize(handle) if handle else 0
+    ptr = kernel32.GlobalLock(handle) if size else None
+    if not ptr:
+        return b"", False
+    try:
+        return ctypes.string_at(ptr, min(limit, size)), size > limit
+    finally:
+        kernel32.GlobalUnlock(handle)
+
+
+def _clipboard_image_size(formats: list[int], png_id: int) -> list[int] | None:
+    # Prefer formats already provided by the owner over Windows conversions.
+    for fmt in dict.fromkeys([f for f in formats if f in (8, 17, png_id)] + [8, 17, png_id]):
+        if not fmt or not user32.IsClipboardFormatAvailable(fmt):
+            continue
+        data, _ = _clipboard_prefix(fmt, 40)
+        if fmt == png_id:
+            if len(data) < 24 or data[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR":
+                continue
+            w, h = struct.unpack_from(">II", data, 16)
+        elif len(data) >= 12 and struct.unpack_from("<I", data)[0] == 12:
+            w, h = struct.unpack_from("<HH", data, 4)  # BITMAPCOREHEADER
+        elif len(data) >= 40 and struct.unpack_from("<I", data)[0] >= 40:
+            w, h = struct.unpack_from("<ii", data, 4)  # BITMAPINFOHEADER or DIBV5
+            h = abs(h)  # negative height indicates a top-down DIB
+        else:
+            continue
+        if w > 0 and h > 0:
+            return [w, h]
+    return None
+
+
+def clipboard_get_info(max_chars: int = 16000) -> dict:
+    """Read a single bounded snapshot. Never decode a full clipboard bitmap."""
+    if not 1 <= max_chars <= 200000:
+        raise ValueError("max_chars must be between 1 and 200000.")
+    cf_html, cf_rtf, cf_png = _cf_html_id(), _cf_rtf_id(), _cf_png_id()
     formats: list[int] = []
     with _open_clipboard():
         fmt = 0
@@ -638,23 +812,30 @@ def clipboard_get_info() -> dict:
             if not fmt:
                 break
             formats.append(int(fmt))
-        has_image = bool(
-            user32.IsClipboardFormatAvailable(8)
-            or user32.IsClipboardFormatAvailable(17)
-            or user32.IsClipboardFormatAvailable(2)
-            or user32.IsClipboardFormatAvailable(cf_png)
-        )
-        has_text = bool(user32.IsClipboardFormatAvailable(CF_UNICODETEXT))
-        has_files = bool(user32.IsClipboardFormatAvailable(15))
-        has_html = bool(user32.IsClipboardFormatAvailable(cf_html))
-        has_rtf = bool(user32.IsClipboardFormatAvailable(cf_rtf))
+        available = user32.IsClipboardFormatAvailable
+        has_image = any(fmt and available(fmt) for fmt in (8, 17, 2, cf_png))
+        has_text = bool(available(CF_UNICODETEXT))
+        has_files = bool(available(15))
+        has_html = bool(cf_html and available(cf_html))
+        has_rtf = bool(cf_rtf and available(cf_rtf))
+        image_size = _clipboard_image_size(formats, cf_png) if has_image else None
+        raw_text, _ = _clipboard_prefix(CF_UNICODETEXT, 4 * (max_chars + 1)) if has_text else (b"", False)
+        raw_files, partial = _clipboard_prefix(15, 20 + 6 * (max_chars + 1)) if has_files else (b"", False)
 
-    image_size = None
-    if has_image:
-        img_info = clipboard_get_image()
-        if img_info.get("ok"):
-            image_size = [img_info["width"], img_info["height"]]
-
+    text = raw_text.decode("utf-16-le", errors="replace").partition("\0")[0] if raw_text else None
+    text_truncated = bool(text and len(text) > max_chars)
+    if text_truncated:
+        text = text[:max_chars]
+    remaining = max_chars - len(text or "")
+    files = []
+    paths, malformed = _decode_drop_files(raw_files)
+    partial = partial or malformed
+    for entry in paths:
+        if len(entry) > remaining:
+            partial = True
+            break
+        files.append(entry)
+        remaining -= len(entry)
     return {
         "has_text": has_text,
         "has_image": has_image,
@@ -662,9 +843,12 @@ def clipboard_get_info() -> dict:
         "has_files": has_files,
         "has_html": has_html,
         "has_rtf": has_rtf,
-        "text": clipboard_get_text() if has_text else None,
-        "files": clipboard_get_files() if has_files else [],
+        "text": text,
+        "files": files,
         "formats": formats,
+        "truncated": text_truncated or partial,
+        "text_truncated": text_truncated,
+        "files_truncated": partial,
     }
 
 
@@ -675,7 +859,8 @@ def _is_dacl_error(res: dict) -> bool:
     if not isinstance(res, dict) or res.get("ok"):
         return False
     err = res.get("error") or {}
-    return str(err.get("code") or "").upper() == "INTERNAL" and "dacl" in str(err.get("message") or "").lower()
+    return (isinstance(err, dict) and str(err.get("code") or "").upper() == "INTERNAL"
+            and "dacl" in str(err.get("message") or "").lower())
 
 
 def run_agent_desktop(args: list[str], timeout: float = 30.0) -> dict:
@@ -696,9 +881,12 @@ def run_agent_desktop(args: list[str], timeout: float = 30.0) -> dict:
         if not stdout:
             return {"ok": False, "error": {"code": "EMPTY_OUTPUT", "message": stderr, "returncode": proc.returncode}}
         try:
-            return json.loads(stdout)
+            result = json.loads(stdout)
         except json.JSONDecodeError:
-            return {"ok": False, "error": {"code": "INVALID_JSON", "message": stdout[:500], "stderr": stderr[:500]}}
+            result = None
+        if not isinstance(result, dict):
+            return {"ok": False, "error": {"code": "INVALID_JSON", "message": "Expected a JSON object."}}
+        return result
 
     res = _invoke()
     if _is_dacl_error(res):
@@ -756,10 +944,12 @@ def resolve_window(window_id: str | None, app: str | None) -> dict | None:
 
 
 def _run_win_ocr_single(
-    image_path: Path,
+    image_path: Path | None,
     lang: str,
     mode: str = "normal",
     pil_image: Image.Image | None = None,
+    *,
+    worker_only: bool = False,
 ) -> dict:
     """
     Run a single WinRT OCR pass at native 1x resolution.
@@ -772,23 +962,32 @@ def _run_win_ocr_single(
     tmp_img = None
 
     try:
-        if mode in ("white_text", "inverted"):
-            if pil_image is not None:
+        if mode in ("white_text", "inverted") or image_path is None:
+            if image_path is None and pil_image is None:
+                raise ValueError("OCR needs an image path or pixel data.")
+            if mode == "normal":
+                work = pil_image
+            elif pil_image is not None:
                 gray = pil_image.convert("L")
             else:
                 with Image.open(image_path) as opened:
                     gray = opened.convert("L")
             # cutoff=0 preserves sparse (<1% area) dark-mode text and single colored buttons on light pages
-            work = ImageOps.autocontrast(ImageOps.invert(gray), cutoff=0)
-            tmp_img = TEMP_DIR / f"ocr_tmp_{os.getpid()}_{int(time.time()*1000)}_{threading.get_ident()}_inv.bmp"
-            work.save(tmp_img, format="BMP")
+            if mode != "normal":
+                work = ImageOps.autocontrast(ImageOps.invert(gray), cutoff=0)
+            tmp_img = _temp_image("ocr_tmp", ".bmp", work, format="BMP")
             ocr_target = tmp_img
 
         worker = _get_ps_worker()
         if worker is not None:
-            w_res = worker.call("ocr", {"image_path": str(ocr_target), "lang": lang}, timeout=20.0)
+            params = {"image_path": str(ocr_target), "lang": lang}
+            if worker_only:
+                return worker.try_ocr(params)
+            w_res = worker.call("ocr", params, timeout=20.0)
             if isinstance(w_res, dict) and w_res.get("ok"):
                 return w_res
+        if worker_only:
+            return {"ok": False}
         proc = subprocess.run(
             [
                 "powershell",
@@ -813,11 +1012,7 @@ def _run_win_ocr_single(
             return {"ok": False, "error": stderr or stdout or f"exit={proc.returncode}"}
         return json.loads(stdout)
     finally:
-        if tmp_img and tmp_img.exists():
-            try:
-                tmp_img.unlink()
-            except Exception:
-                pass
+        _finalize_temp_image(tmp_img)
 
 
 def _box_center_inside(inner: list[float], outer: list[float]) -> bool:
@@ -842,14 +1037,176 @@ def _box_vertical_overlap_ratio(a: list[float], b: list[float]) -> float:
     return min(inter_y / min_h, inter_x / min_w)
 
 
+def _fuzzy_rank(matches: list[dict], needed: int) -> tuple[int, float]:
+    """Prefer a usable index, then the score of that specific match."""
+    count = min(len(matches), max(1, needed))
+    return count, float(matches[count - 1].get("score", 0.0)) if count else 0.0
+
+
+def _in_frame_ocr(image, data):
+    """Clip words before exact/fuzzy selection and before merging normal and inverted lines."""
+    if image is None or not data.get("lines"):
+        return data
+    width, height = image.size
+    frame = (0, 0, width, height)
+    rows = []
+    changed = False
+    for row in data["lines"]:
+        words = row.get("words", [])
+        if not words:
+            changed = True
+            continue
+        if all(w["x"] >= 0 and w["y"] >= 0 and 0 < w["w"] <= width - w["x"]
+               and 0 < w["h"] <= height - w["y"] for w in words):
+            rows.append(row)
+            continue
+        changed = True
+        # Never join text across an entirely invisible word.
+        run = []
+        for word in [*words, None]:
+            box = word and _intersection((word["x"], word["y"], word["w"], word["h"]), frame)
+            if box:
+                x, y, w, h = box
+                run.append(dict(word, x=x, y=y, w=w, h=h))
+            elif run:
+                x, y = min(w["x"] for w in run), min(w["y"] for w in run)
+                right = max(w["x"] + w["w"] for w in run)
+                bottom = max(w["y"] + w["h"] for w in run)
+                rows.append(dict(row, x=x, y=y, w=right - x, h=bottom - y,
+                                 words=run, text=normalize_ocr_line(run)[0]))
+                run = []
+    return dict(data, lines=rows) if changed else data
+
+
+def _image_matches(image, data, query, **options):
+    return match_ocr_query(_in_frame_ocr(image, data), query, **options)
+
+
 def run_win_ocr(
-    image_path: Path,
+    image_path: Path | None,
     lang: str = "zh-Hans-CN",
     dual_pass: bool = True,
     dedup_overlap: bool = False,
     pil_image: Image.Image | None = None,
     query: str | None = None,
     min_exact_hits: int = 1,
+    small_region: bool = False,
+) -> dict:
+    """Use a 2x bicubic pass on cropped details, reporting unscaled pixel coordinates."""
+    options = dict(lang=lang, dual_pass=dual_pass, dedup_overlap=dedup_overlap,
+                   query=query, min_exact_hits=min_exact_hits)
+    if pil_image is None and image_path is None:
+        raise ValueError("OCR needs an image path or pixel data.")
+    if small_region:
+        if pil_image is None:
+            with Image.open(image_path) as source:
+                pil_image = source.convert("RGB")
+        w, h = pil_image.size
+        if w <= 1280 and h <= 720:
+            enlarged = pil_image.resize((w * 2, h * 2), Image.Resampling.BICUBIC)
+            enlarged_path = None
+            try:
+                # StorageFile is the WinRT worker's input contract. Both OCR
+                # passes share this scaled source. No returned JPEG uses it.
+                enlarged_path = _temp_image("ocr_detail", ".bmp", enlarged.convert("RGB"), format="BMP")
+                detail = _run_ocr_passes(enlarged_path, pil_image=enlarged, pixel_scale=2, **options)
+                if detail.get("ok") and detail.get("lines"):
+                    def to_source(box):
+                        item = dict(box)
+                        for key in ("x", "y", "w", "h"):
+                            if key in item:
+                                item[key] = float(item[key]) / 2.0
+                        return item
+
+                    lines = [dict(to_source(line), words=[to_source(word) for word in line.get("words", [])])
+                             for line in detail["lines"]]
+                    scaled = dict(detail, lines=lines, image_width=w, image_height=h, ocr_scale=2)
+                    if query:
+                        hits = _image_matches(pil_image, scaled, query, allow_fuzzy=False)
+                        if len(hits) < max(1, min_exact_hits):
+                            # Some fonts lose glyphs when enlarged. Check the
+                            # original before accepting a fuzzy match or miss.
+                            native = _run_ocr_passes(image_path, pil_image=pil_image, **options)
+                            if native.get("ok"):
+                                exact = _image_matches(pil_image, native, query, allow_fuzzy=False)
+                                if len(exact) > len(hits):
+                                    return native
+                                if not hits:
+                                    original = _fuzzy_rank(_image_matches(pil_image, native, query), min_exact_hits)
+                                    enlarged_rank = _fuzzy_rank(_image_matches(pil_image, scaled, query), min_exact_hits)
+                                    if original >= enlarged_rank and original[0]:
+                                        return native
+                    return scaled
+            finally:
+                _finalize_temp_image(enlarged_path)
+    native = _run_ocr_passes(image_path, pil_image=pil_image, **options)
+    if (query and dual_pass and not small_region and pil_image is not None and min_exact_hits == 1
+            and lang.startswith("zh") and native.get("ok") and not native.get("pass2_skipped_exact_hit")):
+        return _retry_small_ocr(pil_image, native, lang, query)
+    return native
+
+
+def _retry_small_ocr(image: Image.Image, native: dict, lang: str, query: str) -> dict:
+    """Recheck one bounded patch when native OCR retained only part of a small word."""
+    anchors = {ch for ch in query if "\u3400" <= ch <= "\u9fff" or "\uf900" <= ch <= "\ufaff"}
+    if not anchors or len(query.strip()) < 2:
+        return native
+    lines = [ln for ln in native.get("lines", ())
+             if 0 < ln["h"] <= 16 and not anchors.isdisjoint(ln.get("text") or "")]
+    if not lines or _image_matches(image, native, query, allow_fuzzy=False):
+        return native
+    segments = _image_matches(image, {"lines": lines}, None, split_horizontal=True)
+    boxes = [s["pixel_box"] for s in segments if not anchors.isdisjoint(s["text"])]
+    if not boxes:
+        return native
+
+    left = max(0, math.floor(min(b[0] for b in boxes)) - 16)
+    top = max(0, math.floor(min(b[1] for b in boxes)) - 10)
+    right = min(image.width, math.ceil(max(b[0] + b[2] for b in boxes)) + 16)
+    bottom = min(image.height, math.ceil(max(b[1] + b[3] for b in boxes)) + 10)
+    w, h = right - left, bottom - top
+    if not (0 < w <= 1024 and 0 < h <= 320 and w * h <= 64000):
+        return native
+
+    scale = 3
+
+    def restore(box):
+        if not (0 <= box["x"] < box["x"] + box["w"] <= w * scale
+                and 0 <= box["y"] < box["y"] + box["h"] <= h * scale):
+            raise ValueError("OCR box outside the detail image")
+        return dict(box, x=left + box["x"] / scale, y=top + box["y"] / scale,
+                    w=box["w"] / scale, h=box["h"] / scale)
+
+    try:
+        tile = image.crop((left, top, right, bottom)).resize((w * scale, h * scale), Image.Resampling.BILINEAR)
+        detail = _run_win_ocr_single(None, lang=lang, pil_image=tile, worker_only=True)
+        if not detail.get("ok"):
+            return native
+        recovered = []
+        for row in detail.get("lines") or ():
+            words = [restore(word) for word in row["words"]]
+            for segment in split_ocr_line_segments(words):
+                candidate = dict(restore(row), words=segment)
+                hits = match_ocr_query({"lines": [candidate]}, query, allow_fuzzy=False)
+                # A neighbouring label in the padding must not become a click target.
+                if hits and all(any(_box_center_inside(m["pixel_box"], b) for b in boxes) for m in hits):
+                    recovered.append(candidate)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+        return native
+    if not recovered:
+        return native
+    return dict(native, lines=native["lines"] + recovered, ocr_scale=scale)
+
+
+def _run_ocr_passes(
+    image_path: Path | None,
+    lang: str = "zh-Hans-CN",
+    dual_pass: bool = True,
+    dedup_overlap: bool = False,
+    pil_image: Image.Image | None = None,
+    query: str | None = None,
+    min_exact_hits: int = 1,
+    pixel_scale: int = 1,
 ) -> dict:
     """
     Run native Windows WinRT OCR at 1x native resolution.
@@ -860,32 +1217,38 @@ def run_win_ocr(
     When dedup_overlap=True (full-page text extraction), overlapping second-pass boxes are dropped
     so dark-mode windows are never duplicated with garbled second-pass lines.
     """
-    primary = _run_win_ocr_single(image_path, lang=lang, mode="normal", pil_image=pil_image)
+    primary = _in_frame_ocr(pil_image, _run_win_ocr_single(
+        image_path, lang=lang, mode="normal", pil_image=pil_image))
     if not primary.get("ok") or not dual_pass:
         return primary
 
     if query and str(query).strip():
         needed = max(1, int(min_exact_hits or 1))
-        if len(match_ocr_query(primary, str(query), allow_fuzzy=False)) >= needed:
+        if len(match_ocr_query(primary, str(query), allow_fuzzy=False, pixel_scale=pixel_scale)) >= needed:
             primary["dual_pass"] = False
             primary["pass2_skipped_exact_hit"] = True
             primary["dedup_overlap"] = dedup_overlap
             return primary
 
-    secondary = _run_win_ocr_single(image_path, lang=lang, mode="white_text", pil_image=pil_image)
+    secondary = _in_frame_ocr(pil_image, _run_win_ocr_single(
+        image_path, lang=lang, mode="white_text", pil_image=pil_image))
     if not secondary.get("ok"):
         return primary
+
+    def line_key(words):
+        # Identical text can straddle a control gap in only one of the passes.
+        parts = split_ocr_line_segments(words, pixel_scale) if query else [words]
+        return tuple(normalize_ocr_line(part)[0].strip().lower() for part in parts)
 
     merged_lines = list(primary.get("lines", []))
     primary_entries = []
     for ln in merged_lines:
-        nt, _ = normalize_ocr_line(ln.get("words", []))
-        primary_entries.append(([ln["x"], ln["y"], ln["w"], ln["h"]], nt.strip().lower()))
+        primary_entries.append(([ln["x"], ln["y"], ln["w"], ln["h"]], line_key(ln.get("words", []))))
 
     for ln in secondary.get("lines", []):
         box = [ln["x"], ln["y"], ln["w"], ln["h"]]
-        nt, _ = normalize_ocr_line(ln.get("words", []))
-        nt_clean = nt.strip()
+        key = line_key(ln.get("words", []))
+        nt_clean = "".join(key)
         if len(nt_clean) <= 1 and not CJK_RE.search(nt_clean):
             continue
         if dedup_overlap:
@@ -902,14 +1265,13 @@ def run_win_ocr(
             # Deduplicate only if overlapping (true IoU > 0.50) AND identical normalized text;
             # preserves distinct smaller dark-mode hits inside wider Pass-1 merged lines.
             duplicate_same_text = any(
-                _true_iou(box, pb) > 0.50 and pt == nt_clean.lower()
+                _true_iou(box, pb) > 0.50 and pt == key
                 for pb, pt in primary_entries
             )
             if duplicate_same_text:
                 continue
-        ln["pass"] = "inverted"
-        merged_lines.append(ln)
-        primary_entries.append((box, nt_clean.lower()))
+        merged_lines.append({**ln, "pass": "inverted"})
+        primary_entries.append((box, key))
 
     if dedup_overlap:
         merged_lines.sort(key=lambda l: (round(float(l.get("y", 0)) / 14.0), float(l.get("x", 0))))
@@ -935,15 +1297,14 @@ def normalize_ocr_line(words: list[dict]) -> tuple[str, list[int]]:
     char_to_word = []
     prev_is_cjk = False
     for wi, w in enumerate(words):
-        txt = str(w.get("text") or "")
+        txt = str(w.get("text") or "").strip()
         if not txt:
             continue
         first_is_cjk = bool(CJK_RE.match(txt[0]))
-        if chars and not (prev_is_cjk and first_is_cjk):
-            # Insert a single space between non-CJK tokens (e.g. English words)
-            if not prev_is_cjk and not first_is_cjk:
-                chars.append(" ")
-                char_to_word.append(wi)
+        if (chars and not prev_is_cjk and not first_is_cjk
+                and chars[-1].isalnum() and txt[0].isalnum()):
+            chars.append(" ")
+            char_to_word.append(wi)
         for ch in txt:
             chars.append(ch)
             char_to_word.append(wi)
@@ -952,20 +1313,11 @@ def normalize_ocr_line(words: list[dict]) -> tuple[str, list[int]]:
 
 
 def normalize_query(q: str) -> str:
-    # Collapse spaces adjacent to CJK characters so "提交 测试" matches "提交测试"
-    q = re.sub(r"\s+", " ", q.strip())
-    out = []
-    for i, ch in enumerate(q):
-        if ch == " ":
-            prev_cjk = i > 0 and bool(CJK_RE.match(q[i - 1]))
-            next_cjk = i + 1 < len(q) and bool(CJK_RE.match(q[i + 1]))
-            if prev_cjk or next_cjk:
-                continue
-        out.append(ch)
-    return "".join(out)
+    # Match the same spacing rule in the search string and OCR results.
+    return normalize_ocr_line([{"text": word} for word in q.split()])[0]
 
 
-def split_ocr_line_segments(words: list[dict]) -> list[list[dict]]:
+def split_ocr_line_segments(words: list[dict], pixel_scale: int = 1) -> list[list[dict]]:
     """
     Split a single WinRT OcrLine's words into horizontally distinct control/label segments
     whenever adjacent word gap exceeds max(1.5 * median_word_height, 24px).
@@ -982,7 +1334,7 @@ def split_ocr_line_segments(words: list[dict]) -> list[list[dict]]:
     ordered = sorted(valid, key=lambda w: float(w.get("x", 0) or 0))
     heights = sorted(float(w.get("h", 0) or 0) for w in ordered)
     median_h = heights[len(heights) // 2]
-    gap_thresh = max(1.5 * median_h, 24.0)
+    gap_thresh = max(1.5 * median_h, 24.0 * pixel_scale)
 
     segments: list[list[dict]] = [[ordered[0]]]
     prev_right = float(ordered[0].get("x", 0) or 0) + float(ordered[0].get("w", 0) or 0)
@@ -1057,6 +1409,7 @@ def match_ocr_query(
     query: str | None,
     allow_fuzzy: bool = True,
     split_horizontal: bool = False,
+    pixel_scale: int = 1,
 ) -> list[dict]:
     """
     Find OCR line/substring matches with exact pixel bounding boxes.
@@ -1069,7 +1422,23 @@ def match_ocr_query(
     norm_q = normalize_query(query).lower() if query else None
     parsed_lines = []
 
-    for line in ocr_data.get("lines", []):
+    lines = ocr_data.get("lines", [])
+    crossed_gap = False
+    if norm_q:
+        # An exact string split across controls must not become a fuzzy
+        # match on a single button (e.g. a short prefix of the target).
+        candidates = []
+        for row in lines:
+            words = row.get("words", [])
+            parts = split_ocr_line_segments(words, pixel_scale)
+            if len(parts) == 1:
+                candidates.append(row)
+            elif parts:
+                if norm_q in normalize_ocr_line(words)[0].lower():
+                    crossed_gap = True
+                candidates.extend({"words": part} for part in parts)
+        lines = candidates
+    for line in lines:
         words = line.get("words", [])
         if not words:
             continue
@@ -1144,7 +1513,7 @@ def match_ocr_query(
             deduped_exact.append(hit)
         matches = deduped_exact
 
-    if matches or not norm_q or not allow_fuzzy or len(norm_q) < 2:
+    if matches or crossed_gap or not norm_q or not allow_fuzzy or len(norm_q) < 2:
         return matches
 
     # Fuzzy sliding-window fallback
@@ -1258,7 +1627,8 @@ def _rect_edge_dist(a: tuple[float, float, float, float], b: tuple[float, float,
 
 
 _CONTAINER_ROLES = {"group", "pane", "list", "tablist", "toolbar", "document", "custom", "scrollbar"}
-_ACTIONABLE_VERBS = {"click", "invoke", "toggle", "select", "setvalue", "set_value"}
+_ACTIONABLE_VERBS = {"click", "invoke", "toggle", "select", "setvalue", "set_value",
+                     "expand", "collapse", "expandcollapse", "scroll", "scrollintoview"}
 _HIGH_LEAF_ROLES = {
     "button", "switch", "checkbox", "link", "textbox", "textfield",
     "menuitem", "menubutton", "combobox", "tab", "slider",
@@ -1525,8 +1895,8 @@ def detect_dense_clusters_render_space(
             sy2 = max(int(b[1] + b[3]) for b in sbs)
             cw = max(1, sx2 - sx1)
             ch = max(1, sy2 - sy1)
-            cx = int(round((sx1 + sx2) / 2.0))
-            cy = int(round((sy1 + sy2) / 2.0))
+            cx = min(sx2 - 1, round((sx1 + sx2) / 2))
+            cy = min(sy2 - 1, round((sy1 + sy2) / 2))
             crop_w = max(240, min(960, int(math.ceil(cw * 1.25 / 10.0) * 10)))
             crop_h = max(180, min(640, int(math.ceil(ch * 1.35 / 10.0) * 10)))
             # Pick zoom factor that guarantees both readability AND enough magnified tile width
@@ -1607,8 +1977,27 @@ def _draw_smart_annotations(
     """
     img_w, img_h = im.size
     all_items: list[dict] = []
+
+    def encloses_child(parent):
+        x, y, w, h = parent["_pixel_box"]
+        for child in uia_items + ocr_items:
+            if child is parent:
+                continue
+            cx, cy, cw, ch = child["_pixel_box"]
+            if (cw * ch < w * h * .95 and x - 1 <= cx and y - 1 <= cy
+                    and cx + cw <= x + w + 1 and cy + ch <= y + h + 1):
+                return True
+        return False
+
     for idx, it in enumerate(uia_items, 1):
         it["id"] = str(idx)
+        role = str(it.get("role") or "").strip().lower()
+        actions = {str(action).strip().lower() for action in it.get("actions") or []}
+        if role in _CONTAINER_ROLES and not actions.intersection(_ACTIONABLE_VERBS) and encloses_child(it):
+            # Retain the semantic ref in JSON. A layout wrapper is neither
+            # a physical target nor an obstacle for badges on its children.
+            it["label_drawn"] = False
+            continue
         it["_kind"] = "uia"
         it["_color"] = UIA_PALETTE[(idx - 1) % len(UIA_PALETTE)]
         all_items.append(it)
@@ -1707,15 +2096,6 @@ def _draw_smart_annotations(
         x1, y1, x2, y2 = all_elem_rects[i]
         ew, eh = x2 - x1, y2 - y1
         col = it["_color"]
-        # Brightened 2px 4-corner L-brackets (~92% opacity) stay razor-crisp after JPEG compression
-        # on both dark and light themes while keeping icon centers 100% unobstructed.
-        rgba = (min(255, col[0] + 28), min(255, col[1] + 28), min(255, col[2] + 28), 235)
-        arm = max(5, min(10, int(min(ew, eh) * 0.28)))
-        odraw.line([(x1, y1 + arm), (x1, y1), (x1 + arm, y1)], fill=rgba, width=2)
-        odraw.line([(x2 - arm, y1), (x2, y1), (x2, y1 + arm)], fill=rgba, width=2)
-        odraw.line([(x1, y2 - arm), (x1, y2), (x1 + arm, y2)], fill=rgba, width=2)
-        odraw.line([(x2 - arm, y2), (x2, y2), (x2, y2 - arm)], fill=rgba, width=2)
-
         lbl = str(it["id"])
         bb = odraw.textbbox((0, 0), lbl, font=font)
         tw, th = bb[2] - bb[0], bb[3] - bb[1]
@@ -1757,6 +2137,15 @@ def _draw_smart_annotations(
                 break
 
         if chosen is not None:
+            # At low output widths, a frame can cover an entire tiny icon.
+            # Keep its external numbered badge and leave the icon untouched.
+            if min(ew, eh) >= 8:
+                rgba = (min(255, col[0] + 28), min(255, col[1] + 28), min(255, col[2] + 28), 235)
+                arm = min(10, int(min(ew, eh) * 0.28))
+                odraw.line([(x1, y1 + arm), (x1, y1), (x1 + arm, y1)], fill=rgba, width=2)
+                odraw.line([(x2 - arm, y1), (x2, y1), (x2, y1 + arm)], fill=rgba, width=2)
+                odraw.line([(x1, y2 - arm), (x1, y2), (x1 + arm, y2)], fill=rgba, width=2)
+                odraw.line([(x2 - arm, y2), (x2, y2), (x2, y2 - arm)], fill=rgba, width=2)
             placed_badges.append(chosen)
             odraw.rounded_rectangle(chosen, radius=3, fill=(col[0], col[1], col[2], 225))
             odraw.text((chosen[0] + 3, chosen[1] + 2 - bb[1]), lbl, fill=(255, 255, 255, 255), font=font)
@@ -1841,6 +2230,62 @@ def _choose_ruler_steps(ww: float, wh: float, scale_x: float, scale_y: float) ->
     return major, minor
 
 
+def _ruler_metrics(font, wy: float, wh: float):
+    # Measure label extents so negative / 4-digit coordinates never clip
+    probe = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+    y_samples = [str(int(math.floor(wy))), str(int(math.ceil(round(wy + wh, 6)))), "-1000"]
+    max_y_w = 0
+    max_lbl_h = 10
+    for s in y_samples:
+        bb = probe.textbbox((0, 0), s, font=font)
+        max_y_w = max(max_y_w, bb[2] - bb[0])
+        max_lbl_h = max(max_lbl_h, bb[3] - bb[1])
+
+    tick_major = 8
+    tick_minor = 4
+    mt = max(26, max_lbl_h + tick_major + 8)
+    mb = mt
+    ml = max(44, max_y_w + tick_major + 10)
+    mr = ml
+    return mt, mb, ml, mr, tick_major, tick_minor
+
+
+def _resize_capture(im, zoom, max_width, grid, font, wy, wh, *, detail):
+    """Budget the final framed width. Resample once, even with a large zoom."""
+    limit = (0 if detail else 1440) if max_width is None else int(max_width)
+    if limit < 0:
+        raise ValueError("max_width must be nonnegative.")
+    if limit and grid:
+        _, _, ml, mr, _, _ = _ruler_metrics(font, wy, wh)
+        limit -= ml + mr
+        if limit < 1:
+            raise ValueError("max_width is too small for the coordinate ruler.")
+    w, h = im.size
+    ratio = min(zoom, limit / w) if limit else zoom
+    target = max(1, round(w * ratio)), max(1, round(h * ratio))
+    return im if target == im.size else im.resize(target, Image.Resampling.LANCZOS)
+
+
+def _save_capture(im, out_img, quality, prefix="shot"):
+    """The in-process path never creates an output file. CLI paths stay supported."""
+    if str(out_img) == ":memory:":
+        import vision_tools
+        jpeg = vision_tools.encode_jpeg(im, quality)
+        if getattr(_INPROCESS_CTX, "capturing", False):
+            return {"_jpeg_bytes": jpeg, "image_kb": round(len(jpeg) / 1024, 1)}
+        import base64
+        return {"_jpeg_base64": base64.b64encode(jpeg).decode("ascii"), "image_kb": round(len(jpeg) / 1024, 1)}
+    if out_img is None:
+        out_img = _temp_image(prefix, ".jpg", im, format="JPEG", quality=quality)
+    else:
+        out_img.parent.mkdir(parents=True, exist_ok=True)
+        if out_img.suffix.lower() in (".jpg", ".jpeg"):
+            im.save(out_img, format="JPEG", quality=quality)
+        else:
+            im.save(out_img, format="PNG")
+    return {"image_path": str(out_img), "image_kb": round(out_img.stat().st_size / 1024, 1)}
+
+
 def _draw_external_ruler(
     im: Image.Image,
     font,
@@ -1888,23 +2333,7 @@ def _draw_external_ruler(
             sy += major
         content = Image.alpha_composite(content.convert("RGBA"), overlay).convert("RGB")
 
-    # Measure label extents so negative / 4-digit coordinates never clip
-    probe = ImageDraw.Draw(Image.new("RGB", (8, 8)))
-    y_samples = [str(int(math.floor(wy))), str(int(math.ceil(wy + wh))), "-1000"]
-    max_y_w = 0
-    max_lbl_h = 10
-    for s in y_samples:
-        bb = probe.textbbox((0, 0), s, font=font)
-        max_y_w = max(max_y_w, bb[2] - bb[0])
-        max_lbl_h = max(max_lbl_h, bb[3] - bb[1])
-
-    tick_major = 8
-    tick_minor = 4
-    mt = max(26, max_lbl_h + tick_major + 8)
-    mb = mt
-    ml = max(44, max_y_w + tick_major + 10)
-    mr = ml
-
+    mt, mb, ml, mr, tick_major, tick_minor = _ruler_metrics(font, wy, wh)
     canvas_w = ml + img_w + mr
     canvas_h = mt + img_h + mb
     bar_bg = (20, 25, 35)
@@ -2124,6 +2553,98 @@ def _screen_origin_bounds(screen_index: int, img_w: int, img_h: int) -> tuple[fl
         return 0.0, 0.0, float(img_w), float(img_h)
 
 
+class _InvalidRegion(ValueError):
+    pass
+
+
+def control_states(states):
+    """Normalize the list and flag forms returned by UI Automation providers."""
+    if isinstance(states, dict):
+        return [key for key, enabled in states.items() if enabled]
+    if isinstance(states, str):
+        return [states]
+    return states or []
+
+
+def _intersection(rect, bounds):
+    """Intersect two half-open [x, y, width, height] rectangles in the same coordinate system."""
+    x, y, w, h = rect
+    bx, by, bw, bh = bounds
+    left, top = max(x, bx), max(y, by)
+    right, bottom = min(x + w, bx + bw), min(y + h, by + bh)
+    if right <= left or bottom <= top:
+        return None
+    return left, top, right - left, bottom - top
+
+
+def _capture_region(region_str, bounds):
+    try:
+        x, y, w, h = (round(float(v)) for v in region_str.split(","))
+    except (ValueError, OverflowError):
+        raise _InvalidRegion("Region must contain four finite physical pixel values.") from None
+    if w <= 0 or h <= 0:
+        raise _InvalidRegion("Region width and height must be positive.")
+    clipped = _intersection((x, y, w, h), tuple(map(round, bounds)))
+    if not clipped:
+        raise _InvalidRegion("Region is outside the captured area. Check physical coordinates.")
+    return clipped
+
+
+def _crop_capture(im, bounds, region_str, win=None):
+    """Clip before converting units. A disjoint request must never become an edge pixel."""
+    x, y, w, h = _capture_region(region_str, bounds)
+    raw_id = str((win or {}).get("id") or "")
+    if raw_id.startswith("w-") and raw_id[2:].isdigit():
+        # Driver screenshots may include an invisible resize border after a fast capture failed.
+        import desktop_scope
+        visible = desktop_scope.hwnd_visible_rect(int(raw_id[2:]))
+        if visible:
+            clipped = _intersection((x, y, w, h), visible)
+            if not clipped:
+                raise _InvalidRegion("Region is outside the visible window frame.")
+            x, y, w, h = clipped
+    bx, by, bw, bh = map(round, bounds)
+    left, top = (x - bx) * im.width // bw, (y - by) * im.height // bh
+    right = math.ceil((x + w - bx) * im.width / bw)
+    bottom = math.ceil((y + h - by) * im.height / bh)
+    image = im.crop((left, top, right, bottom))
+    image.info["screen_bounds"] = [x, y, w, h]
+    return image, x, y, w, h, [x, y, w, h]
+
+
+def _pixel_rect(box):
+    """The integer pixels covered by a clipped box, including fractional edge pixels."""
+    x, y, w, h = box
+    left, top = math.floor(x), math.floor(y)
+    return [left, top, math.ceil(x + w) - left, math.ceil(y + h) - top]
+
+
+def _screen_label(box, bounds, scale_x, scale_y):
+    """Map an image box to physical pixels. Round outward only after scaling."""
+    x, y, w, h = box
+    bx, by, bw, bh = bounds
+
+    def axis(origin, span, pos, size, scale):
+        # Undo floating point noise when a UIA edge makes a round trip through a fractional scale.
+        limit = round(origin + span)
+        start = round(origin + pos / scale, 8)
+        end = round(origin + (pos + size) / scale, 8)
+        lo = min(limit - 1, max(round(origin), math.floor(start)))
+        return lo, min(limit, max(lo + 1, math.ceil(end)))
+
+    x1, x2 = axis(bx, bw, x, w, scale_x)
+    y1, y2 = axis(by, bh, y, h, scale_y)
+    return {"screen_bounds": [x1, y1, x2 - x1, y2 - y1],
+            "screen_center": [min(x2 - 1, round((x1 + x2) / 2)), min(y2 - 1, round((y1 + y2) / 2))]}
+
+
+def _capture_error(exc):
+    payload = {"ok": False, "error": str(exc)}
+    if isinstance(exc, _InvalidRegion):
+        payload["error_code"] = "INVALID_REGION"
+    return _finish(payload, 1)
+
+
 def _fast_capture_screen(
     screen_index: int, region_str: str | None = None
 ) -> tuple[Image.Image, float, float, float, float, list[int] | None]:
@@ -2134,15 +2655,7 @@ def _fast_capture_screen(
 
     mx, my, mw, mh = vision_tools.monitor_bounds(int(screen_index))
     if region_str:
-        rx, ry, rw, rh = [float(v) for v in region_str.split(",")]
-        if rw <= 0 or rh <= 0:
-            raise ValueError("Region width and height must be positive.")
-        vx, vy, vw, vh = vision_tools.virtual_desktop_bounds()
-        cx1 = max(vx, min(vx + vw - 1, int(round(rx))))
-        cy1 = max(vy, min(vy + vh - 1, int(round(ry))))
-        cx2 = max(cx1 + 1, min(vx + vw, int(round(rx + rw))))
-        cy2 = max(cy1 + 1, min(vy + vh, int(round(ry + rh))))
-        cw, ch = cx2 - cx1, cy2 - cy1
+        cx1, cy1, cw, ch = _capture_region(region_str, vision_tools.virtual_desktop_bounds())
         im = vision_tools.capture_region_pil(cx1, cy1, cw, ch)
         return im, float(cx1), float(cy1), float(cw), float(ch), [cx1, cy1, cw, ch]
 
@@ -2235,37 +2748,68 @@ def _fast_capture_foreground_window(
     if ww < 32 or wh < 32:
         return None
 
-    vx, vy, vw, vh = vision_tools.virtual_desktop_bounds()
-    cx1 = max(vx, min(vx + vw - 1, wx))
-    cy1 = max(vy, min(vy + vh - 1, wy))
-    cx2 = max(cx1 + 1, min(vx + vw, wx + ww))
-    cy2 = max(cy1 + 1, min(vy + vh, wy + wh))
-    applied_region: list[int] | None = None
-
+    target = (wx, wy, ww, wh)
     if region_str:
-        rx, ry, rw, rh = [float(v) for v in region_str.split(",")]
-        if rw <= 0 or rh <= 0:
-            raise ValueError("Region width and height must be positive.")
-        ix1 = max(cx1, min(cx2 - 1, int(round(rx))))
-        iy1 = max(cy1, min(cy2 - 1, int(round(ry))))
-        ix2 = max(ix1 + 1, min(cx2, int(round(rx + rw))))
-        iy2 = max(iy1 + 1, min(cy2, int(round(ry + rh))))
-        cx1, cy1, cx2, cy2 = ix1, iy1, ix2, iy2
-        applied_region = [cx1, cy1, cx2 - cx1, cy2 - cy1]
-
-    cw, ch = cx2 - cx1, cy2 - cy1
-    if cw < 16 or ch < 16:
+        target = _capture_region(region_str, target)
+    visible = _intersection(target, vision_tools.virtual_desktop_bounds())
+    if not visible:
         return None
-    im = vision_tools.capture_region_pil(cx1, cy1, cw, ch)
-    if applied_region is None and not _is_naturally_blank_window(win, hwnd) and vision_tools.is_blank_window_frame(im):
+    cx1, cy1, cw, ch = visible
+    cx2, cy2 = cx1 + cw, cy1 + ch
+    applied_region = list(visible) if region_str else None
+    if not region_str and (cw < 16 or ch < 16):
+        return None
+    hdr = vision_tools.wgc_capture.hdr_white(hwnd) is not None
+    im = None if hdr else vision_tools.capture_region_pil(cx1, cy1, cw, ch)
+    blank = (im is not None and not _is_naturally_blank_window(win, hwnd)
+             and vision_tools.is_blank_window_frame(im))
+    if hdr or blank:
+        # WGC returns the whole DWM rectangle even when the caller asks for a
+        # small detail. Only use the same physical pixels, including on negative monitors.
+        fresh = vision_tools._capture_wgc(hwnd)
+        if fresh is not None and not vision_tools.is_blank_window_frame(fresh):
+            x, y, width, height = fresh.info["screen_bounds"]
+            if x <= cx1 and y <= cy1 and cx2 <= x + width and cy2 <= y + height:
+                im = fresh.crop((cx1 - x, cy1 - y, cx2 - x, cy2 - y))
+                im.info["screen_bounds"] = [cx1, cy1, cw, ch]
+                return im, float(cx1), float(cy1), float(cw), float(ch), applied_region
+    if im is None:
+        im = vision_tools.capture_region_pil(cx1, cy1, cw, ch)
+        blank = not _is_naturally_blank_window(win, hwnd) and vision_tools.is_blank_window_frame(im)
+    if applied_region is None and blank:
         return None
     return im, float(cx1), float(cy1), float(cw), float(ch), applied_region
+
+
+def _driver_capture(shot_cmd, path, win):
+    """Shared screenshot/annotation/OCR recovery, including failed or invalid PNG output."""
+    try:
+        response = run_agent_desktop(shot_cmd)
+        if response.get("ok") and path.exists():
+            with Image.open(path) as opened:
+                image = opened.convert("RGB")
+            if win:
+                return (*_recover_blank_window_capture(image, win), None)
+            return image, "agent_desktop", False, None
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        response = {"ok": False, "error": str(exc)}
+    if win:
+        import vision_tools
+
+        try:
+            hwnd = int(win["id"].removeprefix("w-"))
+            image = vision_tools.capture_window_pil(hwnd)
+            blank = not _is_naturally_blank_window(win, hwnd) and vision_tools.is_blank_window_frame(image)
+            return image, image.info.get("capture_engine", "win32_printwindow_dwm"), blank, None
+        except (ValueError, RuntimeError, OSError):
+            pass
+    return None, "agent_desktop", False, response
 
 
 def _recover_blank_window_capture(im: Image.Image, win: dict) -> tuple[Image.Image, str, bool]:
     """
     If agent-desktop returned an unpainted solid-color GPU client area (common on background Chromium/Edge
-    windows before first composite), retry with Win32 PrintWindow(PW_RENDERFULLCONTENT) (DWM-cropped),
+    windows before first composite), retry with WGC / PrintWindow (DWM-cropped),
     then foreground GDI BitBlt when the window is active. Returns (image, engine_name, blank_client_warning).
     """
     try:
@@ -2275,15 +2819,18 @@ def _recover_blank_window_capture(im: Image.Image, win: dict) -> tuple[Image.Ima
         import vision_tools
 
         hwnd = int(str(win.get("id") or "").removeprefix("w-"))
-        if _is_naturally_blank_window(win, hwnd):
-            return im, "agent_desktop", False
-        if not vision_tools.is_blank_window_frame(im):
+        natural = _is_naturally_blank_window(win, hwnd)
+        if natural or not vision_tools.is_blank_window_frame(im):
+            if vision_tools._prefer_wgc(hwnd):
+                fresh = vision_tools._capture_wgc(hwnd)
+                if fresh is not None and not vision_tools.is_blank_window_frame(fresh):
+                    return fresh, fresh.info["capture_engine"], False
             return im, "agent_desktop", False
 
         try:
             pw_im = vision_tools.capture_window_pil(hwnd, crop_dwm=True)
             if not vision_tools.is_blank_window_frame(pw_im):
-                return pw_im, "win32_printwindow_dwm", False
+                return pw_im, pw_im.info.get("capture_engine", "win32_printwindow_dwm"), False
         except Exception:
             pass
 
@@ -2323,15 +2870,10 @@ def cmd_annotate(args):
         if not win:
             return _finish({"ok": False, "error": "Target window not found. Run agent-desktop list-windows first."}, 1)
 
-    ts = int(time.time() * 1000)
-    tid = threading.get_ident()
-    raw_png = TEMP_DIR / f"raw_{ts}_{tid}.png"
-    out_img = Path(args.out) if args.out else (TEMP_DIR / f"annotated_{ts}.jpg")
-    out_img.parent.mkdir(parents=True, exist_ok=True)
+    raw_png = None
 
     im = None
     applied_region = None
-    crop_ocr_png = None
     ocr_source_png = None
     capture_engine = "agent_desktop"
     blank_client_warning = False
@@ -2348,7 +2890,7 @@ def cmd_annotate(args):
                 scale_y = (img_h / wh) if wh > 0 else 1.0
                 capture_engine = "win32_gdi"
             except ValueError as exc:
-                return _finish({"ok": False, "error": str(exc)}, 1)
+                return _capture_error(exc)
             except Exception:
                 im = None
         elif win is not None:
@@ -2359,9 +2901,9 @@ def cmd_annotate(args):
                     img_w, img_h = im.size
                     scale_x = (img_w / ww) if ww > 0 else 1.0
                     scale_y = (img_h / wh) if wh > 0 else 1.0
-                    capture_engine = "win32_gdi_window"
+                    capture_engine = im.info.get("capture_engine", "win32_gdi_window")
             except ValueError as exc:
-                return _finish({"ok": False, "error": str(exc)}, 1)
+                return _capture_error(exc)
             except Exception:
                 im = None
 
@@ -2371,18 +2913,13 @@ def cmd_annotate(args):
                 shot_cmd += ["--screen", str(args.screen_index)]
             else:
                 shot_cmd += ["--window-id", win["id"]]
+            raw_png = _temp_image("raw", ".png")
             shot_cmd.append(str(raw_png))
-            shot_res = run_agent_desktop(shot_cmd)
-            if not shot_res.get("ok") or not raw_png.exists():
-                return _finish({"ok": False, "stage": "screenshot", "detail": shot_res}, 1)
-
-            with Image.open(raw_png) as opened:
-                im = opened.convert("RGB")
-            ocr_source_png = raw_png
-            if win:
-                im, capture_engine, blank_client_warning = _recover_blank_window_capture(im, win)
-                if capture_engine != "agent_desktop":
-                    ocr_source_png = None
+            im, capture_engine, blank_client_warning, error = _driver_capture(shot_cmd, raw_png, win)
+            if im is None:
+                return _finish({"ok": False, "stage": "screenshot", "detail": error}, 1)
+            if capture_engine == "agent_desktop":
+                ocr_source_png = raw_png
             img_w, img_h = im.size
 
             cap_sb = im.info.get("screen_bounds") if capture_engine != "agent_desktop" else None
@@ -2398,45 +2935,19 @@ def cmd_annotate(args):
             scale_y = (img_h / wh) if wh > 0 else 1.0
 
             if getattr(args, "region", None):
-                rx, ry, rw, rh = [float(v) for v in args.region.split(",")]
-                if rw <= 0 or rh <= 0:
-                    return _finish({"ok": False, "error": "Region width and height must be positive."}, 1)
-                cx1 = max(0, min(img_w - 1, int(round((rx - wx) * scale_x))))
-                cy1 = max(0, min(img_h - 1, int(round((ry - wy) * scale_y))))
-                cx2 = max(cx1 + 1, min(img_w, int(round((rx + rw - wx) * scale_x))))
-                cy2 = max(cy1 + 1, min(img_h, int(round((ry + rh - wy) * scale_y))))
-                im = im.crop((cx1, cy1, cx2, cy2))
-                wx = wx + cx1 / scale_x
-                wy = wy + cy1 / scale_y
-                ww = (cx2 - cx1) / scale_x
-                wh = (cy2 - cy1) / scale_y
+                try:
+                    im, wx, wy, ww, wh, applied_region = _crop_capture(im, (wx, wy, ww, wh), args.region, win)
+                except _InvalidRegion as exc:
+                    return _capture_error(exc)
                 img_w, img_h = im.size
-                scale_x = (img_w / ww) if ww > 0 else 1.0
-                scale_y = (img_h / wh) if wh > 0 else 1.0
-                applied_region = [int(round(wx)), int(round(wy)), int(round(ww)), int(round(wh))]
-                crop_ocr_png = TEMP_DIR / f"crop_{ts}_{tid}.bmp"
-                im.save(crop_ocr_png, format="BMP")
-                ocr_source_png = crop_ocr_png
+                scale_x, scale_y = img_w / ww, img_h / wh
+                ocr_source_png = None
 
         ocr_base_im = im
         ocr_src_w, ocr_src_h = img_w, img_h
         zoom = float(getattr(args, "zoom", 1.0) or 1.0)
         if zoom < 1.0 or zoom > 4.0:
             zoom = max(1.0, min(4.0, zoom))
-        if zoom != 1.0:
-            im = im.resize((int(round(img_w * zoom)), int(round(img_h * zoom))), Image.Resampling.LANCZOS)
-            img_w, img_h = im.size
-            scale_x = (img_w / ww) if ww > 0 else 1.0
-            scale_y = (img_h / wh) if wh > 0 else 1.0
-
-        max_width = getattr(args, "max_width", None)
-        if max_width and max_width > 0 and img_w > max_width:
-            ratio = max_width / float(img_w)
-            im = im.resize((int(max_width), max(1, int(round(img_h * ratio)))), Image.Resampling.LANCZOS)
-            img_w, img_h = im.size
-            scale_x = (img_w / ww) if ww > 0 else 1.0
-            scale_y = (img_h / wh) if wh > 0 else 1.0
-
         # 2. Capture UIA snapshot with bounds (unless --screen without window)
         uia_items = []
         snapshot_id = None
@@ -2457,20 +2968,13 @@ def cmd_annotate(args):
                         ref = node.get("ref_id")
                         b = node.get("bounds")
                         if ref and isinstance(b, dict) and b.get("width", 0) > 2 and b.get("height", 0) > 2:
-                            # Convert screen bounds to image pixel coordinates
-                            px = (float(b["x"]) - wx) * scale_x
-                            py = (float(b["y"]) - wy) * scale_y
-                            pw = float(b["width"]) * scale_x
-                            ph = float(b["height"]) * scale_y
-                            # Only keep controls visible inside this window image
-                            if px + pw > 0 and py + ph > 0 and px < img_w and py < img_h:
-                                cx = int(round(float(b["x"]) + float(b["width"]) / 2))
-                                cy = int(round(float(b["y"]) + float(b["height"]) / 2))
+                            # Intersect in physical space before a fractional scale can round an edge inward.
+                            target = tuple(float(b[k]) for k in ("x", "y", "width", "height"))
+                            visible = _intersection(target, (wx, wy, ww, wh))
+                            if visible:
+                                x, y, w, h = visible
+                                box = [(x - wx) * scale_x, (y - wy) * scale_y, w * scale_x, h * scale_y]
                                 nid = node.get("native_id")
-                                bx1 = max(0.0, px)
-                                by1 = max(0.0, py)
-                                bx2 = min(float(img_w), px + pw)
-                                by2 = min(float(img_h), py + ph)
                                 uia_items.append(
                                     {
                                         "ref_id": ref,
@@ -2478,11 +2982,13 @@ def cmd_annotate(args):
                                         "name": node.get("name", ""),
                                         "automation_id": nid.get("value") if isinstance(nid, dict) else None,
                                         "actions": node.get("available_actions", []),
-                                        "screen_center": [cx, cy],
-                                        "screen_bounds": [int(round(b["x"])), int(round(b["y"])), int(round(b["width"])), int(round(b["height"]))],
-                                        "_pixel_box": [bx1, by1, max(1.0, bx2 - bx1), max(1.0, by2 - by1)],
+                                        **_screen_label((x - wx, y - wy, w, h), (wx, wy, ww, wh), 1, 1),
+                                        "_pixel_box": list(box),
                                     }
                                 )
+                                states = control_states(node.get("states"))
+                                if node.get("is_password") or "secure" in states or "password" in states:
+                                    uia_items[-1]["is_password"] = True
                         for child in node.get("children", []):
                             walk(child)
 
@@ -2516,31 +3022,27 @@ def cmd_annotate(args):
         )
         ocr_items = []
         ocr_lang_used = None
+        ocr_scale = 1
         if should_ocr:
-            if ocr_source_png is None and ocr_base_im is not None:
-                crop_ocr_png = TEMP_DIR / f"gdi_ocr_{ts}_{tid}.bmp"
-                ocr_base_im.save(crop_ocr_png, format="BMP")
-                ocr_source_png = crop_ocr_png
+            small_region = bool(getattr(args, "region", None))
             req_lang = getattr(args, "lang", "zh-Hans-CN") or "zh-Hans-CN"
             if req_lang == "both":
-                ocr_res = run_win_ocr(ocr_source_png, lang="zh-Hans-CN", pil_image=ocr_base_im)
-                zh_matches = match_ocr_query(ocr_res, None, split_horizontal=True) if ocr_res.get("ok") else []
+                ocr_res = run_win_ocr(ocr_source_png, lang="zh-Hans-CN", pil_image=ocr_base_im, small_region=small_region)
+                zh_matches = _image_matches(ocr_base_im, ocr_res, None, split_horizontal=True) if ocr_res.get("ok") else []
                 if (not ocr_res.get("ok")) or (not zh_matches) or _is_latin_dominant_ocr(zh_matches):
-                    en_res = run_win_ocr(ocr_source_png, lang="en-US", pil_image=ocr_base_im)
-                    if en_res.get("ok") and ((not ocr_res.get("ok")) or match_ocr_query(en_res, None, split_horizontal=True)):
+                    en_res = run_win_ocr(ocr_source_png, lang="en-US", pil_image=ocr_base_im, small_region=small_region)
+                    if en_res.get("ok") and ((not ocr_res.get("ok")) or _image_matches(ocr_base_im, en_res, None, split_horizontal=True)):
                         ocr_res = en_res
             else:
-                ocr_res = run_win_ocr(ocr_source_png, lang=req_lang, pil_image=ocr_base_im)
+                ocr_res = run_win_ocr(ocr_source_png, lang=req_lang, pil_image=ocr_base_im, small_region=small_region)
             if ocr_res.get("ok"):
                 ocr_lang_used = ocr_res.get("lang")
-                ocr_sx = (img_w / float(ocr_src_w)) if ocr_src_w > 0 else 1.0
-                ocr_sy = (img_h / float(ocr_src_h)) if ocr_src_h > 0 else 1.0
-                raw_matches = match_ocr_query(ocr_res, None, split_horizontal=True)
+                ocr_scale = ocr_res.get("ocr_scale", 1)
+                raw_matches = _image_matches(ocr_base_im, ocr_res, None, split_horizontal=True)
                 drawn_ocr_boxes: list[tuple[list[float], str]] = []
                 idx_t = 1
                 for m in raw_matches:
-                    mpb = m["pixel_box"]
-                    pb = [mpb[0] * ocr_sx, mpb[1] * ocr_sy, mpb[2] * ocr_sx, mpb[3] * ocr_sy]
+                    pb = m["pixel_box"]
                     ocx, ocy = pb[0] + pb[2] / 2.0, pb[1] + pb[3] / 2.0
                     m_norm = re.sub(r"\s+", "", str(m.get("text") or "")).casefold()
                     # Always skip OCR segments that duplicate an already-kept UIA control (even when ocr=True)
@@ -2565,23 +3067,31 @@ def cmd_annotate(args):
                     ):
                         continue
                     drawn_ocr_boxes.append((pb, m_norm))
-                    sx1 = wx + pb[0] / scale_x
-                    sy1 = wy + pb[1] / scale_y
-                    sw = pb[2] / scale_x
-                    sh = pb[3] / scale_y
                     ocr_items.append(
                         {
                             "id": f"T{idx_t}",
                             "text": m["text"],
-                            "screen_center": [int(round(sx1 + sw / 2)), int(round(sy1 + sh / 2))],
-                            "screen_bounds": [int(round(sx1)), int(round(sy1)), int(round(sw)), int(round(sh))],
+                            **_screen_label(pb, (wx, wy, ww, wh), scale_x, scale_y),
                             "_pixel_box": pb,
                         }
                     )
                     idx_t += 1
 
-        # 3. Draw zero-occlusion smart annotations FIRST on content coords, then apply external margin ruler (Mode B default ON, grid_lines=False)
+        # All semantic filtering and OCR use original coordinates. Only layout
+        # of the visible badges/clusters depends on the returned image budget.
         grid_font = _load_font(11)
+        im = _resize_capture(im, zoom, getattr(args, "max_width", None), getattr(args, "grid", True),
+                             grid_font, wy, wh, detail=bool(applied_region and img_w <= 1024))
+        img_w, img_h = im.size
+        scale_x = (img_w / ww) if ww > 0 else 1.0
+        scale_y = (img_h / wh) if wh > 0 else 1.0
+        if (img_w, img_h) != (ocr_src_w, ocr_src_h):
+            sx, sy = img_w / ocr_src_w, img_h / ocr_src_h
+            for item in uia_items + ocr_items:
+                x, y, width, height = item["_pixel_box"]
+                item["_pixel_box"] = [x * sx, y * sy, width * sx, height * sy]
+
+        # 3. Draw badges on content, then apply the external margin ruler.
         draw_boxes = getattr(args, "draw_boxes", True)
         ruler_meta = None
         dense_clusters: list[dict] = []
@@ -2612,26 +3122,19 @@ def cmd_annotate(args):
             )
             img_w, img_h = im.size
 
-        if out_img.suffix.lower() in (".jpg", ".jpeg"):
-            im.save(out_img, format="JPEG", quality=88)
-        else:
-            im.save(out_img, format="PNG")
+        output_image = _save_capture(im, Path(args.out) if args.out else None, 88, "annotated")
     finally:
-        for p_clean in (raw_png, crop_ocr_png):
-            if p_clean and p_clean.exists():
-                try:
-                    p_clean.unlink()
-                except Exception:
-                    pass
+        _finalize_temp_image(raw_png)
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
     result = {
         "ok": True,
         "elapsed_ms": elapsed_ms,
         "capture_engine": capture_engine,
-        "image_path": str(out_img),
+        **output_image,
         "image_size": [img_w, img_h],
-        "image_kb": round(out_img.stat().st_size / 1024, 1),
+        "original_size": [ocr_src_w, ocr_src_h],
+        "screen_bounds": [int(round(v)) for v in (wx, wy, ww, wh)],
         "region": applied_region,
         "zoom": zoom,
         "window": {
@@ -2652,6 +3155,7 @@ def cmd_annotate(args):
         "omitted_crowded_ids": omitted_crowded_ids,
         "ocr_triggered": should_ocr,
         "ocr_lang": ocr_lang_used,
+        "ocr_scale": ocr_scale,
         "ocr_count": len(ocr_items),
         "uia_elements": uia_items,
         "ocr_elements": ocr_items,
@@ -2692,26 +3196,23 @@ def cmd_ocr_find(args):
                 ox, oy = 0.0, 0.0
             wx, wy, ww, wh = ox, oy, float(img_w), float(img_h)
         elif args.screen:
-            ts = int(time.time() * 1000)
-            tid = threading.get_ident()
             try:
                 im, wx, wy, ww, wh, _ = _fast_capture_screen(
                     getattr(args, "screen_index", 0), getattr(args, "region", None)
                 )
-                tmp_shot = TEMP_DIR / f"ocr_shot_{ts}_{tid}.bmp"
+                tmp_shot = _temp_image("ocr_shot", ".bmp", im, format="BMP")
                 temp_files.append(tmp_shot)
-                im.save(tmp_shot, format="BMP")
                 img_path = tmp_shot
                 img_w, img_h = im.size
                 gdi_captured = True
                 capture_engine = "win32_gdi"
             except ValueError as exc:
-                return _finish({"ok": False, "error": str(exc)}, 1)
+                return _capture_error(exc)
             except Exception:
-                tmp_shot = TEMP_DIR / f"ocr_shot_{ts}_{tid}.png"
+                tmp_shot = _temp_image("ocr_shot", ".png")
                 temp_files.append(tmp_shot)
                 shot_res = run_agent_desktop(["screenshot", "--screen", str(args.screen_index), str(tmp_shot)])
-                if not shot_res.get("ok") or not tmp_shot.exists():
+                if not shot_res.get("ok") or not tmp_shot.is_file() or not tmp_shot.stat().st_size:
                     return _finish({"ok": False, "stage": "screenshot", "detail": shot_res}, 1)
                 img_path = tmp_shot
                 with Image.open(img_path) as opened:
@@ -2720,8 +3221,6 @@ def cmd_ocr_find(args):
                 wx, wy, ww, wh = _screen_origin_bounds(getattr(args, "screen_index", 0), img_w, img_h)
                 capture_engine = "agent_desktop"
         else:
-            ts = int(time.time() * 1000)
-            tid = threading.get_ident()
             win = resolve_window(args.window_id, args.app)
             if not win:
                 return _finish({"ok": False, "error": "Target window not found."}, 1)
@@ -2729,31 +3228,27 @@ def cmd_ocr_find(args):
             try:
                 fg_fast = _fast_capture_foreground_window(win, getattr(args, "region", None))
             except ValueError as exc:
-                return _finish({"ok": False, "error": str(exc)}, 1)
+                return _capture_error(exc)
             except Exception:
                 fg_fast = None
             if fg_fast is not None:
                 im, wx, wy, ww, wh, _ = fg_fast
-                tmp_shot = TEMP_DIR / f"ocr_shot_{ts}_{tid}.bmp"
+                tmp_shot = _temp_image("ocr_shot", ".bmp", im, format="BMP")
                 temp_files.append(tmp_shot)
-                im.save(tmp_shot, format="BMP")
                 img_path = tmp_shot
                 img_w, img_h = im.size
                 gdi_captured = True
-                capture_engine = "win32_gdi_window"
+                capture_engine = im.info.get("capture_engine", "win32_gdi_window")
             else:
-                tmp_shot = TEMP_DIR / f"ocr_shot_{ts}_{tid}.png"
+                tmp_shot = _temp_image("ocr_shot", ".png")
                 temp_files.append(tmp_shot)
-                shot_res = run_agent_desktop(["screenshot", "--window-id", win["id"], str(tmp_shot)])
-                if not shot_res.get("ok") or not tmp_shot.exists():
-                    return _finish({"ok": False, "stage": "screenshot", "detail": shot_res}, 1)
-                with Image.open(tmp_shot) as opened:
-                    im = opened.convert("RGB")
-                im, capture_engine, blank_client_warning = _recover_blank_window_capture(im, win)
+                im, capture_engine, blank_client_warning, error = _driver_capture(
+                    ["screenshot", "--window-id", win["id"], str(tmp_shot)], tmp_shot, win)
+                if im is None:
+                    return _finish({"ok": False, "stage": "screenshot", "detail": error}, 1)
                 if capture_engine != "agent_desktop" and not getattr(args, "region", None):
-                    recovered_tmp = TEMP_DIR / f"ocr_rec_{ts}_{tid}.bmp"
+                    recovered_tmp = _temp_image("ocr_rec", ".bmp", im, format="BMP")
                     temp_files.append(recovered_tmp)
-                    im.save(recovered_tmp, format="BMP")
                     img_path = recovered_tmp
                 else:
                     img_path = tmp_shot
@@ -2770,22 +3265,15 @@ def cmd_ocr_find(args):
 
         ocr_pil_im = im
         if getattr(args, "region", None) and not gdi_captured:
-            rx, ry, rw, rh = [float(v) for v in args.region.split(",")]
-            if rw <= 0 or rh <= 0:
-                return _finish({"ok": False, "error": "Region width and height must be positive."}, 1)
-            cx1 = max(0, min(img_w - 1, int(round((rx - wx) * scale_x))))
-            cy1 = max(0, min(img_h - 1, int(round((ry - wy) * scale_y))))
-            cx2 = max(cx1 + 1, min(img_w, int(round((rx + rw - wx) * scale_x))))
-            cy2 = max(cy1 + 1, min(img_h, int(round((ry + rh - wy) * scale_y))))
-            cropped = im.convert("RGB").crop((cx1, cy1, cx2, cy2))
-            wx = wx + cx1 / scale_x
-            wy = wy + cy1 / scale_y
-            ww = (cx2 - cx1) / scale_x
-            wh = (cy2 - cy1) / scale_y
+            try:
+                cropped, wx, wy, ww, wh, _ = _crop_capture(im, (wx, wy, ww, wh), args.region, win)
+            except _InvalidRegion as exc:
+                return _capture_error(exc)
+            if cropped.mode != "RGB":
+                cropped = cropped.convert("RGB")
             img_w, img_h = cropped.size
-            crop_ocr_tmp = TEMP_DIR / f"ocr_crop_{int(time.time()*1000)}_{threading.get_ident()}.bmp"
+            crop_ocr_tmp = _temp_image("ocr_crop", ".bmp", cropped, format="BMP")
             temp_files.append(crop_ocr_tmp)
-            cropped.save(crop_ocr_tmp, format="BMP")
             img_path = crop_ocr_tmp
             ocr_pil_im = cropped
             scale_x = (img_w / ww) if ww > 0 else 1.0
@@ -2804,12 +3292,14 @@ def cmd_ocr_find(args):
         best_exact_count = 0
         best_fuzzy_matches = []
         best_fuzzy_lang = None
+        ocr_scales = {}
         for idx_lg, lg in enumerate(langs):
             ocr_res = run_win_ocr(
                 img_path,
                 lang=lg,
                 dedup_overlap=dedup_overlap,
                 pil_image=ocr_pil_im,
+                small_region=bool(getattr(args, "region", None)),
                 query=args.query,
                 min_exact_hits=needed_hits,
             )
@@ -2819,7 +3309,8 @@ def cmd_ocr_find(args):
             any_ocr_ok = True
             cur_lang = ocr_res.get("lang") or lg
             last_ok_lang = cur_lang
-            cur_matches = match_ocr_query(ocr_res, args.query)
+            ocr_scales[cur_lang] = ocr_res.get("ocr_scale", 1)
+            cur_matches = _image_matches(ocr_pil_im, ocr_res, args.query)
             if args.query:
                 exact_count = sum(1 for m in cur_matches if not m.get("fuzzy"))
                 if exact_count >= needed_hits:
@@ -2832,7 +3323,7 @@ def cmd_ocr_find(args):
                     best_exact_lang = cur_lang
                 elif exact_count == 0 and cur_matches and (
                     not best_fuzzy_matches
-                    or float(cur_matches[0].get("score", 0.0)) > float(best_fuzzy_matches[0].get("score", 0.0))
+                    or _fuzzy_rank(cur_matches, needed_hits) > _fuzzy_rank(best_fuzzy_matches, needed_hits)
                 ):
                     best_fuzzy_matches = cur_matches
                     best_fuzzy_lang = cur_lang
@@ -2856,27 +3347,23 @@ def cmd_ocr_find(args):
 
         enriched = []
         for m in matches:
-            px, py, pw, ph = m["pixel_box"]
-            sx = wx + px / scale_x
-            sy = wy + py / scale_y
-            sw = pw / scale_x
-            sh = ph / scale_y
+            box = m["pixel_box"]
             enriched.append(
                 {
                     "text": m["text"],
                     "line_text": m.get("line_text", m["text"]),
                     "fuzzy": m.get("fuzzy", False),
                     "score": m.get("score", 1.0),
-                    "screen_center": [int(round(sx + sw / 2)), int(round(sy + sh / 2))],
-                    "screen_bounds": [int(round(sx)), int(round(sy)), int(round(sw)), int(round(sh))],
-                    "pixel_bounds": [int(round(px)), int(round(py)), int(round(pw)), int(round(ph))],
+                    **_screen_label(box, (wx, wy, ww, wh), scale_x, scale_y),
+                    "pixel_bounds": _pixel_rect(box),
                 }
             )
 
         click_result = None
         if (args.click or args.double_click or args.right_click) and enriched:
-            idx = max(0, min(args.index, len(enriched) - 1))
-            cx, cy = enriched[idx]["screen_center"]
+            if not 0 <= args.index < len(enriched):
+                return _finish({"ok": False, "error": "OCR match index out of range.", "matches": enriched}, 1)
+            cx, cy = enriched[args.index]["screen_center"]
             click_cmd = ["--headed", "mouse-click", "--xy", f"{cx},{cy}"]
             if args.double_click:
                 click_cmd += ["--count", "2"]
@@ -2889,6 +3376,7 @@ def cmd_ocr_find(args):
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
             "capture_engine": capture_engine,
             "lang": used_lang,
+            "ocr_scale": ocr_scales.get(used_lang, 1),
             "query": args.query,
             "match_count": len(enriched),
             "matches": enriched,
@@ -2903,39 +3391,176 @@ def cmd_ocr_find(args):
         return _finish(out, 0 if out["ok"] else 1)
     finally:
         for p_clean in temp_files:
-            if p_clean and p_clean.exists():
-                try:
-                    p_clean.unlink()
-                except Exception:
-                    pass
+            _finalize_temp_image(p_clean)
 
 
 # ---------------------------------------------------------------------------
 # Subcommand 3: smart-input (UIA set-value first -> Lossless Clipboard Paste)
 # ---------------------------------------------------------------------------
+class _GuiThreadInfo(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD),
+        ("active", wintypes.HWND), ("focus", wintypes.HWND),
+        ("capture", wintypes.HWND), ("menu_owner", wintypes.HWND),
+        ("move_size", wintypes.HWND), ("caret", wintypes.HWND), ("rect", wintypes.RECT),
+    ]
+
+
+def _input_focus():
+    """Identify a native focus change even when the foreground window stays the same."""
+    info = _GuiThreadInfo()
+    info.cbSize = ctypes.sizeof(info)
+    if user32.GetGUIThreadInfo(0, ctypes.byref(info)):
+        return info.active, info.focus
+    return user32.GetForegroundWindow(), None
+
+
+def _native_edit(hwnd):
+    import desktop_scope
+    return desktop_scope._hwnd_class(hwnd).lower() in ("edit", "richedit", "richedit20a", "richedit20w", "richedit50w")
+
+
+def _legacy_ref_focused(ref):
+    current = run_agent_desktop(["is", ref, "--property", "focused"])
+    return bool(current.get("ok") and (current.get("data") or {}).get("result") is True)
+
+
+@contextmanager
+def input_context(check, session_id, scope, on_sent=None):
+    """Carry the caller's deadline and key ownership into the in-process helper."""
+    previous = getattr(_INPROCESS_CTX, "input_context", None)
+    current = {"check": check, "owner": {"session_id": session_id, "scope": scope}, "on_sent": on_sent}
+    _INPROCESS_CTX.input_context = current
+    try:
+        yield current
+    finally:
+        _INPROCESS_CTX.input_context = previous
+
+
+def _input_owner():
+    context = getattr(_INPROCESS_CTX, "input_context", None)
+    return context["owner"] if context else {}
+
+
+def press_checked(combo, verify):
+    import gui_overlay
+    import win32_input
+
+    def target():
+        # Let press_key report a failed release even if the target changed
+        # mid-chord. Explicit stops and script deadlines always propagate.
+        try:
+            verify()
+        except (gui_overlay.UserCancelledError, gui_overlay.DesktopBusyError):
+            raise
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
+            return False
+        return True
+
+    return win32_input.press_key(combo, verify_target=target, **_input_owner())
+
+
+def type_checked(text, delay, check, verify, result, *, before_send=None):
+    """Count only completed batches. A partial SendInput failure may have sent more."""
+    import gui_overlay
+    import win32_input
+
+    context = getattr(_INPROCESS_CTX, "input_context", None)
+    progress = context.get("on_sent") if context else None
+
+    def advance(count):
+        result["issued_count"] = start + count
+        if progress:
+            progress(result["issued_count"])
+
+    result["issued_count"] = 0
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    for part in re.findall(r"[^\n\t]+|[\n\t]", normalized):
+        verify()
+        start = result["issued_count"]
+        result["input_started"] = True
+        typed = win32_input.type_unicode(part, delay_ms=delay, cancel_check=check,
+                                         before_send=before_send or verify, on_sent=advance,
+                                         **_input_owner())
+        if not typed.get("ok"):
+            result["type_result"] = typed
+            raise RuntimeError("Unicode input incomplete.")
+        if result["issued_count"] != start + len(part):
+            advance(len(part))
+        # Tab and Enter may move focus. Do not batch them with the following field.
+        if part in ("\n", "\t"):
+            gui_overlay.interruptible_sleep(.06)
+    result["type_result"] = {**typed, "length": result["issued_count"]}
+
+
 def cmd_smart_input(args):
+    import gui_overlay
+    try:
+        gui_overlay.check_cancelled()
+        return _smart_input(args, gui_overlay)
+    except gui_overlay.UserCancelledError as exc:
+        return _finish(dict(exc.payload), 1)
+
+
+def _smart_input(args, gui_overlay):
     t0 = time.perf_counter()
     if args.text_file:
-        text = Path(args.text_file).read_text(encoding="utf-8")
+        text = Path(args.text_file).read_bytes().decode("utf-8")
     elif args.text is not None:
         text = args.text
     else:
         return _finish({"ok": False, "error": "Provide --text or --text-file"}, 1)
 
-    def press(combo):
-        cmd = ["--headed", "press"]
-        if args.window_id:
-            expected = int(args.window_id.removeprefix("w-"))
-            if user32.GetForegroundWindow() != expected:
-                return {"ok": False, "error": "The selected window is no longer foreground."}
-            cmd += ["--window-id", args.window_id]
-        return run_agent_desktop([*cmd, combo])
+    context = getattr(_INPROCESS_CTX, "input_context", None)
+    check = context["check"] if context else gui_overlay.check_cancelled
+    locked_focus = context.get("focus") if context else None
+
+    def focus_valid():
+        if args.window_id and user32.GetForegroundWindow() != int(args.window_id.removeprefix("w-")):
+            return False
+        return locked_focus is None or (all(locked_focus) and locked_focus == _input_focus())
+
+    def ready():
+        check()
+        if args.ref and not _legacy_ref_focused(args.ref):
+            return False
+        check()
+        return focus_valid()
+
+    def verify():
+        if not ready():
+            raise ValueError("The input target lost focus.")
+
+    def press(combo, check_clipboard=None):
+        def before_key():
+            verify()
+            if check_clipboard is not None:
+                check_clipboard()
+        return press_checked(combo, before_key)
+
+    def select_all(check_clipboard=None):
+        select = press("ctrl+a", check_clipboard)
+        if not select.get("ok"):
+            if select.get("do_not_retry"):
+                result.update(do_not_retry=True, error_code=select.get("error_code", "ACTION_UNCERTAIN"))
+            raise RuntimeError("Could not select the input.")
+        return select
 
     uia_attempt = None
     mode = str(getattr(args, "mode", "auto") or "auto").strip().lower()
     is_focused_mode = bool(getattr(args, "focused", False))
+    if mode == "uia" and (not args.ref or args.xy or is_focused_mode or args.force_paste):
+        return _finish({"ok": False, "error": "mode='uia' requires a ref without a paste or point target.",
+                        "clipboard_touched": False}, 1)
 
-    # Path 0: Direct Win32 KEYEVENTF_UNICODE typing (zero clipboard touch; works in password boxes / RDP / terminals)
+    if not text or len(text) > 16000 or "\x00" in text:
+        return _finish({"ok": False, "error": "Provide 1–16000 Unicode characters without a null character."}, 1)
+    if is_focused_mode and locked_focus is None and focus_valid():
+        locked_focus = _input_focus()
+    if context and (is_focused_mode or mode in ("paste", "unicode_type")) and not focus_valid():
+        return _finish({"ok": False, "error": "Input target changed.", "clipboard_touched": False}, 1)
+
+    # Path 0: Direct Win32 KEYEVENTF_UNICODE typing without the clipboard.
     if mode == "unicode_type":
         if not args.ref and not args.xy and not is_focused_mode:
             return _finish({"ok": False, "error": "Provide --ref, --xy, or --focused for mode='unicode_type'."}, 1)
@@ -2960,61 +3585,104 @@ def cmd_smart_input(args):
             except ValueError:
                 pass
 
-        focus_win_res = None
-        focus_res = None
-        clear_res = None
-        if args.window_id and (not top_hwnd or user32.GetForegroundWindow() != top_hwnd):
-            focus_win_res = run_agent_desktop(["--headed", "focus-window", "--window-id", args.window_id])
+        result = {"ok": False, "method": "win32_unicode_type", "clipboard_touched": False}
+        if args.window_id and not focus_valid():
+            if context:
+                return _finish({**result, "error": "Input target changed."}, 1)
+            check()
+            result["focus_window_result"] = run_agent_desktop(["--headed", "focus-window", "--window-id", args.window_id])
             time.sleep(0.06)
+            if not focus_valid():
+                return _finish({**result, "error": "Could not focus the requested window."}, 1)
 
-        if args.ref:
-            focus_res = run_agent_desktop(["--headed", "focus", args.ref])
-            if not focus_res.get("ok") and target_xy:
-                focus_res = win32_input.mouse_click(target_xy[0], target_xy[1])
-        elif target_xy and not is_focused_mode:
-            focus_res = win32_input.mouse_click(target_xy[0], target_xy[1])
-
+        check()
+        focus_res = run_agent_desktop(["--headed", "focus", args.ref]) if args.ref else None
+        if target_xy and not (focus_res and focus_res.get("ok")):
+            check()
+            if top_hwnd:
+                at = user32.WindowFromPoint(wintypes.POINT(*target_xy))
+                if not at or (user32.GetAncestor(at, 2) or at) != top_hwnd:
+                    return _finish({**result, "error": "The point left the requested window."}, 1)
+            focus_res = win32_input.mouse_click(*target_xy)
+        result["focus_result"] = focus_res
+        locked_focus = locked_focus or _input_focus()
         time.sleep(0.05)
-        if args.clear:
-            r_sel = win32_input.press_key("ctrl+a")
-            time.sleep(0.04)
-            r_del = win32_input.press_key("backspace")
-            clear_res = {"select_all": r_sel, "backspace": r_del}
-            time.sleep(0.04)
+        if (focus_res is not None and not focus_res.get("ok")) or not ready():
+            return _finish({**result, "error": "Cannot confirm the input target."}, 1)
 
-        char_delay = int(getattr(args, "char_delay_ms", 0) or 0)
-        cancel_cb = None
+        def check_target():
+            check()
+            if not focus_valid():
+                raise ValueError("The input target lost focus.")
+
+        clear_started = False
         try:
-            import gui_overlay as _go
-            cancel_cb = _go.check_cancelled
-        except Exception:
-            cancel_cb = None
-        type_res = win32_input.type_unicode(
-            text, delay_ms=char_delay, press_enter=bool(args.enter), cancel_check=cancel_cb
-        )
-        return _finish(
-            {
-                "ok": bool(type_res.get("ok")),
-                "method": "win32_unicode_type",
-                "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
-                "clipboard_touched": False,
-                "focus_window_result": focus_win_res,
-                "focus_result": focus_res,
-                "clear_result": clear_res,
-                "type_result": type_res,
-            },
-            0 if type_res.get("ok") else 1,
-        )
+            if args.clear:
+                check_target()
+                select = select_all()
+                time.sleep(0.04)
+                if not ready():
+                    raise ValueError("Cannot confirm the input target.")
+                clear_started = bool(select.get("ok"))
+                delete = press("backspace") if clear_started else {"ok": False}
+                result["clear_result"] = {"select_all": select, "backspace": delete}
+                if not delete.get("ok"):
+                    raise RuntimeError("Could not clear the input.")
+                time.sleep(0.04)
+            delay = int(getattr(args, "char_delay_ms", 0) or 0)
+            # A native Edit has one field per HWND. Keep the expensive provider
+            # probe at segment boundaries, and use the pinned child for bursts.
+            # Virtual fields sharing one HWND still need a probe before every send.
+            before_send = None
+            if args.ref and locked_focus[1] != locked_focus[0] and _native_edit(locked_focus[1]):
+                before_send = check_target
+            type_checked(text, delay, check_target, verify, result, before_send=before_send)
+            if args.enter:
+                gui_overlay.interruptible_sleep(.05)
+                if not ready():
+                    raise ValueError("Cannot confirm the input target.")
+                result["enter_result"] = press("return")
+                if not result["enter_result"].get("ok"):
+                    raise RuntimeError("Enter was not confirmed.")
+            result["ok"] = True
+        except gui_overlay.UserCancelledError as exc:
+            result.update(exc.payload)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            result["error"] = str(exc)
+        if not result["ok"] and (result.get("input_started") or clear_started):
+            result.update(do_not_retry=True, partial_input_possible=True)
+            result.setdefault("issued_count", 0)
+        result["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+        return _finish(result, 0 if result["ok"] else 1)
 
     # Path 1: Semantic headless UIA set-value (no cursor, no focus steal, no clipboard!)
     if args.ref and not args.force_paste and mode in ("auto", "uia"):
-        uia_attempt = run_agent_desktop(["set-value", args.ref, text])
+        try:
+            check()
+            uia_attempt = run_agent_desktop(["set-value", args.ref, text])
+        except (OSError, subprocess.SubprocessError) as exc:
+            uia_attempt = {"ok": False, "error": {"code": "ACTION_UNCERTAIN", "message": type(exc).__name__}}
         if uia_attempt.get("ok"):
             enter_res = None
             if args.enter:
                 if args.headed_fallback:
-                    run_agent_desktop(["--headed", "focus", args.ref])
-                    enter_res = press("return")
+                    try:
+                        check()
+                        focus = run_agent_desktop(["--headed", "focus", args.ref])
+                        locked_focus = _input_focus()
+                        enter_res = press("return") if focus.get("ok") else focus
+                    except gui_overlay.UserCancelledError as exc:
+                        return _finish({**exc.payload, "value_written": True, "do_not_retry": True,
+                                        "clipboard_touched": False}, 1)
+                    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                        enter_res = {"ok": False, "error": type(exc).__name__}
+                    if not enter_res.get("ok"):
+                        return _finish({
+                            "ok": False, "method": "uia_set_value", "value_written": True,
+                            "clipboard_touched": False, "do_not_retry": True,
+                            "error": "Value was set, but focus or Enter could not be confirmed.",
+                            "enter_result": enter_res,
+                        }, 1)
                 else:
                     enter_res = {"skipped": True, "reason": "Pass --headed-fallback to send Enter key"}
             return _finish(
@@ -3028,195 +3696,162 @@ def cmd_smart_input(args):
                 },
                 0,
             )
-        if mode == "uia" or not args.headed_fallback:
-            return _finish(
-                {
-                    "ok": False,
-                    "method": "uia_set_value_failed",
-                    "hint": "Re-run with --headed-fallback (mode='auto'/'paste') or mode='unicode_type'.",
-                    "uia_result": uia_attempt,
-                },
-                1,
-            )
+        detail = uia_attempt.get("error")
+        code = detail.get("code") if isinstance(detail, dict) else None
+        unsupported = code in ("UNSUPPORTED_PATTERN", "PATTERN_NOT_SUPPORTED", "NOT_SUPPORTED", "UNSUPPORTED")
+        if mode == "uia" or not args.headed_fallback or not unsupported:
+            failure = {"ok": False, "method": "uia_set_value_failed", "clipboard_touched": False,
+                       "uia_result": uia_attempt}
+            if unsupported:
+                failure["hint"] = "Use mode='paste' or mode='unicode_type' for a verified editable target."
+            elif code not in ("REF_NOT_FOUND", "STALE_REF", "WINDOW_NOT_FOUND", "INVALID_PARAMS",
+                              "NOT_EDITABLE", "ACCESS_DENIED"):
+                failure.update(error_code="ACTION_UNCERTAIN", do_not_retry=True,
+                               value_written=None, partial_input_possible=True)
+            return _finish(failure, 1)
 
     # Path 2: Lossless Clipboard Backup -> Focus/Click (or keep current focus) -> Ctrl+V (or WM_PASTE fallback) -> Restore Clipboard
     if not args.ref and not args.xy and not is_focused_mode:
         return _finish({"ok": False, "error": "Provide --ref, --xy, or --focused"}, 1)
 
-    # Helper for headless Win32 WM_PASTE fallback when foreground focus is unavailable
-    WM_PASTE = 0x0302
-    EM_SETSEL = 0x00B1
+    # A confirmed inability to focus can use window messages only on the
+    # exact native edit seen before the click. Never substitute a new child.
+    def try_win32_wm_paste(target, pid, clear_first):
+        import desktop_scope
 
-    def try_win32_wm_paste(screen_x: int, screen_y: int, clear_first: bool, top_hwnd: int | None) -> dict:
-        target_hwnd = None
-        if top_hwnd:
-            pt = wintypes.POINT(screen_x, screen_y)
-            user32.ScreenToClient(wintypes.HWND(top_hwnd), ctypes.byref(pt))
-            child = user32.RealChildWindowFromPoint(wintypes.HWND(top_hwnd), pt)
-            if child and child != top_hwnd:
-                target_hwnd = child
-        if not target_hwnd:
-            pt = wintypes.POINT(screen_x, screen_y)
-            target_hwnd = user32.WindowFromPoint(pt)
-        if not target_hwnd:
-            return {"ok": False, "reason": "No Win32 child HWND found at target point"}
-        if top_hwnd and (user32.GetAncestor(target_hwnd, 2) or target_hwnd) != top_hwnd:
-            return {"ok": False, "reason": "The paste target is outside the selected window"}
+        def deliver(what, end=0):
+            check()
+            if (not focus_valid() or not target or not pid or target == top_hwnd
+                    or user32.WindowFromPoint(wintypes.POINT(*target_xy)) != target
+                    or user32.GetAncestor(target, 2) != top_hwnd
+                    or desktop_scope.window_pid(target) != pid
+                    or desktop_scope.window_pid(top_hwnd) != pid
+                    or not desktop_scope.is_window_enabled(target)
+                    or not _native_edit(target)
+                    or desktop_scope._get_window_long(target, -16) & (0x20 | 0x800)):  # password / read-only
+                raise ValueError("The original edit control is no longer available.")
+            verify_owner()
+            check()
+            out = ctypes.c_size_t()
+            if not desktop_scope.send_message_timeout(target, what, 0, end, 2, 1000, ctypes.byref(out)):
+                raise RuntimeError("The edit control did not confirm delivery.")
+
         if clear_first:
-            user32.SendMessageW(wintypes.HWND(target_hwnd), EM_SETSEL, 0, -1)
-        user32.SendMessageW(wintypes.HWND(target_hwnd), WM_PASTE, 0, 0)
-        return {"ok": True, "mechanism": "win32_wm_paste", "hwnd": int(target_hwnd)}
+            deliver(0x00B1, -1)  # EM_SETSEL
+        deliver(0x0302)  # WM_PASTE
+        return {"ok": True, "mechanism": "win32_wm_paste", "hwnd": int(target)}
 
-    skip_backup = bool(getattr(args, "no_clipboard_backup", False))
-    backup: dict[int, bytes] = {}
-    backup_sequence = 0
-    if not skip_backup:
-        try:
-            backup, backup_sequence = clipboard_backup()
-        except (OSError, RuntimeError) as exc:
-            return _finish({"ok": False, "error": str(exc), "clipboard_touched": False}, 1)
-    had_backup = bool(backup)
-    backup_formats = list(backup.keys())
-    focus_win_res = None
-    focus_res = None
-    clear_res = None
-    paste_res = None
-    enter_res = None
-    wm_paste_res = None
-    verified_after = None
-    actual_after = None
-    restored = False
-    temporary_written = False
+    restore = not bool(getattr(args, "no_clipboard_backup", False))
     target_xy = None
-
-    # Resolve target center coordinates from --xy or --ref bounds
     if args.xy:
-        tx, ty = [int(round(float(v))) for v in args.xy.split(",")]
-        target_xy = (tx, ty)
+        target_xy = tuple(int(round(float(v))) for v in args.xy.split(","))
     elif args.ref:
         b_res = run_agent_desktop(["get", args.ref, "--property", "bounds"])
-        b = b_res.get("data", {}).get("value") if b_res.get("ok") else None
-        if isinstance(b, dict) and b.get("width", 0) > 0:
-            target_xy = (int(round(b["x"] + b["width"] / 2)), int(round(b["y"] + b["height"] / 2)))
+        bounds = b_res.get("data", {}).get("value") if b_res.get("ok") else None
+        if isinstance(bounds, dict) and bounds.get("width", 0) > 0 and bounds.get("height", 0) > 0:
+            target_xy = tuple(int(round(bounds[k] + bounds[dim] / 2)) for k, dim in (("x", "width"), ("y", "height")))
 
-    top_hwnd = None
-    if args.window_id and args.window_id.startswith("w-"):
-        try:
-            top_hwnd = int(args.window_id.split("-", 1)[1])
-        except ValueError:
-            pass
-
-    def click_at_target():
-        x, y = target_xy
+    top_hwnd = int(args.window_id.removeprefix("w-")) if args.window_id else None
+    method = "clipboard_paste_focused" if is_focused_mode else "clipboard_paste"
+    result = {"ok": False, "method": method, "clipboard_touched": False, "uia_attempt": uia_attempt,
+              "clear_result": None, "paste_result": None, "wm_paste_result": None, "enter_result": None,
+              "verified_after_paste": None, "actual_after_paste": None}
+    at = target_pid = None
+    if top_hwnd and not focus_valid():
+        if context:
+            return _finish({**result, "error": "Input target changed."}, 1)
+        check()
+        result["focus_window_result"] = run_agent_desktop(["--headed", "focus-window", "--window-id", args.window_id])
+    check()
+    focus_res = run_agent_desktop(["--headed", "focus", args.ref]) if args.ref else None
+    if target_xy and not (focus_res and focus_res.get("ok")):
+        check()
         if top_hwnd:
-            handle = user32.WindowFromPoint(wintypes.POINT(x, y))
-            if not handle or (user32.GetAncestor(handle, 2) or handle) != top_hwnd:
-                return {"ok": False, "error": "The point is no longer in the selected window."}
-        return run_agent_desktop(["--headed", "mouse-click", f"--xy={x},{y}"])
+            at = user32.WindowFromPoint(wintypes.POINT(*target_xy))
+            if not at or (user32.GetAncestor(at, 2) or at) != top_hwnd:
+                return _finish({**result, "error": "The point left the requested window."}, 1)
+            import desktop_scope
+            target_pid = desktop_scope.window_pid(at)
+        focus_res = run_agent_desktop(["--headed", "mouse-click", "--xy=%d,%d" % target_xy])
+    result["focus_result"] = focus_res
+    locked_focus = locked_focus or _input_focus()
+    time.sleep(.06)
+    check()
+    focused = (is_focused_mode or bool(focus_res and focus_res.get("ok"))) and ready()
+    if not focused:
+        detail = (focus_res or {}).get("error")
+        code = (focus_res or {}).get("error_code") or (detail.get("code") if isinstance(detail, dict) else None)
+        fallback = (top_hwnd and at and target_pid and args.xy and not args.enter and not args.ref
+                    and focus_res and focus_res.get("ok") is False
+                    and not any(focus_res.get(k) for k in ("do_not_retry", "paused", "user_interrupted"))
+                    and code in ("NOT_FOCUSABLE", "FOCUS_FAILED", "NOT_SUPPORTED", "UNSUPPORTED_PATTERN")
+                    and focus_valid())
+        if not fallback:
+            if focus_res and (args.xy or focus_res.get("do_not_retry")):
+                result.update(do_not_retry=True, error_code=code or "ACTION_UNCERTAIN")
+            return _finish({**result, "error": "Cannot confirm the input target."}, 1)
 
-    clipboard_owner = _clipboard_owner_window()
+    buffer = None
+    issued = False
     try:
-        # Step 1: Optionally activate target window first (skip if already foreground to preserve inner caret)
-        if args.window_id and (not top_hwnd or user32.GetForegroundWindow() != top_hwnd):
-            focus_win_res = run_agent_desktop(["--headed", "focus-window", "--window-id", args.window_id])
+        with paste_text(text, restore) as buffer:
+            result["clipboard_touched"] = True
+            time.sleep(.03)
 
-        # Step 2: Focus or click target control (skipped in --focused mode to preserve active caret)
-        focus_ok = False
-        if is_focused_mode and not args.ref and not target_xy:
-            focus_ok = True
-        elif args.ref:
-            focus_res = run_agent_desktop(["--headed", "focus", args.ref])
-            focus_ok = bool(focus_res.get("ok"))
-            if not focus_ok and target_xy:
-                focus_res = click_at_target()
-                focus_ok = bool(focus_res.get("ok"))
-        elif target_xy:
-            focus_res = click_at_target()
-            focus_ok = bool(focus_res.get("ok"))
+            def verify_owner():
+                if user32.GetClipboardOwner() != buffer.owner:
+                    raise RuntimeError("The clipboard changed before paste.")
 
-        time.sleep(0.06)
-
-        # Step 3: Put exact UTF-16 Unicode text onto clipboard
-        if skip_backup:
-            clipboard_write_text(text)
-        else:
-            clipboard_set_text(text, backup, backup_sequence, clipboard_owner)
-        temporary_written = True
-        time.sleep(0.03)
-
-        # Step 4: Try standard physical Ctrl+V if foreground focus succeeded (works on Electron/WeChat/Chrome/Qt/all apps)
-        if (focus_ok or not target_xy) and (not top_hwnd or user32.GetForegroundWindow() == top_hwnd):
-            if args.clear:
-                r_sel = press("ctrl+a")
-                time.sleep(0.04)
-                r_del = press("backspace") if r_sel.get("ok") else {"ok": False}
-                clear_res = {"select_all": r_sel, "backspace": r_del}
-                time.sleep(0.04)
-            if not args.clear or (r_sel.get("ok") and r_del.get("ok")):
-                paste_res = press("ctrl+v")
-            time.sleep(max(0.05, args.paste_delay_ms / 1000.0))
-        elif target_xy:
-            # A Win32 fallback remains scoped to the same window handle.
-            wm_paste_res = try_win32_wm_paste(target_xy[0], target_xy[1], args.clear, top_hwnd)
-            time.sleep(max(0.05, args.paste_delay_ms / 1000.0))
-
-        # Step 5: Verify readback if --ref is available
-        if args.ref:
-            v_res = run_agent_desktop(["get", args.ref, "--property", "value"])
-            if v_res.get("ok"):
-                actual_after = v_res.get("data", {}).get("value")
-                verified_after = (actual_after == text) or (not args.clear and text in str(actual_after or ""))
-                # If physical Ctrl+V did not land and we haven't tried WM_PASTE yet, try WM_PASTE now!
-                if not verified_after and wm_paste_res is None and target_xy:
-                    wm_paste_res = try_win32_wm_paste(target_xy[0], target_xy[1], args.clear, top_hwnd)
-                    time.sleep(max(0.05, args.paste_delay_ms / 1000.0))
-                    v_res2 = run_agent_desktop(["get", args.ref, "--property", "value"])
-                    if v_res2.get("ok"):
-                        actual_after = v_res2.get("data", {}).get("value")
-                        verified_after = (actual_after == text) or (not args.clear and text in str(actual_after or ""))
-
-        if args.enter:
-            enter_res = press("return")
-    finally:
-        try:
-            if temporary_written and not skip_backup:
-                restored = clipboard_restore(backup, clipboard_owner)
-        finally:
-            user32.DestroyWindow(clipboard_owner)
-
-    if verified_after is not None:
-        ok = verified_after
-    else:
-        ok = bool((paste_res and paste_res.get("ok")) or (wm_paste_res and wm_paste_res.get("ok")))
-
-    if wm_paste_res and wm_paste_res.get("ok") and not (paste_res and paste_res.get("ok")):
-        method = "clipboard_wm_paste"
-    elif is_focused_mode and not args.ref and not target_xy:
-        method = "clipboard_paste_focused"
-    else:
-        method = "clipboard_paste"
-    return _finish(
-        {
-            "ok": ok,
-            "method": method,
-            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
-            "clipboard_touched": True,
-            "clipboard_had_backup": had_backup,
-            "clipboard_backup_formats": backup_formats,
-            "clipboard_restored": restored,
-            "clipboard_newer_copy_preserved": temporary_written and not restored,
-            "verified_after_paste": verified_after,
-            "actual_after_paste": actual_after,
-            "uia_attempt": uia_attempt,
-            "focus_window_result": focus_win_res,
-            "focus_result": focus_res,
-            "clear_result": clear_res,
-            "paste_result": paste_res,
-            "wm_paste_result": wm_paste_res,
-            "enter_result": enter_res,
-        },
-        0 if ok else 1,
-    )
+            verify_owner()
+            if focused:
+                if args.clear:
+                    select = select_all(verify_owner)
+                    time.sleep(.04)
+                    issued = bool(select.get("ok"))
+                    delete = press("backspace", verify_owner) if issued else {"ok": False}
+                    result["clear_result"] = {"select_all": select, "backspace": delete}
+                    if not delete.get("ok"):
+                        raise RuntimeError("Could not clear the input.")
+                    time.sleep(.04)
+                issued = True
+                sent = result["paste_result"] = press("ctrl+v", verify_owner)
+            else:
+                result["method"] = "clipboard_wm_paste"
+                issued = True
+                sent = result["wm_paste_result"] = try_win32_wm_paste(at, target_pid, args.clear)
+            if not sent.get("ok"):
+                raise RuntimeError("Paste was not confirmed.")
+            time.sleep(max(.05, args.paste_delay_ms / 1000.0))
+            if args.ref:
+                # A delayed read is not evidence that a second paste is safe.
+                readback = run_agent_desktop(["get", args.ref, "--property", "value"])
+                if readback.get("ok"):
+                    actual = result["actual_after_paste"] = readback.get("data", {}).get("value")
+                    verified = actual == text or (not args.clear and text in str(actual or ""))
+                    result["verified_after_paste"] = verified
+                    if not verified:
+                        raise RuntimeError("The target value does not match the pasted text.")
+                else:
+                    raise RuntimeError("Could not verify the pasted value.")
+            if args.enter:
+                result["enter_result"] = press("return")
+                if not result["enter_result"].get("ok"):
+                    raise RuntimeError("Enter was not confirmed.")
+            result["ok"] = True
+    except gui_overlay.UserCancelledError as exc:
+        result.update(exc.payload)
+        result["ok"] = False
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        result.update(ok=False, error=str(exc))
+    if not result["ok"] and issued:
+        result.update(do_not_retry=True, partial_input_possible=True,
+                      value_written=True if result["verified_after_paste"] else None)
+    if buffer:
+        result.update(clipboard_had_backup=bool(buffer.saved), clipboard_backup_formats=list(buffer.saved or {}),
+                      clipboard_restored=buffer.restored is True,
+                      clipboard_newer_copy_preserved=buffer.restored is False)
+    result["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+    return _finish(result, 0 if result["ok"] else 1)
 
 
 # ---------------------------------------------------------------------------
@@ -3265,11 +3900,7 @@ def cmd_screenshot(args):
         eff_region_str = f"{resolved_reg[0]},{resolved_reg[1]},{resolved_reg[2]},{resolved_reg[3]}"
         highlight_center = (cx, cy)
 
-    ts = int(time.time() * 1000)
-    tid = threading.get_ident()
-    raw_png = TEMP_DIR / f"shot_raw_{ts}_{tid}.png"
-    out_img = Path(args.out) if args.out else (TEMP_DIR / f"shot_{ts}.jpg")
-    out_img.parent.mkdir(parents=True, exist_ok=True)
+    raw_png = None
 
     im = None
     applied_region = None
@@ -3286,7 +3917,7 @@ def cmd_screenshot(args):
             scale_y = (img_h / wh) if wh > 0 else 1.0
             capture_engine = "win32_gdi"
         except ValueError as exc:
-            return _finish({"ok": False, "error": str(exc)}, 1)
+            return _capture_error(exc)
         except Exception:
             im = None
     elif win is not None:
@@ -3297,9 +3928,9 @@ def cmd_screenshot(args):
                 img_w, img_h = im.size
                 scale_x = (img_w / ww) if ww > 0 else 1.0
                 scale_y = (img_h / wh) if wh > 0 else 1.0
-                capture_engine = "win32_gdi_window"
+                capture_engine = im.info.get("capture_engine", "win32_gdi_window")
         except ValueError as exc:
-            return _finish({"ok": False, "error": str(exc)}, 1)
+            return _capture_error(exc)
         except Exception:
             im = None
 
@@ -3311,15 +3942,11 @@ def cmd_screenshot(args):
                 shot_cmd += ["--screen", str(args.screen_index)]
             else:
                 shot_cmd += ["--window-id", win["id"]]
+            raw_png = _temp_image("shot_raw", ".png")
             shot_cmd.append(str(raw_png))
-            shot_res = run_agent_desktop(shot_cmd)
-            if not shot_res.get("ok") or not raw_png.exists():
-                return _finish({"ok": False, "stage": "screenshot", "detail": shot_res}, 1)
-
-            with Image.open(raw_png) as opened:
-                im = opened.convert("RGB")
-            if win:
-                im, capture_engine, blank_client_warning = _recover_blank_window_capture(im, win)
+            im, capture_engine, blank_client_warning, error = _driver_capture(shot_cmd, raw_png, win)
+            if im is None:
+                return _finish({"ok": False, "stage": "screenshot", "detail": error}, 1)
             img_w, img_h = im.size
             cap_sb = im.info.get("screen_bounds") if capture_engine != "agent_desktop" else None
             if isinstance(cap_sb, list) and len(cap_sb) == 4:
@@ -3333,47 +3960,30 @@ def cmd_screenshot(args):
             scale_y = (img_h / wh) if wh > 0 else 1.0
 
             if eff_region_str:
-                rx, ry, rw, rh = [float(v) for v in eff_region_str.split(",")]
-                if rw <= 0 or rh <= 0:
-                    return _finish({"ok": False, "error": "Region width and height must be positive."}, 1)
-                cx1 = max(0, min(img_w - 1, int(round((rx - wx) * scale_x))))
-                cy1 = max(0, min(img_h - 1, int(round((ry - wy) * scale_y))))
-                cx2 = max(cx1 + 1, min(img_w, int(round((rx + rw - wx) * scale_x))))
-                cy2 = max(cy1 + 1, min(img_h, int(round((ry + rh - wy) * scale_y))))
-                im = im.crop((cx1, cy1, cx2, cy2))
-                wx = wx + cx1 / scale_x
-                wy = wy + cy1 / scale_y
-                ww = (cx2 - cx1) / scale_x
-                wh = (cy2 - cy1) / scale_y
+                try:
+                    im, wx, wy, ww, wh, applied_region = _crop_capture(im, (wx, wy, ww, wh), eff_region_str, win)
+                except _InvalidRegion as exc:
+                    return _capture_error(exc)
                 img_w, img_h = im.size
-                scale_x = (img_w / ww) if ww > 0 else 1.0
-                scale_y = (img_h / wh) if wh > 0 else 1.0
-                applied_region = [int(round(wx)), int(round(wy)), int(round(ww)), int(round(wh))]
+                scale_x, scale_y = img_w / ww, img_h / wh
 
         orig_size = [img_w, img_h]
         raw_zoom = getattr(args, "zoom", None)
         zoom = (2.0 if highlight_center is not None else 1.0) if raw_zoom is None else float(raw_zoom)
         zoom = max(1.0, min(4.0, zoom))
-        if zoom != 1.0:
-            im = im.resize((int(round(img_w * zoom)), int(round(img_h * zoom))), Image.Resampling.LANCZOS)
-            img_w, img_h = im.size
-            scale_x = (img_w / ww) if ww > 0 else 1.0
-            scale_y = (img_h / wh) if wh > 0 else 1.0
-
-        max_width = getattr(args, "max_width", None)
-        if max_width and max_width > 0 and img_w > max_width:
-            ratio = max_width / float(img_w)
-            im = im.resize((int(max_width), max(1, int(round(img_h * ratio)))), Image.Resampling.LANCZOS)
-            img_w, img_h = im.size
-            scale_x = (img_w / ww) if ww > 0 else 1.0
-            scale_y = (img_h / wh) if wh > 0 else 1.0
-
         raw_grid = getattr(args, "grid", None)
         use_grid = (highlight_center is not None) if raw_grid is None else bool(raw_grid)
+        grid_font = _load_font(11) if use_grid else None
+        detail = bool(raw_center or (raw_region and img_w <= 1024))
+        im = _resize_capture(im, zoom, getattr(args, "max_width", None), use_grid,
+                             grid_font, wy, wh, detail=detail)
+        img_w, img_h = im.size
+        scale_x = (img_w / ww) if ww > 0 else 1.0
+        scale_y = (img_h / wh) if wh > 0 else 1.0
         if use_grid:
             im, ruler_meta = _draw_external_ruler(
                 im,
-                _load_font(11),
+                grid_font,
                 wx,
                 wy,
                 scale_x,
@@ -3384,26 +3994,18 @@ def cmd_screenshot(args):
             img_w, img_h = im.size
 
         quality = max(40, min(95, int(getattr(args, "quality", 85) or 85)))
-        if out_img.suffix.lower() in (".jpg", ".jpeg"):
-            im.save(out_img, format="JPEG", quality=quality)
-        else:
-            im.save(out_img, format="PNG")
+        output_image = _save_capture(im, Path(args.out) if args.out else None, quality)
     finally:
-        if raw_png.exists():
-            try:
-                raw_png.unlink()
-            except Exception:
-                pass
+        _finalize_temp_image(raw_png)
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
     result = {
         "ok": True,
         "elapsed_ms": elapsed_ms,
         "capture_engine": capture_engine,
-        "image_path": str(out_img),
+        **output_image,
         "original_size": orig_size,
         "image_size": [img_w, img_h],
-        "image_kb": round(out_img.stat().st_size / 1024, 1),
         "screen_bounds": [int(round(wx)), int(round(wy)), int(round(ww)), int(round(wh))],
         "region": applied_region,
         "zoom": zoom,
@@ -3430,6 +4032,21 @@ def cmd_screenshot(args):
 # ---------------------------------------------------------------------------
 # UIA Read-Only Document/Window Text Extraction & Multi-Page Overlap Stitcher
 # ---------------------------------------------------------------------------
+def uia_document_ready(hwnd: int, timeout_ms: int = 400) -> bool:
+    """Check a cached visible document without enumerating text or reading the clipboard."""
+    worker = _get_ps_worker()
+    if worker is None:
+        return False
+    result = worker.call("uia_ready", {"hwnd": int(hwnd), "timeout_ms": min(400, max(1, timeout_ms))},
+                         timeout=2.0)
+    return bool(result and result.get("ok") and result.get("ready"))
+
+
+def uia_budget_exhausted(result: dict) -> bool:
+    error = str(result.get("error") or "").casefold()
+    return bool(result.get("budget_hit") or result.get("timed_out") or "timed out" in error or "timeout" in error)
+
+
 def run_win_uia_text(
     hwnd: int,
     max_chars: int = 30000,
@@ -3452,7 +4069,7 @@ def run_win_uia_text(
             },
             timeout=max(12.0, timeout_ms / 1000.0 + 6.0),
         )
-        if isinstance(w_res, dict) and w_res.get("ok"):
+        if isinstance(w_res, dict) and (w_res.get("ok") or uia_budget_exhausted(w_res)):
             return w_res
     if not WIN_UIA_TEXT_PS1.is_file():
         return {"ok": False, "error": f"win_uia_text.ps1 not found at {WIN_UIA_TEXT_PS1}"}
@@ -3501,72 +4118,116 @@ def _norm_line(line: str) -> str:
     return re.sub(r"\s+", " ", line).strip()
 
 
-def stitch_text_pages(pages: list[str]) -> tuple[str, int]:
-    """
-    Merge consecutive viewport text extracts with line-level overlap deduplication.
-    Returns (merged_text, newly_added_lines_on_last_page).
-    """
-    acc_lines: list[str] = []
-    acc_norm: list[str] = []
-    last_added = 0
+def _viewport_lines(page: str, *, ocr: bool) -> tuple[list[str], list[str]]:
+    if not ocr:
+        # Tabs, empty cells, line breaks and indentation carry information in
+        # TextPattern documents, source code and pasted spreadsheets.
+        lines = page.splitlines() if page and page.strip() else []
+        return lines, lines
+    raw = [line.rstrip() for line in (page or "").splitlines() if line.strip()]
+    return raw, [_norm_line(line) for line in raw]
 
-    for page in pages:
-        raw_lines = [ln.rstrip() for ln in (page or "").splitlines()]
-        cur_lines = [ln for ln in raw_lines if ln.strip()]
-        cur_norm = [_norm_line(ln) for ln in cur_lines]
-        if not cur_lines:
-            last_added = 0
+
+def _ocr_line_variant(x: str, y: str) -> bool:
+    # At most one substitution, insertion or deletion. Do not treat changed
+    # identifiers or numerical values as equivalent.
+    if (min(len(x), len(y)) < 4 or max(len(x), len(y)) > 192 or abs(len(x) - len(y)) > 1
+            or (any(c.isdigit() for c in x) and any(c.isdigit() for c in y))):
+        return False
+    if len(x) == len(y):
+        return sum(a != b for a, b in zip(x, y)) == 1
+    if len(y) > len(x):
+        x, y = y, x
+    i = next((j for j, (a, b) in enumerate(zip(x, y)) if a != b), len(y))
+    return x[i + 1:] == y[i:]
+
+
+def _tail_overlap(left: list[str], right: list[str], *, ocr: bool = False) -> int:
+    """KMP over a bounded tail. Also recognize a repeated viewport within that tail."""
+    if not right or not left:
+        return 0
+    prefix = [0] * len(right)
+    length = 0
+    for i in range(1, len(right)):
+        while length and right[i] != right[length]:
+            length = prefix[length - 1]
+        if right[i] == right[length]:
+            length += 1
+        prefix[i] = length
+    length = 0
+    for line in left[-max(80, 2 * len(right)):]:
+        while length and line != right[length]:
+            length = prefix[length - 1]
+        if line == right[length]:
+            length += 1
+            if length == len(right):
+                return length
+    if length or not ocr:
+        return length
+    # OCR can corrupt a line inside an otherwise exact overlap. Bound both
+    # windows and comparison sizes, require an exact anchor and >=75% exact
+    # lines, and avoid collapsing real numeric changes such as train numbers.
+    for count in range(min(len(left), len(right), 25), 3, -1):
+        if left[-count] != right[0]:
             continue
-        if not acc_lines:
-            acc_lines.extend(cur_lines)
-            acc_norm.extend(cur_norm)
-            last_added = len(cur_lines)
+        changed = [(x, y) for x, y in zip(left[-count:], right) if x != y]
+        if len(changed) * 4 > count:
             continue
+        if all(_ocr_line_variant(x, y) for x, y in changed):
+            return count
+    return 0
 
-        # Check if the whole page already appears in the recent tail
-        tail_window = acc_norm[-max(len(cur_norm) + 20, 80):]
-        if len(cur_norm) <= len(tail_window):
-            # Exact contiguous subsequence check
-            found_sub = False
-            span = len(cur_norm)
-            for i in range(len(tail_window) - span + 1):
-                if tail_window[i : i + span] == cur_norm:
-                    found_sub = True
-                    break
-            if found_sub:
-                last_added = 0
-                continue
 
-        # Find longest suffix of acc_norm matching a prefix of cur_norm
-        max_k = min(len(acc_norm), len(cur_norm), 60)
-        overlap = 0
-        for k in range(max_k, 0, -1):
-            if acc_norm[-k:] == cur_norm[:k]:
-                overlap = k
-                break
+def repeated_text_view(previous: str, current: str, *, ocr: bool = False) -> bool:
+    """A stop check for adjacent screenfuls, independent of all preceding pages."""
+    _, lines = _viewport_lines(current, ocr=ocr)
+    if not lines:
+        return True
+    _, last = _viewport_lines(previous, ocr=ocr)
+    return _tail_overlap(last, lines) == len(lines)
 
-        # Fallback: fuzzy single-line anchor at start of cur_norm if OCR had minor jitter
-        if overlap == 0 and len(cur_norm) >= 2:
-            tail_tail = acc_norm[-25:]
-            for idx_tail in range(len(tail_tail) - 1, -1, -1):
-                if tail_tail[idx_tail] == cur_norm[0]:
-                    # Check if following lines match at least 60%
-                    rem = len(tail_tail) - idx_tail
-                    if rem <= len(cur_norm):
-                        matches = sum(
-                            1 for a, b in zip(tail_tail[idx_tail:], cur_norm[:rem])
-                            if a == b or SequenceMatcher(None, a, b).ratio() >= 0.85
-                        )
-                        if matches / rem >= 0.7:
-                            overlap = rem
-                            break
 
-        new_lines = cur_lines[overlap:]
-        acc_lines.extend(new_lines)
-        acc_norm.extend(cur_norm[overlap:])
-        last_added = len(new_lines)
+def stitch_text_pages(pages: list[str], *, ocr: bool = True) -> tuple[str, int]:
+    """Keep fixed headers/footers once, then merge line anchors in linear total input size.
 
-    return "\n".join(acc_lines), last_added
+    Set ocr=False for exact UIA text. Preserve indentation and repeated rows. Return
+    (merged text, number of new content lines contributed by the last viewport).
+    """
+    views = [_viewport_lines(page, ocr=ocr) for page in pages]
+    nonempty = [normalized for _, normalized in views if normalized]
+    if not nonempty:
+        return "", 0
+    if len(nonempty) == 1:
+        raw = next(lines for lines, _ in views if lines)
+        return "\n".join(raw), len(views[-1][0])
+
+    first = nonempty[0]
+    shortest = min(map(len, nonempty))
+    top = bottom = 0
+    while top < shortest and all(v[top] == first[top] for v in nonempty[1:]):
+        top += 1
+    while bottom < shortest - top and all(v[-1-bottom] == first[-1-bottom] for v in nonempty[1:]):
+        bottom += 1
+    template = next(lines for lines, _ in views if lines)
+    raw_out = template[:top]
+    content: list[str] = []
+    seen_pages: set[tuple[str, ...]] = set()
+    added = 0
+    for raw, normalized in views:
+        body = normalized[top:len(raw) - bottom]
+        key = tuple(body)
+        added = 0
+        if not body or key in seen_pages:
+            continue
+        seen_pages.add(key)
+        overlap = _tail_overlap(content, body, ocr=ocr)
+        raw_out.extend(raw[top + overlap:len(raw) - bottom])
+        content.extend(body[overlap:])
+        added = len(body) - overlap
+    if bottom:
+        raw_out.extend(template[-bottom:])
+    return "\n".join(raw_out), added
+
 
 
 # ---------------------------------------------------------------------------

@@ -1,5 +1,164 @@
 // Windows GUI MCP Optional Chrome/Edge Manifest V3 Browser Bridge (v2.6.4)
-// Loopback-only (127.0.0.1) long-poll client authenticated with local Bearer token.
+// Loopback WebSocket with an authenticated long-poll fallback.
+
+// Chrome requires a packaged file for document_start. This strict block runs only
+// the page observer in MAIN. The worker below stays in a separate, lazy function.
+"use strict";
+(() => {
+// Used both before buffering and again in the trusted worker. MAIN-world
+// objects and anything returned by a page must be treated as untrusted data.
+function sensitiveDiagnostic(value) {
+  return /pass|pw|token|secret|auth|api[-_ ]?key|cookie|credential|payload|body|bearer|basic\s|密码|口令|密钥|验证码/i.test(value);
+}
+
+function diagnosticsURL(raw) {
+  try {
+    if (typeof raw !== "string" || !raw || raw.length > 8192) return "";
+    const base = typeof document !== "undefined" ? document.baseURI : undefined;
+    const url = new URL(raw, base);
+    if (!/^https?:$/.test(url.protocol)) return "";
+    let path = url.pathname;
+    for (const segment of path.split("/")) {
+      let s = segment;
+      for (let i=0; i<2 && s.includes("%"); ++i) s = decodeURIComponent(s);
+      if (sensitiveDiagnostic(s) || /[%;=:@/\\?#]|[A-Za-z0-9._-]{32,}/i.test(s)) {
+        path = "/[redacted]";
+        break;
+      }
+    }
+    return (url.origin + path).slice(0, 240);
+  } catch { return ""; }
+}
+
+function diagnosticSummary(value) {
+  if (value instanceof Error) value = value.message;
+  if (typeof value !== "string") return "[non-text error]";
+  if (value.length > 1000 || sensitiveDiagnostic(value) || /[{}\r\n]|^\s*\[.*\]\s*$/i.test(value)) {
+    return "[redacted]";
+  }
+  const clean = value.replace(/(?:https?:)?\/\/[^\s]+/gi, s => diagnosticsURL(s))
+    .replace(/[?#]\S*/g, "").replace(/\b[A-Za-z0-9_-]{32,}\b/g, "[redacted]");
+  if (/[=&@]|%[a-f0-9]{2}/i.test(clean)) return "[redacted]";
+  return clean.slice(0, 180);
+}
+
+function scrubDiagnostics(data, network, limit) {
+  if (!Array.isArray(data)) return [];
+  const rows = [];
+  for (const r of data.slice(-Math.max(1, Math.min(100, Number(limit) || 30)))) {
+    if (!r || typeof r !== "object") continue;
+    if (network && ["fetch","xhr"].includes(r.source)) {
+      const status = Number.isInteger(r.status) && r.status >= 0 && r.status <= 599 ? r.status : 0;
+      rows.push({source:r.source, level:"error", url:diagnosticsURL(r.url), status,
+        method:typeof r.method === "string" && /^(GET|HEAD|POST|PUT|DELETE|OPTIONS|PATCH|CONNECT|TRACE)$/.test(r.method) ? String(r.method) : "OTHER",
+        duration_ms:Number.isFinite(r.duration_ms) ? Math.max(0, Math.round(r.duration_ms)) : 0,
+        text:status ? "HTTP " + status : "Network error"});
+    } else if (!network && ["console","window","promise"].includes(r.source)) {
+      rows.push({source:r.source,level:r.level === "warn" ? "warn" : "error",text:diagnosticSummary(r.text)});
+    }
+  }
+  return rows;
+}
+
+if (typeof document !== "undefined") {
+  (function installPageDiagnostics() {
+    const key = Symbol.for("wgui.page.diagnostics.v1");
+    if (globalThis[key]) return;
+    const records = [];
+    const undo = [];
+    let active = true;
+    function add(entry) {
+      if (!active) return;
+      if (records.length >= 100) records.shift();
+      records.push(entry);
+    }
+    function log(source, level, first) {
+      try { add({source, level, text:diagnosticSummary(first)}); } catch {}
+    }
+    function patch(target, prop, factory) {
+      try {
+        const original = target[prop];
+        if (typeof original !== "function") return;
+        const wrapper = factory(original);
+        target[prop] = wrapper;
+        undo.push(() => { if (target[prop] === wrapper) target[prop] = original; });
+      } catch {}
+    }
+    function listen(type, handler) {
+      addEventListener(type, handler);
+      undo.push(() => removeEventListener(type, handler));
+    }
+    function metadata(kind, raw, method) {
+      const verb = typeof method === "string" && /^[a-z]{1,12}$/i.test(method) ? method.toUpperCase() : "GET";
+      return {source:kind, method:verb, url:diagnosticsURL(raw)};
+    }
+    function failed(info, start, status) {
+      try {
+        add({...info, status, duration_ms:Math.max(0, Math.round(performance.now()-start)),
+             level:"error", text:status ? "HTTP " + status : "Network error"});
+      } catch {}
+    }
+    Object.defineProperty(globalThis, key, {configurable:true, value:Object.freeze({
+      read() { return records.map(r => ({...r})); },
+      stop() {
+        active = false;
+        records.length = 0;
+        for (const restore of undo.splice(0)) { try { restore(); } catch {} }
+        delete globalThis[key];
+      },
+    })});
+    for (const level of ["warn", "error"]) {
+      patch(console, level, original => function (...args) {
+        log("console", level, args[0]);
+        return Reflect.apply(original, this, args);
+      });
+    }
+    listen("error", e => log("window", "error", e.message || "Script error"));
+    listen("unhandledrejection", e => log("promise", "error", e.reason));
+    patch(globalThis, "fetch", original => function (...args) {
+      const start = performance.now();
+      const promise = Reflect.apply(original, this, args);
+      let info;
+      try {
+        const input = args[0];
+        const raw = typeof input === "string" || input instanceof URL ? input : input?.url;
+        info = metadata("fetch", raw instanceof URL ? raw.href : raw, args[1]?.method || input?.method);
+      } catch { return promise; }
+      return promise.then(response => {
+        if (response.status >= 400) failed(info, start, response.status);
+        return response;
+      }, err => {
+        failed(info, start, 0);
+        throw err;
+      });
+    });
+    if (typeof XMLHttpRequest !== "undefined") {
+      const requests = new WeakMap();
+      patch(XMLHttpRequest.prototype, "open", original => function (...args) {
+        const result = Reflect.apply(original, this, args);
+        try { requests.set(this, metadata("xhr", args[1], args[0])); } catch {}
+        return result;
+      });
+      patch(XMLHttpRequest.prototype, "send", original => function (...args) {
+        const info = requests.get(this);
+        if (!info) return Reflect.apply(original, this, args);
+        const start = performance.now();
+        const done = () => {
+          if (this.status >= 400 || !this.status) failed(info, start, this.status || 0);
+        };
+        this.addEventListener("loadend", done, {once:true});
+        try { return Reflect.apply(original, this, args); }
+        catch (err) {
+          this.removeEventListener("loadend", done);
+          failed(info, start, 0);
+          throw err;
+        }
+      });
+    }
+  })();
+} else {
+  (function startWorker() {
+if (typeof importScripts === "function") importScripts("dom_core.js");
 
 const EXT_VERSION = "2.6.4";
 const DEFAULT_BASE_URL = "http://127.0.0.1:18765";
@@ -8,6 +167,7 @@ const KEEPALIVE_ALARM = "wgui-bridge-keepalive";
 let polling = false;
 let pollGeneration = 0;
 let pollAbortController = null;
+const replyControllers = new Set();
 let cachedClientId = "";
 let lastConnected = false;
 let lastError = "";
@@ -15,7 +175,8 @@ let lastError = "";
 function isAllowedLoopback(urlStr) {
   try {
     const u = new URL(urlStr);
-    return u.protocol === "http:" && (u.hostname === "127.0.0.1" || u.hostname === "localhost");
+    return u.protocol === "http:" && (u.hostname === "127.0.0.1" || u.hostname === "localhost") &&
+      !u.username && !u.password && u.pathname === "/" && !u.search && !u.hash;
   } catch {
     return false;
   }
@@ -117,6 +278,10 @@ function abortActivePoll() {
 function stopPollLoop() {
   pollGeneration += 1;
   abortActivePoll();
+  for (const ctrl of replyControllers) ctrl.abort();
+  replyControllers.clear();
+  activeConnection?.finish();
+  cancelDisconnectedCommands();
   polling = false;
 }
 
@@ -139,7 +304,8 @@ function raceWithTimeout(promise, ms, sentinel) {
 }
 
 async function listTabSummaries(filterUrl = "", filterTitle = "") {
-  const tabs = await chrome.tabs.query({});
+  const tabs = await raceWithTimeout(chrome.tabs.query({}), 2000, null);
+  if (!tabs) throw new Error("Browser tab listing timed out.");
   const uSub = String(filterUrl || "").toLowerCase();
   const tSub = String(filterTitle || "").toLowerCase();
   const out = [];
@@ -160,12 +326,18 @@ async function listTabSummaries(filterUrl = "", filterTitle = "") {
   return out;
 }
 
+function optionalTabSnapshot() {
+  return raceWithTimeout(listTabSummaries().catch(() => undefined), 350, undefined);
+}
+
 async function resolveTabId(params) {
   if (params.tab_id) {
     const n = Number(params.tab_id);
-    if (Number.isFinite(n) && n > 0) return n;
+    if (Number.isSafeInteger(n) && n > 0) return n;
+    throw new Error("Invalid browser tab id. Use the complete id returned by list_tabs.");
   }
-  const tabs = await chrome.tabs.query({});
+  const tabs = await raceWithTimeout(chrome.tabs.query({}), 1200, null);
+  if (!tabs) throw new Error("Tab lookup timed out. Retry with an explicit tab_id.");
   const uSub = String(params.tab_url || "").toLowerCase();
   const tSub = String(params.tab_title || "").toLowerCase();
   if (uSub || tSub) {
@@ -175,6 +347,7 @@ async function resolveTabId(params) {
         (!tSub || String(t.title || "").toLowerCase().includes(tSub))
     );
     if (match && match.id) return match.id;
+    throw new Error("No tab matched the requested title or URL. Refresh list_tabs.");
   }
   const active =
     tabs.find((t) => t.active && String(t.url || "").startsWith("http")) ||
@@ -187,15 +360,16 @@ async function resolveTabId(params) {
 }
 
 async function snapshotTabIds() {
-  const tabs = await chrome.tabs.query({});
+  const tabs = await raceWithTimeout(chrome.tabs.query({}), 1000, null);
+  if (!tabs) throw new Error("Cannot identify existing tabs before clicking. Retry.");
   return new Set(tabs.map((t) => t.id));
 }
 
-async function diffOpenedTabs(beforeIds) {
-  const tabs = await chrome.tabs.query({});
+async function diffOpenedTabs(beforeIds, opener) {
+  const tabs = await raceWithTimeout(chrome.tabs.query({}).catch(() => []), 1000, []);
   const opened = [];
   for (const t of tabs) {
-    if (!beforeIds.has(t.id)) {
+    if (!beforeIds.has(t.id) && t.openerTabId === opener) {
       opened.push({
         tab_id: String(t.id),
         url: String(t.url || t.pendingUrl || ""),
@@ -208,7 +382,7 @@ async function diffOpenedTabs(beforeIds) {
 
 async function probeTabHidden(tabId, timeoutMs = 600) {
   try {
-    const tabInfo = await chrome.tabs.get(tabId);
+    const tabInfo = await raceWithTimeout(chrome.tabs.get(tabId), 500, null);
     const tabUrl = String((tabInfo && tabInfo.url) || "");
     if (!tabInfo || tabInfo.discarded || /^(chrome|edge|about|devtools|chrome-extension):/i.test(tabUrl)) {
       return { hidden: false, visibility_state: "visible", text_len: -1 };
@@ -462,7 +636,24 @@ if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent
   });
 }
 
-async function wakeTabViaDebugger(tabId, ttlMs = 15000) {
+const pendingWakes = new Set();
+
+async function wakeTabViaDebugger(tabId, ttlMs = 15000, guard = () => {}) {
+  const pending = {tid:Number(tabId)};
+  pendingWakes.add(pending);
+  function check() {
+    guard(pending.tid);
+    if (!pendingWakes.has(pending)) throw new Error("Wake request was released.");
+  }
+  try {
+    check();
+    return await setupWakeTab(tabId, ttlMs, check);
+  } finally {
+    pendingWakes.delete(pending);
+  }
+}
+
+async function setupWakeTab(tabId, ttlMs, check) {
   if (!chrome.debugger || typeof chrome.debugger.attach !== "function") {
     return {
       ok: false,
@@ -477,7 +668,8 @@ async function wakeTabViaDebugger(tabId, ttlMs = 15000) {
 
   let tabInfo = null;
   try {
-    tabInfo = await chrome.tabs.get(tid);
+    tabInfo = await raceWithTimeout(chrome.tabs.get(tid), 1500, null);
+    if (!tabInfo) throw new Error("Tab lookup timed out.");
   } catch (err) {
     return {
       ok: false,
@@ -497,7 +689,7 @@ async function wakeTabViaDebugger(tabId, ttlMs = 15000) {
     };
   }
   if (tabInfo && tabInfo.discarded) {
-    await ensureTabAwakeAndScriptable(tid);
+    await ensureTabAwakeAndScriptable(tid, check);
   }
 
   const sess = TabDebuggerManager._getOrCreate(tid);
@@ -507,6 +699,7 @@ async function wakeTabViaDebugger(tabId, ttlMs = 15000) {
   let setupOk = false;
 
   try {
+    check();
     const att = await TabDebuggerManager.ensureAttached(tid, 2500);
     if (!att.ok) {
       return {
@@ -517,9 +710,11 @@ async function wakeTabViaDebugger(tabId, ttlMs = 15000) {
       };
     }
 
+    check();
     // 1. Page.enable (skip if already enabled or if tab is currently blocked by a native JS dialog)
     if (!sess.pageEnabled) {
       const dialogBlocked = await isTabBlockedByDialog(tid, 400);
+      check();
       if (!dialogBlocked) {
         try {
           const pe = await raceWithTimeout(
@@ -532,6 +727,7 @@ async function wakeTabViaDebugger(tabId, ttlMs = 15000) {
       }
     }
 
+    check();
     // 2. Emulation.setFocusEmulationEnabled({ enabled: true }) so trusted mouse clicks & focus-dependent SPA widgets work
     try {
       const fe = await raceWithTimeout(
@@ -542,6 +738,7 @@ async function wakeTabViaDebugger(tabId, ttlMs = 15000) {
       if (fe === true) sess.focusEmulated = true;
     } catch {}
 
+    check();
     // 3. Page.startScreencast at minimal 32x32 / everyNthFrame=60 to increment WebContents capturer count
     //    (bypasses Windows CalculateNativeWinOcclusion -> forces document.hidden === false & restores rAF/timers!)
     if (!sess.screencastActive) {
@@ -578,29 +775,32 @@ async function wakeTabViaDebugger(tabId, ttlMs = 15000) {
       }
     }
 
+    check();
+    if (!sess.attached || TabDebuggerManager.getSession(tid) !== sess) {
+      throw new Error("Tab detached during wake.");
+    }
     sess.wakeActive = true;
     TabDebuggerManager.touchWake(tid, clampedTtl);
     setupOk = true;
   } finally {
     sess.inFlight = Math.max(0, sess.inFlight - 1);
-    if (!setupOk && !sess.wakeActive) {
-      if (sess.attached && sess.focusEmulated) {
-        try {
-          await raceWithTimeout(
-            chrome.debugger.sendCommand(target, "Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => {}),
-            300,
-            null
-          );
-        } catch {}
-        sess.focusEmulated = false;
-      }
-      await TabDebuggerManager.detachIfIdle(tid, 500);
+    if (!setupOk && !sess.wakeActive && TabDebuggerManager.getSession(tid) === sess) {
+      // A late focus/screencast acknowledgement may arrive after disable.
+      await releaseWakeTab(tid);
     }
   }
 
   // Allow compositor ~200ms to flip document.visibilityState -> 'visible' and mount SPA content
-  await sleepMs(200);
-  const ph = await probeTabHidden(tid, 600);
+  let ph;
+  try {
+    await sleepMs(200);
+    check();
+    ph = await probeTabHidden(tid, 600);
+    check();
+  } catch (err) {
+    if (TabDebuggerManager.getSession(tid) === sess) await releaseWakeTab(tid);
+    throw err;
+  }
   const liveSess = TabDebuggerManager.getSession(tid);
   if (liveSess && liveSess.wakeActive) {
     TabDebuggerManager.touchWake(tid, clampedTtl);
@@ -621,7 +821,11 @@ async function wakeTabViaDebugger(tabId, ttlMs = 15000) {
 }
 
 async function releaseWakeTab(tabId = null) {
-  if (tabId === null || tabId === undefined || tabId === "") {
+  const all = tabId == null || tabId === "";
+  for (const pending of pendingWakes) {
+    if (all || pending.tid === Number(tabId)) pendingWakes.delete(pending);
+  }
+  if (all) {
     const tids = [];
     for (const [tid, sess] of TabDebuggerManager.tabSessions.entries()) {
       if (sess.wakeActive || sess.screencastActive || sess.focusEmulated) {
@@ -694,7 +898,7 @@ async function releaseWakeTab(tabId = null) {
   };
 }
 
-async function dispatchTrustedMouseClickViaDebugger(tabId, cx, cy, timeoutMs = 1500) {
+async function dispatchTrustedMouseClickViaDebugger(tabId, cx, cy, timeoutMs = 1500, beforePress = null, check = () => {}) {
   if (!chrome.debugger || typeof chrome.debugger.attach !== "function") {
     return { ok: false, reason: "no_debugger_api" };
   }
@@ -706,9 +910,11 @@ async function dispatchTrustedMouseClickViaDebugger(tabId, cx, cy, timeoutMs = 1
   const capMs = Math.max(250, Math.min(3000, Number(timeoutMs) || 1500));
   const TIMED_OUT = Symbol("click_dbg_timeout");
   const start = Date.now();
+  check();
   return await TabDebuggerManager.withTabDebugger(
     tabId,
     async ({ target }) => {
+      let pressed = false, released = false;
       try {
         const rem = () => Math.max(150, capMs - (Date.now() - start));
         for (const ev of [
@@ -716,35 +922,50 @@ async function dispatchTrustedMouseClickViaDebugger(tabId, cx, cy, timeoutMs = 1
           { type: "mousePressed", x, y, button: "left", clickCount: 1 },
           { type: "mouseReleased", x, y, button: "left", clickCount: 1 },
         ]) {
+          if (ev.type === "mousePressed" && beforePress && !(await beforePress())) {
+            return { ok:false, reason:"STALE_REF" };
+          }
+          if (ev.type !== "mouseReleased") check();
+          if (ev.type === "mousePressed") pressed = true;
+          if (ev.type === "mouseReleased") released = true;
           const ok = await raceWithTimeout(
             chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", ev).then(() => true),
             rem(),
             TIMED_OUT
           );
           if (ok === TIMED_OUT) {
-            return { ok: false, reason: "dispatch_timeout" };
+            return { ok: false, pressed, reason: "dispatch_timeout" };
           }
         }
         return { ok: true };
       } catch (err) {
         const msg = String(err && err.message ? err.message : err).slice(0, 120);
-        return { ok: false, reason: `dispatch_error:${msg}` };
+        return { ok: false, pressed, reason: `dispatch_error:${msg}` };
+      } finally {
+        if (pressed && !released) {
+          try {
+            await raceWithTimeout(chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent",
+              {type:"mouseReleased", x, y, button:"left", clickCount:1}), 400, null);
+          } catch {}
+        }
       }
     },
     { timeoutMs: capMs, detachTimeoutMs: 400 }
   );
 }
 
-async function dispatchTrustedEscapeViaDebugger(tabId, timeoutMs = 1000) {
+async function dispatchTrustedEscapeViaDebugger(tabId, timeoutMs = 1000, check = () => {}) {
   if (!chrome.debugger || typeof chrome.debugger.attach !== "function") {
     return { ok: false, reason: "no_debugger_api" };
   }
   const capMs = Math.max(250, Math.min(3000, Number(timeoutMs) || 1000));
   const TIMED_OUT = Symbol("esc_dbg_timeout");
+  check();
   return await TabDebuggerManager.withTabDebugger(
     tabId,
     async ({ target }) => {
       try {
+        check();
         const downRes = await raceWithTimeout(
           chrome.debugger
             .sendCommand(target, "Input.dispatchKeyEvent", {
@@ -801,7 +1022,7 @@ function makeDialogBlockedError(tabId, action) {
 // awaiting async Promise in eval_js does NOT block the JS event loop so `() => 1` resolves in <20ms!
 async function isTabBlockedByDialog(tabId, probeTimeoutMs = 950) {
   try {
-    const tabInfo = await chrome.tabs.get(tabId);
+    const tabInfo = await raceWithTimeout(chrome.tabs.get(tabId), 500, null);
     if (!tabInfo || tabInfo.discarded) return false;
     const tabUrl = String(tabInfo.url || "");
     if (/^(chrome|edge|about|devtools|chrome-extension):/i.test(tabUrl)) return false;
@@ -813,7 +1034,7 @@ async function isTabBlockedByDialog(tabId, probeTimeoutMs = 950) {
     const res = await raceWithTimeout(
       chrome.scripting.executeScript({
         target: { tabId },
-        world: "ISOLATED",
+        world: "ISOLATED", injectImmediately: true,
         func: () => 1,
       }),
       probeTimeoutMs,
@@ -825,7 +1046,23 @@ async function isTabBlockedByDialog(tabId, probeTimeoutMs = 950) {
   }
 }
 
-async function dismissDialogViaDebugger(tabId, accept = true, promptText = null, timeoutMs = 1800) {
+const dismissingTabs = new Set();
+
+async function dismissOnce(tabId, accept = true, promptText = null, timeoutMs = 1800, check = () => {}) {
+  // Dialogs must bypass a stalled navigation but never each other.
+  if (dismissingTabs.has(tabId)) {
+    return {ok:false, error_code:"DIALOG_BUSY", error:"Another dialog operation is still pending for this tab."};
+  }
+  check();
+  dismissingTabs.add(tabId);
+  try {
+    return await dismissDialogViaDebugger(tabId, accept, promptText, timeoutMs, check);
+  } finally {
+    dismissingTabs.delete(tabId);
+  }
+}
+
+async function dismissDialogViaDebugger(tabId, accept, promptText, timeoutMs, check) {
   if (!chrome.debugger || typeof chrome.debugger.attach !== "function") {
     return {
       ok: false,
@@ -843,6 +1080,7 @@ async function dismissDialogViaDebugger(tabId, accept = true, promptText = null,
   sess.inFlight += 1;
   try {
     const start = Date.now();
+    check();
     // If not already attached (pre-existing dialog), skip Page.enable (which routes to the paused renderer and hangs)
     // and attach + send Page.handleJavaScriptDialog directly within a tight 1.8s budget.
     // If already attached by wake_tab (with Page.enable already active), reuse the session without re-attaching or detaching!
@@ -870,6 +1108,7 @@ async function dismissDialogViaDebugger(tabId, accept = true, promptText = null,
       params.promptText = String(promptText);
     }
     const remMs = Math.max(400, capMs - (Date.now() - start));
+    check();
     const handled = await raceWithTimeout(
       chrome.debugger.sendCommand(target, "Page.handleJavaScriptDialog", params).then(() => true),
       remMs,
@@ -936,35 +1175,75 @@ async function dismissDialogViaDebugger(tabId, accept = true, promptText = null,
   }
 }
 
-async function ensureTabAwakeAndScriptable(tabId) {
-  let tabInfo = await chrome.tabs.get(tabId);
+const tabLoads = new Map();
+
+async function ensureTabAwakeAndScriptable(tabId, check = () => {}) {
+  check();
+  let load = tabLoads.get(tabId);
+  if (!load) {
+    load = {checks:new Set([check])};
+    tabLoads.set(tabId, load);
+    const stillWanted = () => {
+      for (const guard of load.checks) {
+        try { guard(); return; } catch {}
+      }
+      throw new Error("No live request is waiting for this tab.");
+    };
+    load.promise = loadScriptableTab(tabId, stillWanted).finally(() => tabLoads.delete(tabId));
+  }
+  load.checks.add(check);
+  const info = await load.promise;
+  check();
+  return info;
+}
+
+async function loadScriptableTab(tabId, check) {
+  let tabInfo = await raceWithTimeout(chrome.tabs.get(tabId), 2500, null);
+  if (!tabInfo) throw new Error("Tab lookup timed out.");
   const tabUrl = String((tabInfo && tabInfo.url) || "");
   if (/^(chrome|edge|about|devtools|chrome-extension):/i.test(tabUrl)) {
     throw new Error(`Browser restricts scripting on internal page: ${tabUrl.split("?")[0]}`);
   }
   if (tabInfo && tabInfo.discarded) {
     // Auto-wake Chrome Memory-Saver sleeping tabs silently in the background (0 focus steal)
-    await chrome.tabs.reload(tabId);
+    check();
+    const expired = Symbol("reload_timeout");
+    if (await raceWithTimeout(chrome.tabs.reload(tabId), 2500, expired) === expired) {
+      throw new Error("Sleeping tab did not acknowledge reload.");
+    }
     const deadline = Date.now() + 12000;
     while (Date.now() < deadline) {
       await sleepMs(150);
-      tabInfo = await chrome.tabs.get(tabId);
-      if (tabInfo && !tabInfo.discarded && tabInfo.status === "complete") break;
+      check();
+      tabInfo = await raceWithTimeout(chrome.tabs.get(tabId), 1200, null);
+      if (tabInfo && !tabInfo.discarded && tabInfo.status === "complete") return tabInfo;
     }
+    throw new Error("Sleeping tab did not finish loading.");
   }
   return tabInfo;
 }
 
 async function runInTab(tabId, func, args = [], world = "ISOLATED", opts = {}) {
-  await ensureTabAwakeAndScriptable(tabId);
+  // Reads can wake discarded tabs. The guard must belong to this particular
+  // command, even when a different command is writing the same tab.
+  const {check = () => {}} = opts;
+  check();
+  if (!opts.alreadyAwake) await ensureTabAwakeAndScriptable(tabId, check);
+  check();
   const action = String(opts.action || "script");
-  const maxWaitMs = Math.max(2000, Math.min(28000, Number(opts.maxWaitMs) || 12000));
-  const checkAfterMs = Math.max(800, Math.min(maxWaitMs, Number(opts.checkDialogAfterMs) || 2200));
+  const maxWaitMs = Math.max(2000, Math.min(32000, Number(opts.maxWaitMs) || 12000));
+  const checkAfterMs = Math.max(action === "wait_for" ? 100 : 800, Math.min(maxWaitMs, Number(opts.checkDialogAfterMs) || 2200));
   const periodicProbe = Boolean(opts.periodicProbe);
 
+  // executeScript serializes the function without its surrounding scope.
+  if (typeof func === "string") {
+    args = [func, ...args];
+    func = windowsGuiDOM;
+  }
   const execPromise = chrome.scripting
     .executeScript({
-      target: { tabId },
+      target: opts.allFrames ? { tabId, allFrames: true } :
+        opts.frameId != null ? { tabId, frameIds: [Number(opts.frameId)] } : { tabId },
       world,
       func,
       args,
@@ -993,13 +1272,15 @@ async function runInTab(tabId, func, args = [], world = "ISOLATED", opts = {}) {
       if (!results || !results.length) {
         throw new Error("Script execution returned no result.");
       }
-      return results[0].result;
+      return opts.allFrames || opts.frameResults ? results : results[0].result;
     }
     // Check if the tab renderer is blocked by a native Chrome JS dialog (beforeunload / alert / confirm)
     if (await isTabBlockedByDialog(tabId, 900)) {
       return makeDialogBlockedError(tabId, action);
     }
-    if (!periodicProbe) {
+    if (action === "wait_for") {
+      nextCheck = maxWaitMs;
+    } else if (!periodicProbe) {
       nextCheck = Math.min(2500, Math.max(500, maxWaitMs - (Date.now() - start)));
     } else {
       nextCheck = 2200;
@@ -1013,162 +1294,127 @@ async function runInTab(tabId, func, args = [], world = "ISOLATED", opts = {}) {
 // position:fixed React/AntD/Lark/Phoenix portals & dropdowns work cleanly).
 // ============================================================================
 
-function pageDisarmBeforeUnload() {
+function pageDisarmBeforeUnload(expires) {
+  // A stalled injection may run after navigate has already returned. Even if
+  // timers are throttled, expired wrappers must behave like the originals.
+  const left = expires - Date.now();
+  if (!(left > 0)) return {ok:false, disarmed:false};
+  const restore = [];
+  function duringNavigation(original) {
+    return function (...args) {
+      if (Date.now() >= expires) return original.apply(this, args);
+    };
+  }
+  setTimeout(() => { for (const undo of restore) { try { undo(); } catch {} } }, left);
   try {
-    window.onbeforeunload = null;
+    const original = window.onbeforeunload;
+    if (typeof original === "function") {
+      const guard = duringNavigation(original);
+      window.onbeforeunload = guard;
+      restore.push(() => { if (window.onbeforeunload === guard) window.onbeforeunload = original; });
+    }
   } catch {}
-  try {
-    if (typeof BeforeUnloadEvent !== "undefined" && BeforeUnloadEvent.prototype) {
-      BeforeUnloadEvent.prototype.preventDefault = function () {};
-      Object.defineProperty(BeforeUnloadEvent.prototype, "returnValue", {
-        configurable: true,
-        get() {
-          return "";
-        },
-        set() {},
+  // Handlers already registered on window can run before a capture listener.
+  // Affect only BeforeUnloadEvent and leave new registrations untouched.
+  for (const key of ["preventDefault", "returnValue"]) {
+    try {
+      const proto = BeforeUnloadEvent.prototype;
+      const original = Object.getOwnPropertyDescriptor(proto, key);
+      const fn = key === "preventDefault" ? proto[key] : original?.set;
+      if (typeof fn !== "function") continue;
+      const field = key === "preventDefault" ? "value" : "set";
+      const guard = duringNavigation(fn);
+      Object.defineProperty(proto, key, {configurable:true, ...original, [field]:guard});
+      restore.push(() => {
+        if (Object.getOwnPropertyDescriptor(proto, key)?.[field] !== guard) return;
+        if (original) Object.defineProperty(proto, key, original);
+        else delete proto[key];
       });
-    }
-  } catch {}
-  try {
-    if (!window.__wguiOrigAddEventListener) {
-      const orig = window.addEventListener;
-      window.__wguiOrigAddEventListener = orig;
-      window.addEventListener = function (type, ...rest) {
-        if (String(type || "").toLowerCase() === "beforeunload") return;
-        return orig.call(this, type, ...rest);
-      };
-    }
-  } catch {}
+    } catch {}
+  }
   return { ok: true, disarmed: true };
 }
 
-function pageQuerySelector(selector, limit) {
-  function deepQueryAll(root, sel, acc) {
-    try {
-      for (const el of root.querySelectorAll(sel)) acc.push(el);
-    } catch {}
-    for (const el of root.querySelectorAll("*")) {
-      if (el.shadowRoot) deepQueryAll(el.shadowRoot, sel, acc);
-    }
-    return acc;
-  }
-  function isVisible(el) {
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return false;
-    const cs = window.getComputedStyle(el);
-    if (cs.display === "none" || cs.visibility === "hidden") return false;
-    if (parseFloat(cs.opacity || "1") <= 0) return false;
-    return true;
-  }
-  const found = deepQueryAll(document, selector, []);
-  const cap = Math.max(1, Math.min(100, Number(limit) || 20));
-  return {
-    ok: true,
-    count: found.length,
-    matches: found.slice(0, cap).map((el, idx) => {
-      const r = el.getBoundingClientRect();
-      return {
-        index: idx,
-        tag: (el.tagName || "").toLowerCase(),
-        id: el.id || "",
-        role: el.getAttribute("role") || "",
-        text: String(el.innerText || el.textContent || "").trim().slice(0, 160),
-        value: typeof el.value === "string" ? (el.type === "password" && el.value ? "***" : el.value.slice(0, 120)) : null,
-        href: el.getAttribute("href") || null,
-        visible: isVisible(el),
-        bounds: { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) },
-      };
-    }),
+function pageArmClickProbe(id) {
+  try { window.__wguiClickProbe?.cleanup?.(); } catch {}
+  const state = {mousedown:false, click:false, trusted:false};
+  const record = e => {
+    state[e.type] = true;
+    if (e.isTrusted) state.trusted = true;
   };
-}
-
-function pageArmClickProbe() {
-  try {
-    if (window.__wguiClickProbe && typeof window.__wguiClickProbe.cleanup === "function") {
-      window.__wguiClickProbe.cleanup();
-    }
-  } catch {}
-  const state = { mousedown: false, click: false, trusted: false };
-  const onDown = (e) => {
-    state.mousedown = true;
-    if (e && e.isTrusted) state.trusted = true;
-  };
-  const onClick = (e) => {
-    state.click = true;
-    if (e && e.isTrusted) state.trusted = true;
-  };
-  document.addEventListener("mousedown", onDown, true);
-  document.addEventListener("click", onClick, true);
+  document.addEventListener("mousedown", record, true);
+  document.addEventListener("click", record, true);
   const cleanup = () => {
-    try { document.removeEventListener("mousedown", onDown, true); } catch {}
-    try { document.removeEventListener("click", onClick, true); } catch {}
+    clearTimeout(timer);
+    document.removeEventListener("mousedown", record, true);
+    document.removeEventListener("click", record, true);
+    if (window.__wguiClickProbe?.id === id) delete window.__wguiClickProbe;
   };
-  window.__wguiClickProbe = { state, cleanup };
-  return { ok: true };
+  const timer = setTimeout(cleanup, 5000);
+  window.__wguiClickProbe = {id, state, cleanup};
+  return {ok:true, origin:performance.timeOrigin};
 }
 
-function pageConsumeClickProbe() {
+function pageConsumeClickProbe(id) {
   const probe = window.__wguiClickProbe;
-  if (!probe) return { mousedown: false, click: false, trusted: false };
-  try {
-    if (typeof probe.cleanup === "function") probe.cleanup();
-  } catch {}
-  try { delete window.__wguiClickProbe; } catch { window.__wguiClickProbe = null; }
-  const st = probe.state || {};
-  return {
-    mousedown: Boolean(st.mousedown),
-    click: Boolean(st.click),
-    trusted: Boolean(st.trusted),
-  };
+  if (!probe || probe.id !== id) return {mousedown:false, click:false, trusted:false, origin:performance.timeOrigin};
+  probe.cleanup();
+  return probe.state;
 }
 
-function pageArmWindowOpenSpy() {
-  try {
-    if (window.__wguiOpenSpy && typeof window.__wguiOpenSpy.origOpen === "function") {
-      window.open = window.__wguiOpenSpy.origOpen;
-    }
-  } catch {}
+function pageArmWindowOpenSpy(id) {
+  try { window.__wguiOpenSpy?.cleanup?.(); } catch {}
   const origOpen = window.open;
-  if (typeof origOpen !== "function") return { ok: false };
-  const state = { popup_blocked: false, blocked_open_urls: [] };
-  window.open = function (...args) {
+  if (typeof origOpen !== "function") return {ok:false};
+  const urls = new Set();
+  let blocked = false;
+  let active = true;
+  const wrapped = function (...args) {
     let win = null;
-    try {
-      win = origOpen.apply(this, args);
-    } catch {
-      win = null;
-    }
-    if (!win) {
-      state.popup_blocked = true;
-      const rawUrl = args.length > 0 ? args[0] : "";
-      const strUrl = rawUrl !== null && rawUrl !== undefined ? String(rawUrl).trim() : "";
-      if (strUrl) {
-        try {
-          state.blocked_open_urls.push(new URL(strUrl, location.href).href);
-        } catch {
-          state.blocked_open_urls.push(strUrl);
+    try { win = origOpen.apply(this, args); } catch {}
+    if (!win && active) {
+      blocked = true;
+      try {
+        // Keep the actual navigation URL only for the duration of this click.
+        if (typeof args[0] === "string" && args[0].trim() && args[0].length <= 8192 && urls.size < 8) {
+          const url = new URL(args[0], location.href);
+          if (/^https?:$/.test(url.protocol) && !url.username && !url.password) urls.add(url.href);
         }
-      }
+      } catch {}
     }
     return win;
   };
-  window.__wguiOpenSpy = { origOpen, state };
-  return { ok: true };
+  const cleanup = () => {
+    active = false;
+    clearTimeout(timer);
+    urls.clear();
+    if (window.open === wrapped) window.open = origOpen;
+    if (window.__wguiOpenSpy?.id === id) delete window.__wguiOpenSpy;
+  };
+  const timer = setTimeout(cleanup, 3000);
+  window.__wguiOpenSpy = {id, cleanup, consume() {
+    const result = {popup_blocked:blocked, blocked_open_urls:[...urls]};
+    cleanup();
+    return result;
+  }};
+  window.open = wrapped;
+  return {ok:true};
 }
 
-function pageConsumeWindowOpenSpy() {
+function pageConsumeWindowOpenSpy(id) {
   const spy = window.__wguiOpenSpy;
-  if (!spy) return { popup_blocked: false, blocked_open_urls: [] };
-  try {
-    if (typeof spy.origOpen === "function") window.open = spy.origOpen;
-  } catch {}
-  try { delete window.__wguiOpenSpy; } catch { window.__wguiOpenSpy = null; }
-  const st = spy.state || {};
-  const urls = Array.isArray(st.blocked_open_urls) ? Array.from(new Set(st.blocked_open_urls)) : [];
-  return {
-    popup_blocked: Boolean(st.popup_blocked),
-    blocked_open_urls: urls,
-  };
+  return spy && spy.id === id ? spy.consume() : {popup_blocked:false, blocked_open_urls:[]};
+}
+
+async function consumeProbe(tabId, frameId, world, func, id) {
+  // Cleanup must run even after command expiry. Never wake a discarded tab.
+  const target = frameId != null ? {tabId,frameIds:[Number(frameId)]} : {tabId};
+  const result = await raceWithTimeout(chrome.scripting.executeScript({target,world,func,args:[id]}), 800, null);
+  return result?.[0]?.result;
+}
+
+function newProbeId() {
+  return globalThis.crypto?.randomUUID?.() || String(Date.now()) + Math.random();
 }
 
 function pageDismissSelectDom() {
@@ -1210,845 +1456,131 @@ function pageTriggerStoredClick(slot = "click") {
   return { ok: true, clicked: true, slot };
 }
 
-function pageClickSelector(selector, index, performClick = true) {
-  function deepQueryAll(root, sel, acc) {
-    try {
-      for (const el of root.querySelectorAll(sel)) acc.push(el);
-    } catch {}
-    for (const el of root.querySelectorAll("*")) {
-      if (el.shadowRoot) deepQueryAll(el.shadowRoot, sel, acc);
-    }
-    return acc;
-  }
-  const found = deepQueryAll(document, selector, []);
-  const idx = Math.max(0, Number(index) || 0);
-  if (idx >= found.length) {
-    return { ok: false, error: `Selector '${selector}' matched ${found.length} element(s); index ${idx} out of range.` };
-  }
-  const el = found[idx];
-  try {
-    el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-  } catch {}
-  try {
-    el.focus({ preventScroll: true });
-  } catch {
-    try { el.focus(); } catch {}
-  }
-  const r = el.getBoundingClientRect();
-  const cx = r.left + r.width / 2;
-  const cy = r.top + r.height / 2;
-  const inViewport = r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx <= window.innerWidth && cy <= window.innerHeight;
-  window.__wguiLastClickTarget = el;
-  if (performClick) {
-    const common = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 1 };
-    try { el.dispatchEvent(new PointerEvent("pointerdown", common)); } catch {}
-    try { el.dispatchEvent(new MouseEvent("mousedown", common)); } catch {}
-    try { el.dispatchEvent(new PointerEvent("pointerup", { ...common, buttons: 0 })); } catch {}
-    try { el.dispatchEvent(new MouseEvent("mouseup", { ...common, buttons: 0 })); } catch {}
-    el.click();
-  }
-  return {
-    ok: true,
-    clicked: Boolean(performClick),
-    tag: (el.tagName || "").toLowerCase(),
-    text: String(el.innerText || el.textContent || "").trim().slice(0, 100),
-    tab_hidden: Boolean(document.hidden),
-    in_viewport: inViewport,
-    cx,
-    cy,
-    w: r.width,
-    h: r.height,
-    bounds: { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) },
-  };
+const DIAGNOSTICS_ID = "wgui-page-diagnostics-v1";
+let diagnosticsTask = Promise.resolve();
+let diagnosticsWanted = false;
+const pendingInstalls = new Set();
+
+function eligibleDocument(t) {
+  return t.id && !t.discarded && /^https?:/.test(t.url || "") &&
+    !/^https?:\/\/(?:chromewebstore\.google\.com\/|chrome\.google\.com\/webstore|microsoftedge\.microsoft\.com\/addons)/i.test(t.url);
 }
 
-function pageClickText(targetText, exact, index, scopeSelector, performClick = true) {
-  const norm = (s) => String(s || "").replace(/\s+/g, " ").trim();
-  const needle = norm(targetText);
-  if (!needle) return { ok: false, error: "Provide non-empty text for action='click_text'." };
-  const needleLow = needle.toLowerCase();
-
-  const MODAL_SEL = [
-    '[role="dialog"]',
-    '[role="alertdialog"]',
-    "dialog[open]",
-    ".ant-modal-wrap",
-    ".ant-modal",
-    ".el-dialog__wrapper",
-    ".el-dialog",
-    ".el-message-box__wrapper",
-    ".mtd-modal-wrap",
-    ".ud__modal__wrap",
-    ".ud__dialog__wrap",
-    '[class*="modal-wrap"]',
-    '[class*="dialog-wrap"]',
-    '[class*="modal-dialog"]',
-  ].join(", ");
-
-  const HIDDEN_MODAL_CLASS_RE = /\b(ant-modal-hidden|ant-modal-wrap-hidden|el-dialog--hidden|modal-hidden|dialog-hidden|is-hidden|v-leave|v-leave-active|v-leave-to)\b/i;
-
-  function parentAcrossShadow(node) {
-    if (!node) return null;
-    if (node.parentElement) return node.parentElement;
-    const rn = node.getRootNode ? node.getRootNode() : null;
-    if (rn && rn.host && rn.host !== node) return rn.host;
-    return null;
-  }
-
-  function containsAcrossShadow(container, el) {
-    let cur = el;
-    while (cur) {
-      if (cur === container) return true;
-      cur = parentAcrossShadow(cur);
-    }
-    return false;
-  }
-
-  function deepQueryFirst(root, sel) {
-    try {
-      const hit = root.querySelector(sel);
-      if (hit) return hit;
-    } catch {}
-    for (const el of root.querySelectorAll("*")) {
-      if (el.shadowRoot) {
-        const inner = deepQueryFirst(el.shadowRoot, sel);
-        if (inner) return inner;
-      }
-    }
-    return null;
-  }
-
-  function isTrulyVisible(el, checkSelfPointerEvents = false) {
-    if (!el || !el.isConnected) return false;
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return false;
-    let cur = el;
-    while (cur && cur.nodeType === 1) {
-      if (cur.hidden === true || cur.hasAttribute("inert")) return false;
-      if (cur.getAttribute("aria-hidden") === "true") return false;
-      if (cur.tagName === "DIALOG" && !cur.open) return false;
-      const clsStr = typeof cur.className === "string" ? cur.className : "";
-      if (clsStr && HIDDEN_MODAL_CLASS_RE.test(clsStr)) return false;
-      const cs = window.getComputedStyle(cur);
-      if (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse") return false;
-      if (parseFloat(cs.opacity || "1") <= 0) return false;
-      if (cur === el && checkSelfPointerEvents && cs.pointerEvents === "none") return false;
-      const isModalWrap =
-        (cur.matches && (cur.matches('.ant-modal-wrap, .el-dialog__wrapper, .el-message-box__wrapper, [role="dialog"], [role="alertdialog"], dialog') ||
-          /modal-wrap|dialog-wrap|modal-dialog/i.test(clsStr)));
-      if (isModalWrap) {
-        if (cs.pointerEvents === "none") return false;
-        const mr = cur.getBoundingClientRect();
-        if (mr.width <= 0 || mr.height <= 0) return false;
-      }
-      if (cur !== el && (cs.overflow === "hidden" || cs.overflowX === "hidden" || cs.overflowY === "hidden")) {
-        const cr = cur.getBoundingClientRect();
-        if (cr.width <= 0 || cr.height <= 0) return false;
-      }
-      if (cur === document.documentElement || cur === document.body) break;
-      cur = parentAcrossShadow(cur);
-    }
-    return true;
-  }
-
-  function effectiveZIndex(el) {
-    let maxZ = 0;
-    let cur = el;
-    while (cur && cur.nodeType === 1 && cur !== document.documentElement) {
-      const cs = window.getComputedStyle(cur);
-      const z = parseInt(cs.zIndex, 10);
-      if (Number.isFinite(z) && z > maxZ && (cs.position !== "static" || z > 0)) {
-        maxZ = z;
-      }
-      cur = parentAcrossShadow(cur);
-    }
-    return maxZ;
-  }
-
-  function isInteractive(el) {
-    const tag = (el.tagName || "").toLowerCase();
-    if (["button", "a", "label", "option", "summary"].includes(tag)) return true;
-    if (tag === "input" && ["button", "submit", "reset", "checkbox", "radio"].includes((el.type || "").toLowerCase())) return true;
-    const role = (el.getAttribute("role") || "").toLowerCase();
-    if (["button", "link", "option", "menuitem", "menuitemradio", "menuitemcheckbox", "tab", "radio", "checkbox", "switch", "treeitem"].includes(role)) return true;
-    if (el.hasAttribute("onclick") || el.tabIndex >= 0) return true;
-    try {
-      if (window.getComputedStyle(el).cursor === "pointer") return true;
-    } catch {}
-    return false;
-  }
-
-  function getElLabel(el) {
-    const tag = (el.tagName || "").toLowerCase();
-    if (tag === "input" && ["button", "submit", "reset"].includes((el.type || "").toLowerCase())) {
-      return norm(el.value || el.getAttribute("aria-label") || "");
-    }
-    const t = norm(el.innerText || el.textContent || "");
-    if (t) return t;
-    return norm(el.getAttribute("aria-label") || el.getAttribute("title") || "");
-  }
-
-  const root = scopeSelector ? deepQueryFirst(document, scopeSelector) : document;
-  if (!root) return { ok: false, error: `Scope selector '${scopeSelector}' not found.` };
-
-  const allEls = [];
-  function collect(node) {
-    const nodes = node.querySelectorAll ? node.querySelectorAll("*") : [];
-    for (const el of nodes) {
-      allEls.push(el);
-      if (el.shadowRoot) collect(el.shadowRoot);
-    }
-  }
-  collect(root);
-
-  const rawHits = [];
-  for (const el of allEls) {
-    const tag = (el.tagName || "").toLowerCase();
-    if (tag === "html" || tag === "body" || tag === "script" || tag === "style" || tag === "noscript" || tag === "head") continue;
-    if (!isTrulyVisible(el, false)) continue;
-    const lbl = getElLabel(el);
-    if (!lbl || lbl.length > 300) continue;
-    const low = lbl.toLowerCase();
-    const isExact = low === needleLow;
-    if (exact && !isExact) continue;
-    if (!exact && !low.includes(needleLow)) continue;
-    const r = el.getBoundingClientRect();
-    const area = Math.max(1, r.width * r.height);
-    rawHits.push({ el, lbl, isExact, interactive: isInteractive(el), area, rect: r });
-  }
-
-  // Drop wrapper containers when a matching descendant already exists (keep innermost interactive match)
-  const filtered = rawHits.filter((h) => {
-    for (const other of rawHits) {
-      if (other.el !== h.el && h.el.contains(other.el)) {
-        // Keep an interactive button/a wrapping a plain span child!
-        if (h.interactive && !other.interactive && h.isExact === other.isExact) continue;
-        return false;
-      }
-    }
-    return true;
-  });
-
-  // If an interactive ancestor directly wraps a matched non-interactive span, promote to the interactive element
-  const promoted = [];
-  const seen = new Set();
-  for (const h of filtered) {
-    let target = h.el;
-    if (!h.interactive) {
-      const anc = target.closest(
-        'button, a, [role="button"], [role="option"], [role="menuitem"], [role="tab"], [role="radio"], [role="checkbox"], [role="switch"], label, li'
-      );
-      if (anc && isTrulyVisible(anc, true)) {
-        const ancLbl = getElLabel(anc);
-        if (ancLbl.length <= Math.max(h.lbl.length + 24, 60)) {
-          target = anc;
-        }
-      }
-    }
-    if (!isTrulyVisible(target, true)) continue;
-    if (seen.has(target)) continue;
-    seen.add(target);
-    const r = target.getBoundingClientRect();
-    const lbl = getElLabel(target);
-    const low = lbl.toLowerCase();
-    promoted.push({
-      el: target,
-      lbl,
-      isExact: low === needleLow,
-      interactive: isInteractive(target),
-      area: Math.max(1, r.width * r.height),
-      rect: r,
+async function removeDiagnostics(tabId) {
+  try {
+    const cleanup = chrome.scripting.executeScript({
+      target:{tabId}, world:"MAIN",
+      func:() => globalThis[Symbol.for("wgui.page.diagnostics.v1")]?.stop(),
     });
+    return await raceWithTimeout(cleanup.then(() => true), 1200, false);
+  } catch {
+    // A tab closed while enumerating no longer contains our script.
+    try {
+      const tab = await raceWithTimeout(chrome.tabs.get(tabId), 500, null);
+      return tab != null && !eligibleDocument(tab);
+    } catch (error) {
+      return /no tab with id|tab was closed/i.test(String(error?.message));
+    }
   }
+}
 
-  promoted.sort((a, b) => {
-    if (a.isExact !== b.isExact) return a.isExact ? -1 : 1;
-    if (a.interactive !== b.interactive) return a.interactive ? -1 : 1;
-    if (a.lbl.length !== b.lbl.length) return a.lbl.length - b.lbl.length;
-    return a.area - b.area;
+async function installDiagnostics(tabId) {
+  const operation = chrome.scripting.executeScript({
+    target:{tabId}, world:"MAIN", files:["background.js"],
   });
-
-  const idx = Math.max(0, Number(index) || 0);
-  let candidates = promoted;
-  let scopedToTopModal = false;
-  const totalVisibleMatches = promoted.length;
-
-  // Top-layer visible modal priority: when user didn't pass scopeSelector or explicit non-0 index,
-  // prefer candidates inside the topmost visible modal/dialog over lower/background elements!
-  if (!scopeSelector && idx === 0 && promoted.length > 0) {
-    const rawModals = [];
-    for (let di = 0; di < allEls.length; di++) {
-      const m = allEls[di];
-      try {
-        if (!m.matches || !m.matches(MODAL_SEL)) continue;
-      } catch {
-        continue;
-      }
-      if (!isTrulyVisible(m, true)) continue;
-      const mr = m.getBoundingClientRect();
-      if (mr.width < 80 || mr.height < 40) continue;
-      rawModals.push({ el: m, domOrder: di, z: effectiveZIndex(m) });
-    }
-    if (rawModals.length > 0) {
-      // Collapse nested modal elements (e.g. .ant-modal-wrap > .ant-modal > [role=dialog]) into top-level modal groups
-      const groups = [];
-      for (const m of rawModals) {
-        let merged = false;
-        for (const g of groups) {
-          if (containsAcrossShadow(g.el, m.el)) {
-            if (m.z > g.z) g.z = m.z;
-            if (m.domOrder > g.domOrder) g.domOrder = m.domOrder;
-            merged = true;
-            break;
-          }
-          if (containsAcrossShadow(m.el, g.el)) {
-            g.el = m.el;
-            if (m.z > g.z) g.z = m.z;
-            if (m.domOrder > g.domOrder) g.domOrder = m.domOrder;
-            merged = true;
-            break;
-          }
-        }
-        if (!merged) groups.push({ ...m });
-      }
-      groups.sort((a, b) => {
-        if (a.z !== b.z) return b.z - a.z;
-        return b.domOrder - a.domOrder;
-      });
-      const topModal = groups[0];
-      const modalHits = promoted.filter((h) => containsAcrossShadow(topModal.el, h.el));
-      if (modalHits.length > 0) {
-        candidates = modalHits;
-        scopedToTopModal = true;
-      }
-    }
-  }
-
-  if (idx >= candidates.length) {
-    return {
-      ok: false,
-      error: `No visible element matched text '${needle}' (exact=${Boolean(exact)}); found ${candidates.length} match(es), index=${idx}.`,
-      matched_count: candidates.length,
-    };
-  }
-
-  const chosen = candidates[idx];
-  const el = chosen.el;
-  try { el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" }); } catch {}
-  try { el.focus({ preventScroll: true }); } catch { try { el.focus(); } catch {} }
-  const r = el.getBoundingClientRect();
-  const cx = r.left + r.width / 2;
-  const cy = r.top + r.height / 2;
-  const inViewport = r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx <= window.innerWidth && cy <= window.innerHeight;
-  window.__wguiLastClickTarget = el;
-  if (performClick) {
-    const common = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 1 };
-    try { el.dispatchEvent(new PointerEvent("pointerdown", common)); } catch {}
-    try { el.dispatchEvent(new MouseEvent("mousedown", common)); } catch {}
-    try { el.dispatchEvent(new PointerEvent("pointerup", { ...common, buttons: 0 })); } catch {}
-    try { el.dispatchEvent(new MouseEvent("mouseup", { ...common, buttons: 0 })); } catch {}
-    el.click();
-  }
-
-  const out = {
-    ok: true,
-    clicked: Boolean(performClick),
-    matched_count: candidates.length,
-    index: idx,
-    exact_match: chosen.isExact,
-    tag: (el.tagName || "").toLowerCase(),
-    role: el.getAttribute("role") || "",
-    text: chosen.lbl.slice(0, 120),
-    tab_hidden: Boolean(document.hidden),
-    in_viewport: inViewport,
-    cx,
-    cy,
-    w: r.width,
-    h: r.height,
-    bounds: { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) },
-  };
-  if (scopedToTopModal) {
-    out.scoped_to_top_modal = true;
-    if (totalVisibleMatches !== candidates.length) {
-      out.total_visible_matches = totalVisibleMatches;
-    }
-  }
-  return out;
+  pendingInstalls.add(operation);
+  const settled = operation.then(async () => {
+    // Injection may complete after its timeout or after a disable.
+    if (!diagnosticsWanted) await removeDiagnostics(tabId);
+  }).finally(() => pendingInstalls.delete(operation));
+  return raceWithTimeout(settled, 1200, null);
 }
 
-function pageFillSelector(selector, text, clear, pressEnter, index, blurMode) {
-  function deepQueryAll(root, sel, acc) {
-    try {
-      for (const el of root.querySelectorAll(sel)) acc.push(el);
-    } catch {}
-    for (const el of root.querySelectorAll("*")) {
-      if (el.shadowRoot) deepQueryAll(el.shadowRoot, sel, acc);
+function syncDiagnostics(enabled) {
+  diagnosticsWanted = enabled;
+  diagnosticsTask = diagnosticsTask.catch(() => {}).then(async () => {
+    if (!chrome.scripting?.registerContentScripts || enabled !== diagnosticsWanted) return true;
+    const ids = [DIAGNOSTICS_ID];
+    if (enabled) {
+      const installed = await chrome.scripting.getRegisteredContentScripts({ids});
+      if (installed.length || !diagnosticsWanted) return true;
+      await chrome.storage.local.set({diagnosticsCleanupPending:true});
+      await chrome.scripting.registerContentScripts([{
+        id: DIAGNOSTICS_ID, matches:["http://*/*", "https://*/*"], js:["background.js"],
+        world:"MAIN", runAt:"document_start", persistAcrossSessions:true,
+      }]);
+      if (!diagnosticsWanted) return true;
+      const tabs = await raceWithTimeout(chrome.tabs.query({}), 1200, []);
+      if (diagnosticsWanted) await Promise.allSettled(tabs.filter(eligibleDocument).map(t => installDiagnostics(t.id)));
+      return true;
     }
-    return acc;
-  }
-  const found = deepQueryAll(document, selector, []);
-  const idx = Math.max(0, Number(index) || 0);
-  if (idx >= found.length) {
-    return { ok: false, error: `Selector '${selector}' matched ${found.length} element(s); index ${idx} out of range.` };
-  }
-  const el = found[idx];
-  try { el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" }); } catch {}
-  try { el.focus({ preventScroll: true }); } catch { try { el.focus(); } catch {} }
-
-  const strText = String(text ?? "");
-  let valueAfter = null;
-
-  if (el.isContentEditable) {
-    const nextVal = clear ? strText : String(el.textContent || "") + strText;
-    el.textContent = nextVal;
-    try {
-      el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data: strText, inputType: "insertText" }));
-    } catch {
-      el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
-    }
-    el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
-    valueAfter = String(el.innerText || el.textContent || "");
-  } else {
-    const prevVal = String(el.value ?? "");
-    const nextVal = clear ? strText : prevVal + strText;
-    const tag = (el.tagName || "").toUpperCase();
-    const proto =
-      tag === "TEXTAREA"
-        ? HTMLTextAreaElement.prototype
-        : tag === "SELECT"
-        ? HTMLSelectElement.prototype
-        : HTMLInputElement.prototype;
-    const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
-    if (setter) setter.call(el, nextVal);
-    else el.value = nextVal;
-    // Reset React 16+ internal value tracker so controlled inputs ALWAYS fire onChange
-    try {
-      const tracker = el._valueTracker;
-      if (tracker && typeof tracker.setValue === "function") {
-        tracker.setValue(prevVal);
-      }
-    } catch {}
-    try {
-      el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data: strText, inputType: "insertText" }));
-    } catch {
-      el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
-    }
-    el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
-    valueAfter = el.type === "password" && el.value ? "***" : String(el.value ?? "");
-  }
-
-  if (pressEnter) {
-    el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, composed: true }));
-    el.dispatchEvent(new KeyboardEvent("keypress", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, composed: true }));
-    el.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, composed: true }));
-    if (el.form && typeof el.form.requestSubmit === "function") {
-      try { el.form.requestSubmit(); } catch {}
-    }
-  }
-
-  // Smart blur: fire blur for normal React controlled inputs so validation runs,
-  // but skip auto-blur for autocomplete/combobox inputs so dropdown menus stay open!
-  const role = (el.getAttribute("role") || "").toLowerCase();
-  const isCombobox =
-    role === "combobox" ||
-    el.hasAttribute("aria-autocomplete") ||
-    (el.getAttribute("aria-haspopup") || "").toLowerCase() === "listbox" ||
-    Boolean(el.closest('[role="combobox"], .ant-select, [class*="select-selector"]'));
-  const shouldBlur = blurMode === true || (blurMode === null && !isCombobox && !pressEnter);
-  if (shouldBlur) {
-    try { el.dispatchEvent(new FocusEvent("blur", { bubbles: false, composed: true })); } catch {}
-    try { el.dispatchEvent(new FocusEvent("focusout", { bubbles: true, composed: true })); } catch {}
-  }
-
-  return {
-    ok: true,
-    filled: true,
-    tag: (el.tagName || "").toLowerCase(),
-    value_after: valueAfter,
-    blurred: shouldBlur,
-  };
-}
-
-function pageSnapshotForm(scopeSelector, limit) {
-  const norm = (s) => String(s || "").replace(/\s+/g, " ").trim();
-  const cap = Math.max(1, Math.min(150, Number(limit) || 80));
-
-  function deepQueryFirst(root, sel) {
-    try {
-      const hit = root.querySelector(sel);
-      if (hit) return hit;
-    } catch {}
-    for (const el of root.querySelectorAll("*")) {
-      if (el.shadowRoot) {
-        const inner = deepQueryFirst(el.shadowRoot, sel);
-        if (inner) return inner;
-      }
-    }
-    return null;
-  }
-
-  function isVisible(el) {
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return false;
-    const cs = window.getComputedStyle(el);
-    if (cs.display === "none" || cs.visibility === "hidden") return false;
-    if (parseFloat(cs.opacity || "1") <= 0) return false;
-    return true;
-  }
-
-  function cssEscapeIdent(s) {
-    if (typeof CSS !== "undefined" && CSS.escape) return CSS.escape(s);
-    return String(s).replace(/([^\w-])/g, "\\$1");
-  }
-
-  function buildSelector(el) {
-    if (el.id) {
-      const idSel = "#" + cssEscapeIdent(el.id);
+    // Unregistering only affects future documents. Remember unfinished cleanup
+    // across worker restarts and retry even after successful unregistration.
+    let dirty = (await chrome.storage.local.get({diagnosticsCleanupPending:false})).diagnosticsCleanupPending;
+    for (let attempt = 0; attempt < 2 && !diagnosticsWanted; ++attempt) {
+      let unregistered = false;
       try {
-        if (document.querySelectorAll(idSel).length === 1) return idSel;
-      } catch {}
-    }
-    const tag = (el.tagName || "").toLowerCase();
-    const name = el.getAttribute("name");
-    if (name) {
-      const nSel = `${tag}[name="${name.replace(/"/g, '\\"')}"]`;
-      try {
-        if (document.querySelectorAll(nSel).length === 1) return nSel;
-      } catch {}
-    }
-    const tid = el.getAttribute("data-testid") || el.getAttribute("data-test-id");
-    if (tid) {
-      const tSel = `[data-testid="${tid.replace(/"/g, '\\"')}"]`;
-      try {
-        if (document.querySelectorAll(tSel).length === 1) return tSel;
-      } catch {}
-    }
-    // Compact nth-of-type path up to 4 levels
-    const parts = [];
-    let cur = el;
-    let depth = 0;
-    while (cur && cur.nodeType === 1 && cur !== document.body && depth < 4) {
-      if (cur.id) {
-        parts.unshift("#" + cssEscapeIdent(cur.id));
-        break;
-      }
-      const t = cur.tagName.toLowerCase();
-      let nth = 1;
-      let sib = cur.previousElementSibling;
-      while (sib) {
-        if (sib.tagName === cur.tagName) nth++;
-        sib = sib.previousElementSibling;
-      }
-      parts.unshift(`${t}:nth-of-type(${nth})`);
-      cur = cur.parentElement;
-      depth++;
-    }
-    return parts.join(" > ") || tag;
-  }
-
-  function findFormItemContainer(el) {
-    return el.closest(
-      '.ant-form-item, .ud__form-item, .atsx-form-item, [class*="form-item"], [class*="formItem"], [class*="field-wrapper"], [class*="FormItem"], fieldset, .form-group'
-    );
-  }
-
-  function extractLabel(el, container) {
-    if (el.id) {
-      try {
-        const lbl = document.querySelector(`label[for="${cssEscapeIdent(el.id)}"]`);
-        if (lbl) {
-          const t = norm(lbl.innerText || lbl.textContent);
-          if (t) return t.slice(0, 80);
+        const installed = await chrome.scripting.getRegisteredContentScripts({ids});
+        if (installed.length) {
+          dirty = true;
+          await chrome.storage.local.set({diagnosticsCleanupPending:true});
+          await chrome.scripting.unregisterContentScripts({ids});
         }
-      } catch {}
-    }
-    const wrapLabel = el.closest("label");
-    if (wrapLabel) {
-      const clone = wrapLabel.cloneNode(true);
-      clone.querySelectorAll("input,textarea,select").forEach((n) => n.remove());
-      const t = norm(clone.textContent);
-      if (t) return t.slice(0, 80);
-    }
-    const ariaLbl = norm(el.getAttribute("aria-label") || "");
-    if (ariaLbl) return ariaLbl.slice(0, 80);
-    const labelledBy = el.getAttribute("aria-labelledby");
-    if (labelledBy) {
-      const txt = labelledBy
-        .split(/\s+/)
-        .map((id) => norm((document.getElementById(id) || {}).innerText || ""))
-        .filter(Boolean)
-        .join(" ");
-      if (txt) return txt.slice(0, 80);
-    }
-    if (container) {
-      const lblNode = container.querySelector(
-        'label, .ant-form-item-label, [class*="form-item-label"], [class*="label"], [class*="title"], legend'
-      );
-      if (lblNode && !lblNode.contains(el)) {
-        const t = norm(lblNode.innerText || lblNode.textContent);
-        if (t && t.length <= 80) return t;
+        unregistered = true;
+      } catch { dirty = true; }
+      if (!dirty && !pendingInstalls.size) return true;
+      if (diagnosticsWanted) return true;
+      const tabs = await raceWithTimeout(chrome.tabs.query({}).catch(() => null), 1200, null);
+      if (tabs) {
+        const cleaned = await Promise.all(tabs.filter(eligibleDocument).map(t => removeDiagnostics(t.id)));
+        if (unregistered && cleaned.every(Boolean) && !pendingInstalls.size) {
+          await chrome.storage.local.set({diagnosticsCleanupPending:false});
+          return true;
+        }
       }
+      if (!attempt) await sleepMs(100);
     }
-    const ph = norm(el.getAttribute("placeholder") || "");
-    if (ph) return ph.slice(0, 80);
-    return norm(el.getAttribute("name") || el.id || "");
-  }
-
-  function extractRequired(el, container, labelText) {
-    if (el.required || el.getAttribute("aria-required") === "true") return true;
-    if (labelText && (labelText.startsWith("*") || labelText.endsWith("*"))) return true;
-    if (container) {
-      if (container.querySelector('.ant-form-item-required, [class*="required"]')) return true;
-    }
+    // The keep-alive alarm will re-enter this branch while disabled.
+    await chrome.storage.local.set({diagnosticsCleanupPending:true});
     return false;
-  }
-
-  function extractError(el, container) {
-    const errId = el.getAttribute("aria-errormessage");
-    if (errId) {
-      const node = document.getElementById(errId);
-      if (node && isVisible(node)) {
-        const t = norm(node.innerText || node.textContent);
-        if (t) return t.slice(0, 120);
-      }
-    }
-    if (container) {
-      const errNode = container.querySelector(
-        '.ant-form-item-explain-error, [role="alert"], [class*="error-msg"], [class*="error-tip"], [class*="errorMessage"], [class*="invalid-feedback"], [class*="field-error"]'
-      );
-      if (errNode && isVisible(errNode)) {
-        const t = norm(errNode.innerText || errNode.textContent);
-        if (t) return t.slice(0, 120);
-      }
-    }
-    if (el.getAttribute("aria-invalid") === "true") return "invalid";
-    return "";
-  }
-
-  const root = scopeSelector ? deepQueryFirst(document, scopeSelector) : document;
-  if (!root) return { ok: false, error: `Scope selector '${scopeSelector}' not found.` };
-
-  const allControls = [];
-  const allButtons = [];
-  const CONTROL_SEL =
-    'input:not([type="hidden"]):not([type="button"]):not([type="submit"]):not([type="reset"]), textarea, select, [contenteditable="true"], [role="combobox"], [role="textbox"], [role="checkbox"], [role="radio"], [role="switch"]';
-  const BUTTON_SEL = 'button, input[type="submit"], input[type="button"], [role="button"]';
-
-  function collect(node) {
-    try {
-      for (const el of node.querySelectorAll(CONTROL_SEL)) allControls.push(el);
-    } catch {}
-    try {
-      for (const el of node.querySelectorAll(BUTTON_SEL)) allButtons.push(el);
-    } catch {}
-    for (const el of node.querySelectorAll("*")) {
-      if (el.shadowRoot) collect(el.shadowRoot);
-    }
-  }
-  collect(root);
-
-  const fields = [];
-  const seen = new Set();
-  for (const el of allControls) {
-    if (fields.length >= cap) break;
-    if (seen.has(el)) continue;
-    const tag = (el.tagName || "").toLowerCase();
-    const type = tag === "input" ? (el.getAttribute("type") || "text").toLowerCase() : tag === "textarea" || tag === "select" ? tag : (el.getAttribute("role") || "contenteditable");
-    const vis = isVisible(el);
-    // Keep visually hidden <input type="file"> (common in AntD/Beisen/Lark upload widgets!)
-    if (!vis && type !== "file") continue;
-    // Skip custom role wrapper if it wraps an already-captured native input
-    if (tag !== "input" && tag !== "textarea" && tag !== "select" && el.querySelector("input, textarea, select")) {
-      continue;
-    }
-    seen.add(el);
-    const container = findFormItemContainer(el);
-    const label = extractLabel(el, container);
-    const required = extractRequired(el, container, label);
-    const err = extractError(el, container);
-
-    let val = "";
-    if (type === "password") {
-      val = el.value ? "***" : "";
-    } else if (type === "checkbox" || type === "radio" || type === "switch") {
-      const checked = tag === "input" ? Boolean(el.checked) : el.getAttribute("aria-checked") === "true";
-      val = checked ? (el.value && el.value !== "on" ? String(el.value) : "checked") : "";
-    } else if (type === "file") {
-      val = el.files && el.files.length ? Array.from(el.files).map((f) => f.name).join(", ") : "";
-    } else if (tag === "select") {
-      const opt = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
-      val = opt ? norm(opt.textContent) : String(el.value || "");
-    } else if (tag === "input" || tag === "textarea") {
-      val = String(el.value || "");
-      // For AntD/Lark custom select where input is search box and selected value sits in sibling tag
-      if (!val && container && (el.getAttribute("role") === "combobox" || el.closest(".ant-select, [class*='select']"))) {
-        const selWrap = el.closest(".ant-select, [class*='select']");
-        const selVal = selWrap && selWrap.querySelector(".ant-select-selection-item, [class*='select-value'], [class*='selection-item']");
-        if (selVal) val = norm(selVal.innerText || selVal.textContent);
-      }
-    } else {
-      val = norm(el.innerText || el.textContent || "");
-    }
-
-    const item = {
-      index: fields.length,
-      selector: buildSelector(el),
-      label: label.replace(/^\*\s*|\s*\*$/g, ""),
-      required,
-      type,
-      value: val.slice(0, 120),
-      error: err,
-    };
-    const ph = norm(el.getAttribute("placeholder") || "");
-    if (ph && ph !== item.label) item.placeholder = ph.slice(0, 80);
-    if (el.disabled || el.getAttribute("aria-disabled") === "true") item.disabled = true;
-    if (type === "file" && !vis) item.hidden_file_input = true;
-    if (tag === "select" && el.options && el.options.length) {
-      item.options = Array.from(el.options).slice(0, 12).map((o) => norm(o.textContent)).filter(Boolean);
-    }
-    fields.push(item);
-  }
-
-  const buttons = [];
-  const seenBtn = new Set();
-  for (const b of allButtons) {
-    if (buttons.length >= 25) break;
-    if (seenBtn.has(b) || !isVisible(b)) continue;
-    seenBtn.add(b);
-    const txt = norm(
-      (b.tagName || "").toLowerCase() === "input"
-        ? b.value || b.getAttribute("aria-label") || ""
-        : b.innerText || b.textContent || b.getAttribute("aria-label") || ""
-    );
-    if (!txt) continue;
-    const bObj = {
-      selector: buildSelector(b),
-      text: txt.slice(0, 60),
-    };
-    if (b.disabled || b.getAttribute("aria-disabled") === "true") bObj.disabled = true;
-    buttons.push(bObj);
-  }
-
-  const tabHidden = Boolean(document.hidden);
-  const res = {
-    ok: true,
-    url: location.href,
-    title: document.title || "",
-    tab_hidden: tabHidden,
-    field_count: fields.length,
-    fields,
-    button_count: buttons.length,
-    buttons,
-  };
-  if (tabHidden && fields.length === 0) {
-    res.hint = "tab_occluded_throttled";
-  }
-  return res;
+  });
+  return diagnosticsTask;
 }
 
-function pageWaitForProbe(selector, text, textGone, urlContains) {
-  function deepQueryAll(root, sel, acc) {
-    try {
-      for (const el of root.querySelectorAll(sel)) acc.push(el);
-    } catch {}
-    for (const el of root.querySelectorAll("*")) {
-      if (el.shadowRoot) deepQueryAll(el.shadowRoot, sel, acc);
-    }
-    return acc;
-  }
-  function isVisible(el) {
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return false;
-    const cs = window.getComputedStyle(el);
-    if (cs.display === "none" || cs.visibility === "hidden") return false;
-    if (parseFloat(cs.opacity || "1") <= 0) return false;
-    return true;
-  }
-
-  const curUrl = location.href || "";
-  const curTitle = document.title || "";
-  let bodyText = null;
-  const getBodyText = () => {
-    if (bodyText === null) {
-      bodyText = String((document.body && (document.body.innerText || document.body.textContent)) || "");
-    }
-    return bodyText;
-  };
-
-  let selectorMatched = true;
-  if (selector) {
-    const els = deepQueryAll(document, selector, []);
-    selectorMatched = els.some((el) => isVisible(el));
-  }
-  let textMatched = true;
-  if (text) {
-    textMatched = getBodyText().includes(String(text));
-  }
-  let textGoneMatched = true;
-  if (textGone) {
-    textGoneMatched = !getBodyText().includes(String(textGone));
-  }
-  let urlMatched = true;
-  if (urlContains) {
-    urlMatched = curUrl.toLowerCase().includes(String(urlContains).toLowerCase());
-  }
-
-  return {
-    ok: true,
-    matched: Boolean(selectorMatched && textMatched && textGoneMatched && urlMatched),
-    selector_matched: selectorMatched,
-    text_matched: textMatched,
-    text_gone_matched: textGoneMatched,
-    url_matched: urlMatched,
-    tab_hidden: Boolean(document.hidden),
-    url: curUrl,
-    title: curTitle,
-  };
+function readPageDiagnostics(action, limit) {
+  const observer = globalThis[Symbol.for("wgui.page.diagnostics.v1")];
+  const cap = Math.max(1, Math.min(100, Number(limit) || 30));
+  const rows = observer?.read?.();
+  const entries = Array.isArray(rows) ? rows.filter(r =>
+    action === "network_entries" ? (r.source === "xhr" || r.source === "fetch") :
+    r.source === "console" || r.source === "window" || r.source === "promise"
+  ).slice(-cap) : [];
+  return {ok:true, recording:Array.isArray(rows), entries};
 }
 
-function pageGetText(selector, includeLinks, maxChars) {
-  function deepQueryFirst(root, sel) {
-    try {
-      const hit = root.querySelector(sel);
-      if (hit) return hit;
-    } catch {}
-    for (const el of root.querySelectorAll("*")) {
-      if (el.shadowRoot) {
-        const inner = deepQueryFirst(el.shadowRoot, sel);
-        if (inner) return inner;
-      }
-    }
-    return null;
+async function diagnosticsForTab(tid, action, limit, check = () => {}) {
+  const network = action === "network_entries";
+  await ensureTabAwakeAndScriptable(tid, check);
+  // Neither world depends on the other. MAIN can be blocked or spoofed by the
+  // site, while performance entries from the isolated world remain usable.
+  const [main, isolated] = await Promise.allSettled([
+    runInTab(tid, readPageDiagnostics, [action, limit], "MAIN", {action, check, alreadyAwake:true, maxWaitMs:2500}),
+    network ? runInTab(tid, pageNetworkEntries, [limit], "ISOLATED", {action, check, alreadyAwake:true, maxWaitMs:2500}) : null,
+  ]);
+  const history = main.value?.ok === true && Array.isArray(main.value.entries) ? main.value : null;
+  const timing = isolated.value?.ok === true && Array.isArray(isolated.value.entries) ? isolated.value : null;
+  if (!history && !timing) {
+    return {ok:false, tab_id:String(tid), bridge:"extension", error_code:"DIAGNOSTICS_UNAVAILABLE",
+            error:"Page diagnostics unavailable. Check the target tab and any open dialogs."};
   }
-  const root = selector ? deepQueryFirst(document, selector) : document.body;
-  if (!root) return { ok: false, error: `Selector '${selector}' not found.` };
-  const cap = Math.max(500, Math.min(200000, Number(maxChars) || 30000));
-  const raw = String(root.innerText || root.textContent || "").trim();
-  const truncated = raw.length > cap;
-  const text = truncated ? raw.slice(0, cap) : raw;
-  const tabHidden = Boolean(document.hidden);
-  const out = {
-    ok: true,
-    title: document.title || "",
-    url: location.href,
-    tab_hidden: tabHidden,
-    text,
-    truncated,
-    total_chars: raw.length,
-  };
-  if (tabHidden && raw.length < 40) {
-    out.hint = "tab_occluded_throttled";
-  }
-  if (includeLinks) {
-    const links = [];
-    for (const a of root.querySelectorAll("a[href]")) {
-      if (links.length >= 100) break;
-      const lbl = String(a.innerText || a.textContent || "").trim().slice(0, 100);
-      if (lbl || a.href) links.push({ text: lbl, href: a.href });
-    }
-    out.links = links;
-  }
-  return out;
+  const state = {ok:true, tab_id:String(tid), bridge:"extension", recording:history?.recording === true};
+  const records = scrubDiagnostics(history?.entries, network, limit);
+  if (state.recording) state.source = "page_history";
+  else state.note = "No history for this page. Enable the extension and reload the tab to record errors.";
+  if (!network) return {...state, logs:records, count:records.length};
+  if (!timing) state.note = "Resource timing unavailable. Only recorded fetch and XHR errors are available.";
+  const entries = (timing?.entries || []).map(e => ({...e, name:diagnosticsURL(e.name)}));
+  return {...state, entries, count:entries.length, errors:records, error_count:records.length};
 }
 
 function pageNetworkEntries(limit) {
@@ -2063,6 +1595,7 @@ function pageNetworkEntries(limit) {
 }
 
 async function pageEvalJs(expression, awaitPromise, timeoutMs) {
+  let compiled = false;
   function safeSerialize(val) {
     if (val === undefined) return null;
     if (val === null || typeof val === "boolean" || typeof val === "number" || typeof val === "string") return val;
@@ -2080,6 +1613,7 @@ async function pageEvalJs(expression, awaitPromise, timeoutMs) {
   }
   try {
     const fn = new Function(`return (\n${expression}\n);`);
+    compiled = true;
     let val = fn();
     const shouldAwait = awaitPromise !== false;
     if (shouldAwait && val !== null && (typeof val === "object" || typeof val === "function") && typeof val.then === "function") {
@@ -2107,6 +1641,7 @@ async function pageEvalJs(expression, awaitPromise, timeoutMs) {
       error: String(err && err.message ? err.message : err),
       tab_hidden: tabHidden,
     };
+    if (!compiled) out.compile_failed = true;
     if (tabHidden && err && err._wguiTimedOut) {
       out.hint = "tab_occluded_throttled";
     }
@@ -2114,1103 +1649,33 @@ async function pageEvalJs(expression, awaitPromise, timeoutMs) {
   }
 }
 
-function pagePrepareSelectTrigger(selector, label, index, optionTexts, multiple, exact) {
-  const norm = (s) => String(s || "").replace(/\s+/g, " ").trim();
-  function deepQueryAll(root, sel, acc) {
-    try {
-      for (const el of root.querySelectorAll(sel)) acc.push(el);
-    } catch {}
-    for (const el of root.querySelectorAll("*")) {
-      if (el.shadowRoot) deepQueryAll(el.shadowRoot, sel, acc);
-    }
-    return acc;
-  }
-  function isVisible(el) {
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return false;
-    const cs = window.getComputedStyle(el);
-    if (cs.display === "none" || cs.visibility === "hidden") return false;
-    if (parseFloat(cs.opacity || "1") <= 0) return false;
-    return true;
-  }
-  function findTriggerByLabel(lblText) {
-    const needle = norm(lblText).toLowerCase();
-    if (!needle) return null;
-    const containers = deepQueryAll(
-      document,
-      '.ant-form-item, .el-form-item, .mtd-form-item, .ud__form-item, .atsx-form-item, [class*="form-item"], [class*="formItem"], [class*="FormItem"], [class*="field-wrapper"], fieldset, .form-group',
-      []
-    );
-    const TRIGGER_SEL =
-      'select, .ant-select-selector, .ant-select, .el-select, .mtd-select, .ud__select, [role="combobox"], [aria-haspopup="listbox"], [class*="select-selector"], [class*="select-trigger"], [class*="select"]';
-    for (const cont of containers) {
-      const lblEl = cont.querySelector(
-        'label, .ant-form-item-label, .el-form-item__label, [class*="form-item-label"], [class*="label"], legend'
-      );
-      if (!lblEl) continue;
-      const t = norm(lblEl.innerText || lblEl.textContent).replace(/^\*\s*|\s*\*$/g, "").toLowerCase();
-      if (!t) continue;
-      if (t === needle || t.includes(needle)) {
-        const trig = cont.querySelector(TRIGGER_SEL);
-        if (trig && isVisible(trig)) return { el: trig, container: cont };
-      }
-    }
-    // Fallback: label[for=...]
-    for (const lblEl of deepQueryAll(document, "label", [])) {
-      const t = norm(lblEl.innerText || lblEl.textContent).replace(/^\*\s*|\s*\*$/g, "").toLowerCase();
-      if (t === needle || t.includes(needle)) {
-        const f = lblEl.getAttribute("for");
-        if (f) {
-          const target = document.getElementById(f);
-          if (target) return { el: target, container: target.closest("form, div") };
-        }
-        const nested = lblEl.querySelector(TRIGGER_SEL);
-        if (nested) return { el: nested, container: lblEl };
-      }
-    }
-    return null;
-  }
-
-  let el = null;
-  let container = null;
-  const idx = Math.max(0, Number(index) || 0);
-  if (selector) {
-    const found = deepQueryAll(document, selector, []);
-    if (idx < found.length) {
-      el = found[idx];
-      container = el.closest(
-        '.ant-select, .el-select, .mtd-select, .ud__select, .ant-form-item, .el-form-item, [class*="select"], [class*="form-item"]'
-      ) || el.parentElement;
-    }
-  } else if (label) {
-    const hit = findTriggerByLabel(label);
-    if (hit) {
-      el = hit.el;
-      container = hit.container;
-    }
-  }
-  if (!el) {
-    return {
-      ok: false,
-      error: selector
-        ? `No select trigger matched selector '${selector}' (index=${idx}).`
-        : `No select trigger found for label '${label}'.`,
-    };
-  }
-
-  // Native <select> fast path (handles single & multiple cleanly without portal UI)
-  if ((el.tagName || "").toLowerCase() === "select") {
-    const targets = Array.isArray(optionTexts) ? optionTexts.map(norm).filter(Boolean) : [norm(optionTexts)].filter(Boolean);
-    const isMulti = Boolean(multiple || el.multiple);
-    const opts = Array.from(el.options || []);
-    const matched = [];
-    if (isMulti) {
-      for (const o of opts) o.selected = false;
-    }
-    for (const t of targets) {
-      const low = t.toLowerCase();
-      let pick = opts.find((o) => norm(o.textContent).toLowerCase() === low || String(o.value || "").toLowerCase() === low);
-      if (!pick && !exact) {
-        pick = opts.find((o) => norm(o.textContent).toLowerCase().includes(low));
-      }
-      if (!pick) {
-        return {
-          ok: false,
-          error: `Option '${t}' not found in native <select>. Available: ${opts.slice(0, 12).map((o) => norm(o.textContent)).join(", ")}`,
-        };
-      }
-      pick.selected = true;
-      matched.push(norm(pick.textContent));
-      if (!isMulti) {
-        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
-        if (setter) setter.call(el, pick.value);
-        else el.value = pick.value;
-      }
-    }
-    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
-    el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
-    try { el.dispatchEvent(new FocusEvent("blur", { bubbles: false, composed: true })); } catch {}
-    const selectedNow = Array.from(el.selectedOptions || []).map((o) => norm(o.textContent));
-    return {
-      ok: true,
-      native_done: true,
-      selected: matched,
-      value_after: selectedNow.join(", "),
-      tab_hidden: Boolean(document.hidden),
-      tag: "select",
-    };
-  }
-
-  // Custom dropdown trigger (AntD / ElementUI / Formily / MTD / Lark / Beisen / ARIA combobox)
-  const clickTarget =
-    el.querySelector(".ant-select-selector, [class*='select-selector'], [role='combobox']") || el;
-  try { clickTarget.scrollIntoView({ block: "center", inline: "center", behavior: "instant" }); } catch {}
-  try { clickTarget.focus({ preventScroll: true }); } catch {}
-  const r = clickTarget.getBoundingClientRect();
-  const cx = r.left + r.width / 2;
-  const cy = r.top + r.height / 2;
-  const inViewport = r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx <= window.innerWidth && cy <= window.innerHeight;
-  window.__wguiLastSelectTrigger = clickTarget;
-  window.__wguiLastSelectContainer =
-    clickTarget.closest('.ant-select, .el-select, .mtd-select, .ud__select, [class*="select"]') || container || clickTarget;
-  const searchInput =
-    (clickTarget.tagName && clickTarget.tagName.toLowerCase() === "input" ? clickTarget : null) ||
-    window.__wguiLastSelectContainer.querySelector('input:not([readonly]):not([type="hidden"])');
-  return {
-    ok: true,
-    native_done: false,
-    tab_hidden: Boolean(document.hidden),
-    in_viewport: inViewport,
-    cx,
-    cy,
-    w: r.width,
-    h: r.height,
-    has_search_input: Boolean(searchInput && !searchInput.disabled),
-    tag: (clickTarget.tagName || "").toLowerCase(),
-  };
-}
-
-function pageFilterSelectInput(queryText) {
-  const cont = window.__wguiLastSelectContainer || window.__wguiLastSelectTrigger;
-  if (!cont) return { ok: false };
-  const inp =
-    (cont.tagName && cont.tagName.toLowerCase() === "input" ? cont : null) ||
-    cont.querySelector('input:not([readonly]):not([type="hidden"])');
-  if (!inp || inp.disabled) return { ok: false };
-  try { inp.focus({ preventScroll: true }); } catch {}
-  const prev = String(inp.value || "");
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-  if (setter) setter.call(inp, String(queryText || ""));
-  else inp.value = String(queryText || "");
+async function runDebuggerClickWithDeliveryProbe(tabId, cx, cy, timeoutMs, probeWorld, tabHidden, actionName, frameId = null, ref = null, check = () => {}) {
+  const id = newProbeId();
+  let probeArmed = false, origin;
   try {
-    if (inp._valueTracker && typeof inp._valueTracker.setValue === "function") inp._valueTracker.setValue(prev);
+    const armed = await runInTab(tabId, pageArmClickProbe, [id], probeWorld,
+      { frameId, check, action: actionName, maxWaitMs: 2000 });
+    origin = armed?.origin;
+    probeArmed = armed?.ok === true;
   } catch {}
-  try {
-    inp.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data: String(queryText || ""), inputType: "insertText" }));
-  } catch {
-    inp.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
-  }
-  return { ok: true };
-}
-
-function pageFindPortalOption(optionText, exact) {
-  const norm = (s) => String(s || "").replace(/\s+/g, " ").trim();
-  const needle = norm(optionText);
-  const needleLow = needle.toLowerCase();
-  function isVisible(el) {
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return false;
-    const cs = window.getComputedStyle(el);
-    if (cs.display === "none" || cs.visibility === "hidden") return false;
-    if (parseFloat(cs.opacity || "1") <= 0) return false;
-    return true;
-  }
-  const OPT_SEL = [
-    ".ant-select-item-option",
-    ".ant-select-dropdown-menu-item",
-    ".ant-cascader-menu-item",
-    ".el-select-dropdown__item",
-    ".mtd-option",
-    ".ud__select__option",
-    '[role="option"]',
-    '[role="menuitem"]',
-    '[role="menuitemradio"]',
-    '[role="menuitemcheckbox"]',
-    '[class*="select-item"]',
-    '[class*="select-option"]',
-    '[class*="dropdown-item"]',
-    '[class*="option-item"]',
-    'li[class*="option"]',
-  ].join(", ");
-
-  const all = [];
-  function collect(root) {
-    try {
-      for (const el of root.querySelectorAll(OPT_SEL)) all.push(el);
-    } catch {}
-    for (const el of root.querySelectorAll("*")) {
-      if (el.shadowRoot) collect(el.shadowRoot);
-    }
-  }
-  collect(document);
-
-  const visibleSamples = [];
-  const matches = [];
-  const seen = new Set();
-  for (const el of all) {
-    if (seen.has(el) || !isVisible(el)) continue;
-    seen.add(el);
-    if (
-      el.getAttribute("aria-disabled") === "true" ||
-      String(el.className || "").includes("disabled")
-    ) {
-      continue;
-    }
-    const lbl = norm(el.innerText || el.textContent || el.getAttribute("title") || "");
-    if (!lbl || lbl.length > 200) continue;
-    if (visibleSamples.length < 12) visibleSamples.push(lbl);
-    const low = lbl.toLowerCase();
-    const isExact = low === needleLow;
-    if (exact && !isExact) continue;
-    if (!exact && !low.includes(needleLow)) continue;
-    const r = el.getBoundingClientRect();
-    matches.push({ el, lbl, isExact, len: lbl.length, area: Math.max(1, r.width * r.height) });
-  }
-  if (!matches.length) {
-    return { ok: true, found: false, tab_hidden: Boolean(document.hidden), visible_options: visibleSamples };
-  }
-  matches.sort((a, b) => {
-    if (a.isExact !== b.isExact) return a.isExact ? -1 : 1;
-    if (a.len !== b.len) return a.len - b.len;
-    return a.area - b.area;
-  });
-  const chosen = matches[0];
-  try { chosen.el.scrollIntoView({ block: "nearest", inline: "center", behavior: "instant" }); } catch {}
-  const r = chosen.el.getBoundingClientRect();
-  const cx = r.left + r.width / 2;
-  const cy = r.top + r.height / 2;
-  const inViewport = r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx <= window.innerWidth && cy <= window.innerHeight;
-  window.__wguiLastSelectOption = chosen.el;
-  return {
-    ok: true,
-    found: true,
-    text: chosen.lbl,
-    exact_match: chosen.isExact,
-    tab_hidden: Boolean(document.hidden),
-    in_viewport: inViewport,
-    cx,
-    cy,
-    w: r.width,
-    h: r.height,
-  };
-}
-
-function pageReadSelectValue() {
-  const norm = (s) => String(s || "").replace(/\s+/g, " ").trim();
-  const cont = window.__wguiLastSelectContainer || window.__wguiLastSelectTrigger;
-  if (!cont || !cont.isConnected) return { value_after: "" };
-  const tags = Array.from(
-    cont.querySelectorAll(
-      '.ant-select-selection-item, .el-select__tags-text, .mtd-select-tag, .ud__select__tag, [class*="selection-item"], [class*="select-value"], [class*="tag-content"]'
-    )
-  )
-    .map((el) => norm(el.innerText || el.textContent || el.getAttribute("title") || ""))
-    .filter(Boolean);
-  if (tags.length) return { value_after: Array.from(new Set(tags)).join(", ") };
-  const inp = cont.querySelector("input");
-  if (inp && inp.value) return { value_after: norm(inp.value) };
-  return { value_after: norm(cont.innerText || cont.textContent || "").slice(0, 120) };
-}
-
-async function pageSetDate(selector, label, values, index, pressEnter) {
-  const norm = (s) => String(s || "").replace(/\s+/g, " ").trim();
-  const waitTick = () =>
-    new Promise((resolve) => {
-      try {
-        const mc = new MessageChannel();
-        mc.port1.onmessage = () => resolve();
-        mc.port2.postMessage(0);
-      } catch {
-        setTimeout(resolve, 0);
-      }
-    });
-  const waitRender = async (ms = 45) => {
-    // In background tabs (document.hidden === true), Chrome clamps setTimeout to >=1000ms.
-    // Use unthrottled MessageChannel macrotasks for fast React/DOM ticks, keeping setTimeout for foreground async waits.
-    if (document.hidden) {
-      await waitTick();
-      await waitTick();
-      return;
-    }
-    await new Promise((resolve) => {
-      setTimeout(resolve, ms);
-    });
-  };
-
-  function flushCalendarAnimations(rootEl) {
-    if (!rootEl || !rootEl.isConnected) return;
-    const targets = [rootEl];
-    try {
-      for (const child of rootEl.querySelectorAll('[class*="-enter"], [class*="-leave"], [class*="-appear"]')) {
-        targets.push(child);
-      }
-    } catch {}
-    for (const el of targets) {
-      for (const evName of ["animationend", "webkitAnimationEnd", "transitionend"]) {
-        try {
-          el.dispatchEvent(new Event(evName, { bubbles: true }));
-        } catch {}
-      }
-    }
-  }
-
-  function deepQueryAll(root, sel, acc) {
-    try {
-      for (const el of root.querySelectorAll(sel)) acc.push(el);
-    } catch {}
-    for (const el of root.querySelectorAll("*")) {
-      if (el.shadowRoot) deepQueryAll(el.shadowRoot, sel, acc);
-    }
-    return acc;
-  }
-
-  const ENTER_ANIM_CLASS_RE = /(?:^|\s)[\w-]+-(?:enter|appear)(?:-active)?(?:\s|$)/;
-  const LEAVE_ANIM_CLASS_RE = /(?:^|\s)[\w-]+-leave(?:-active|-to)?(?:\s|$)/;
-  const HIDDEN_CAL_CLASS_RE = /\b(ant-calendar-picker-container-hidden|ant-picker-dropdown-hidden)\b/;
-
-  function isVisible(el, allowEnterOpacityZero = false) {
-    if (!el || !el.isConnected) return false;
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return false;
-    let cur = el;
-    while (cur && cur.nodeType === 1) {
-      if (cur.hidden === true) return false;
-      const clsStr = typeof cur.className === "string" ? cur.className : "";
-      if (HIDDEN_CAL_CLASS_RE.test(clsStr)) return false;
-      const cs = window.getComputedStyle(cur);
-      if (cs.display === "none" || cs.visibility === "hidden") return false;
-      if (parseFloat(cs.opacity || "1") <= 0) {
-        const isEntering = allowEnterOpacityZero || ENTER_ANIM_CLASS_RE.test(clsStr);
-        if (!isEntering) return false;
-      }
-      if (cur === document.body || cur === document.documentElement) break;
-      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
-    }
-    return true;
-  }
-
-  function parseDateParts(raw) {
-    let s = norm(raw);
-    if (!s) return { kind: "empty", canonical: "" };
-    // Normalize Chinese dates ("2027年6月30日", "2019年9月") & separators ("/", ".")
-    s = s.replace(/年/g, "-").replace(/月/g, "-").replace(/日/g, "").replace(/[/.]/g, "-").replace(/-+$/g, "");
-    const mFull = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:\b|T|\s)/) || s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
-    if (mFull) {
-      const y = Number(mFull[1]);
-      const mo = Number(mFull[2]);
-      const d = Number(mFull[3]);
-      const pad2 = (n) => (n < 10 ? "0" + n : String(n));
-      return { kind: "date", year: y, month: mo, day: d, canonical: `${y}-${pad2(mo)}-${pad2(d)}` };
-    }
-    const mYm = s.match(/^(\d{4})-(\d{1,2})$/);
-    if (mYm) {
-      const y = Number(mYm[1]);
-      const mo = Number(mYm[2]);
-      const pad2 = (n) => (n < 10 ? "0" + n : String(n));
-      return { kind: "month", year: y, month: mo, canonical: `${y}-${pad2(mo)}` };
-    }
-    const mY = s.match(/^(\d{4})$/);
-    if (mY) {
-      return { kind: "year", year: Number(mY[1]), canonical: mY[1] };
-    }
-    return { kind: "raw", canonical: s.toLowerCase() };
-  }
-
-  function datesMatch(actual, expected) {
-    const a = parseDateParts(actual);
-    const e = parseDateParts(expected);
-    if (!a.canonical || !e.canonical) return false;
-    return a.canonical === e.canonical;
-  }
-
-  function readInputValues(inpList, expectedCount) {
-    const count = Math.max(1, Math.min(expectedCount, inpList.length));
-    const vals = [];
-    for (let i = 0; i < count; i++) {
-      vals.push(String(inpList[i].value || "").trim());
-    }
-    return vals;
-  }
-
-  function allValuesMatch(actualVals, expectedVals) {
-    if (!actualVals.length || !expectedVals.length) return false;
-    if (expectedVals.length > 1 && actualVals.length === 1) {
-      const parts = actualVals[0].split(/\s*(?:~|至|\bto\b)\s*/i).map((p) => p.trim()).filter(Boolean);
-      if (parts.length >= expectedVals.length) {
-        return expectedVals.every((ev, idx) => datesMatch(parts[idx], ev));
-      }
-      return false;
-    }
-    if (actualVals.length < expectedVals.length) return false;
-    return expectedVals.every((ev, idx) => datesMatch(actualVals[idx], ev));
-  }
-
-  function getVisibleCalendarContainers(includeLeaving = false) {
-    const cands = deepQueryAll(
-      document,
-      ".ant-calendar-picker-container, .ant-picker-dropdown, .el-picker-panel",
-      []
-    );
-    return cands.filter((c) => {
-      const clsStr = typeof c.className === "string" ? c.className : "";
-      if (!includeLeaving && LEAVE_ANIM_CLASS_RE.test(clsStr)) return false;
-      return isVisible(c, true);
-    });
-  }
-
-  function dispatchClick(el) {
-    if (!el) return;
-    try { el.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" }); } catch {}
-    const r = el.getBoundingClientRect();
-    const cx = r.left + r.width / 2;
-    const cy = r.top + r.height / 2;
-    const common = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 1 };
-    try { el.dispatchEvent(new PointerEvent("pointerdown", common)); } catch {}
-    try { el.dispatchEvent(new MouseEvent("mousedown", common)); } catch {}
-    try { el.dispatchEvent(new PointerEvent("pointerup", { ...common, buttons: 0 })); } catch {}
-    try { el.dispatchEvent(new MouseEvent("mouseup", { ...common, buttons: 0 })); } catch {}
-    try { el.click(); } catch {}
-  }
-
-  const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-
-  function setReactInputValue(inp, valStr, withEnter = false) {
-    const prev = String(inp.value || "");
-    try { inp.focus({ preventScroll: true }); } catch { try { inp.focus(); } catch {} }
-    if (nativeSetter) nativeSetter.call(inp, valStr);
-    else inp.value = valStr;
-    try {
-      if (inp._valueTracker && typeof inp._valueTracker.setValue === "function") inp._valueTracker.setValue(prev);
-    } catch {}
-    try {
-      inp.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data: valStr, inputType: "insertText" }));
-    } catch {
-      inp.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
-    }
-    inp.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
-    // React 15/16 fallback: invoke __reactEventHandlers$ / __reactProps$ onChange directly if synthetic listener did not react
-    if (withEnter) {
-      inp.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, composed: true }));
-      inp.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, composed: true }));
-    }
-  }
-
-  function invokeReactOnChangeFallback(inp) {
-    try {
-      const keys = Object.keys(inp);
-      for (const k of keys) {
-        if (k.startsWith("__reactEventHandlers") || k.startsWith("__reactProps")) {
-          const handlers = inp[k];
-          if (handlers && typeof handlers.onChange === "function") {
-            handlers.onChange({
-              target: inp,
-              currentTarget: inp,
-              type: "change",
-              persist: () => {},
-              preventDefault: () => {},
-              stopPropagation: () => {},
-            });
-            return true;
-          }
-        }
-      }
-    } catch {}
-    return false;
-  }
-
-  function parseMonthNumber(str) {
-    const s = norm(str).toLowerCase();
-    const numM = s.match(/(\d{1,2})/);
-    if (numM) {
-      const n = Number(numM[1]);
-      if (n >= 1 && n <= 12) return n;
-    }
-    const cnMap = {
-      "十二": 12, "十一": 11, "十": 10, "九": 9, "八": 8, "七": 7,
-      "六": 6, "五": 5, "四": 4, "三": 3, "二": 2, "一": 1,
-    };
-    for (const [k, v] of Object.entries(cnMap)) {
-      if (s.includes(k)) return v;
-    }
-    const enMap = {
-      jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
-      jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
-    };
-    for (const [k, v] of Object.entries(enMap)) {
-      if (s.includes(k)) return v;
-    }
-    return null;
-  }
-
-  function parseYearNumber(str) {
-    const m = norm(str).match(/(\d{4})/);
-    return m ? Number(m[1]) : null;
-  }
-
-  let inputs = [];
-  const idx = Math.max(0, Number(index) || 0);
-  if (selector) {
-    const found = deepQueryAll(document, selector, []);
-    if (idx < found.length) {
-      const target = found[idx];
-      if ((target.tagName || "").toLowerCase() === "input") {
-        inputs = [target];
-        if (values.length > 1) {
-          const wrap = target.closest(
-            '.ant-picker-range, .ant-calendar-picker, .el-date-editor--daterange, .el-date-editor--monthrange, [class*="range"]'
-          );
-          if (wrap) {
-            const multi = Array.from(wrap.querySelectorAll('input:not([type="hidden"])'));
-            if (multi.length >= 2) inputs = multi;
-          }
-        }
-      } else {
-        inputs = Array.from(target.querySelectorAll('input:not([type="hidden"])'));
-      }
-    }
-  } else if (label) {
-    const needle = norm(label).toLowerCase();
-    const containers = deepQueryAll(
-      document,
-      '.ant-form-item, .el-form-item, .mtd-form-item, .ud__form-item, [class*="form-item"], [class*="formItem"], fieldset, .form-group',
-      []
-    );
-    for (const cont of containers) {
-      const lblEl = cont.querySelector('label, .ant-form-item-label, .el-form-item__label, [class*="label"], legend');
-      if (!lblEl) continue;
-      const t = norm(lblEl.innerText || lblEl.textContent).replace(/^\*\s*|\s*\*$/g, "").toLowerCase();
-      if (t === needle || t.includes(needle)) {
-        const foundInputs = Array.from(cont.querySelectorAll('input:not([type="hidden"])')).filter(isVisible);
-        if (foundInputs.length) {
-          inputs = foundInputs;
-          break;
-        }
-      }
-    }
-  }
-  if (!inputs.length) {
-    return {
-      ok: false,
-      set_date: false,
-      error: selector
-        ? `No date input matched selector '${selector}' (index=${idx}).`
-        : `No date input found for label '${label}'.`,
-    };
-  }
-
-  // Snapshot already-visible calendar containers BEFORE touching anything so we only drive newly opened popups!
-  const preExistingContainers = new Set(getVisibleCalendarContainers(false));
-  const findNewlyOpenedContainer = () => {
-    const cur = getVisibleCalendarContainers(false);
-    const fresh = cur.filter((c) => !preExistingContainers.has(c));
-    return fresh.length ? fresh[fresh.length - 1] : null;
-  };
-
-  async function closeOpenedPopups() {
-    const getAnyNew = () => getVisibleCalendarContainers(true).filter((c) => !preExistingContainers.has(c));
-    let opened = getAnyNew();
-    if (!opened.length) return;
-
-    // 1. Flush any already-leaving CSS animation (AntD v3 rc-animate pauses slide-up-leave in background tabs!)
-    for (const c of opened) {
-      const clsStr = typeof c.className === "string" ? c.className : "";
-      if (LEAVE_ANIM_CLASS_RE.test(clsStr)) {
-        flushCalendarAnimations(c);
-      }
-    }
-    await waitTick();
-    opened = getAnyNew();
-    if (!opened.length) return;
-
-    // 2. Dispatch external mousedown + mouseup + click on document.body (AntD v3 rc-trigger listens on document mousedown!)
-    const blankEv = { bubbles: true, cancelable: true, composed: true, clientX: 1, clientY: 1, button: 0, buttons: 1 };
-    const outsideTargets = [];
-    if (document.body) outsideTargets.push(document.body);
-    try {
-      const topEl = document.elementFromPoint(1, 1);
-      if (topEl && topEl !== document.body && !opened.some((c) => c.contains(topEl)) && !topEl.closest("button, a, input, select, textarea")) {
-        outsideTargets.push(topEl);
-      }
-    } catch {}
-    for (const target of outsideTargets) {
-      try { target.dispatchEvent(new PointerEvent("pointerdown", blankEv)); } catch {}
-      try { target.dispatchEvent(new MouseEvent("mousedown", blankEv)); } catch {}
-      try { target.dispatchEvent(new PointerEvent("pointerup", { ...blankEv, buttons: 0 })); } catch {}
-      try { target.dispatchEvent(new MouseEvent("mouseup", { ...blankEv, buttons: 0 })); } catch {}
-      try { target.dispatchEvent(new MouseEvent("click", { ...blankEv, buttons: 0 })); } catch {}
-    }
-
-    // 3. Also send Escape + blur for pickers that dismiss via Escape key
-    const escInit = { key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true, composed: true };
-    const escTargets = [document.activeElement, inputs[0], document, document.body];
-    for (const c of opened) {
-      const ci = c.querySelector(".ant-calendar-input, input");
-      if (ci) escTargets.unshift(ci);
-    }
-    for (const t of escTargets) {
-      if (!t) continue;
-      try { t.dispatchEvent(new KeyboardEvent("keydown", escInit)); } catch {}
-      try { t.dispatchEvent(new KeyboardEvent("keyup", escInit)); } catch {}
-    }
-    try { if (document.activeElement && typeof document.activeElement.blur === "function") document.activeElement.blur(); } catch {}
-
-    await waitTick();
-    // 4. Immediately flush rc-animate slide-up-leave so hidden tabs don't leave popup frozen in DOM!
-    for (const c of getAnyNew()) {
-      flushCalendarAnimations(c);
-    }
-    await waitRender(45);
-    for (const c of getAnyNew()) {
-      flushCalendarAnimations(c);
-    }
-    await waitTick();
-  }
-
-  async function navigateAntdV3MonthPanel(getPanelRoot, targetYear, targetMonth) {
-    const getMonthPanel = () => {
-      const panelRoot = getPanelRoot();
-      if (!panelRoot) return null;
-      return panelRoot.querySelector(".ant-calendar-month-panel") || panelRoot;
-    };
-    const getCurYear = () => {
-      const mp = getMonthPanel();
-      if (!mp) return null;
-      const yEl =
-        mp.querySelector(".ant-calendar-month-panel-year-select-content") ||
-        mp.querySelector(".ant-calendar-month-panel-year-select") ||
-        mp.querySelector(".ant-calendar-year-select");
-      return yEl ? parseYearNumber(yEl.innerText || yEl.textContent) : null;
-    };
-    let curYear = getCurYear();
-    const tryYearPanelJump = async () => {
-      const mp0 = getMonthPanel();
-      if (!mp0) return false;
-      const yearSelectBtn =
-        mp0.querySelector(".ant-calendar-month-panel-year-select") ||
-        mp0.querySelector(".ant-calendar-year-select");
-      if (!yearSelectBtn || !isVisible(yearSelectBtn)) return false;
-      dispatchClick(yearSelectBtn);
-      await waitRender(45);
-      for (let hop = 0; hop < 12; hop++) {
-        const panelRoot = getPanelRoot();
-        if (!panelRoot) return false;
-        const yp = panelRoot.querySelector(".ant-calendar-year-panel") || panelRoot;
-        let yearCells = Array.from(
-          yp.querySelectorAll(
-            ".ant-calendar-year-panel-cell:not(.ant-calendar-year-panel-last-decade-cell):not(.ant-calendar-year-panel-next-decade-cell) .ant-calendar-year-panel-year"
-          )
-        );
-        if (!yearCells.length) {
-          yearCells = Array.from(yp.querySelectorAll(".ant-calendar-year-panel-year"));
-        }
-        const hit = yearCells.find((el) => parseYearNumber(el.innerText || el.textContent) === targetYear);
-        if (hit && isVisible(hit)) {
-          dispatchClick(hit);
-          await waitRender(55);
-          return true;
-        }
-        const decEl =
-          yp.querySelector(".ant-calendar-year-panel-decade-select-content") ||
-          yp.querySelector(".ant-calendar-year-panel-decade-select");
-        const decText = decEl ? norm(decEl.innerText || decEl.textContent) : "";
-        const decNums = decText.match(/\d{4}/g);
-        const startDec = decNums && decNums.length ? Number(decNums[0]) : curYear;
-        const btn =
-          targetYear < startDec
-            ? yp.querySelector(".ant-calendar-year-panel-prev-decade-btn")
-            : yp.querySelector(".ant-calendar-year-panel-next-decade-btn");
-        if (!btn || !isVisible(btn)) break;
-        dispatchClick(btn);
-        await waitRender(35);
-      }
-      return false;
-    };
-    if (curYear !== null && curYear !== targetYear) {
-      // Fast jump via year panel if gap > 3 years
-      if (Math.abs(targetYear - curYear) > 3) {
-        await tryYearPanelJump();
-      }
-      // Step year-by-year for remaining gap (scoped strictly inside .ant-calendar-month-panel!)
-      curYear = getCurYear();
-      for (let hop = 0; hop < 30 && curYear !== null && curYear !== targetYear; hop++) {
-        const mp = getMonthPanel();
-        if (!mp) break;
-        const btn =
-          targetYear < curYear
-            ? mp.querySelector(".ant-calendar-month-panel-prev-year-btn") || mp.querySelector(".ant-calendar-prev-year-btn")
-            : mp.querySelector(".ant-calendar-month-panel-next-year-btn") || mp.querySelector(".ant-calendar-next-year-btn");
-        if (!btn || !isVisible(btn)) break;
-        dispatchClick(btn);
-        await waitRender(30);
-        const nextY = getCurYear();
-        if (nextY === curYear) break;
-        curYear = nextY;
-      }
-      // Fallback: if prev/next buttons weren't available for a small gap (<= 3), use year panel
-      curYear = getCurYear();
-      if (curYear !== null && curYear !== targetYear) {
-        await tryYearPanelJump();
-      }
-    }
-    // Click target month cell (1..12)
-    const finalMp = getMonthPanel();
-    if (!finalMp) return false;
-    const monthCells = Array.from(finalMp.querySelectorAll(".ant-calendar-month-panel-month")).filter(isVisible);
-    let targetCell = null;
-    for (const c of monthCells) {
-      const mNum = parseMonthNumber(c.innerText || c.textContent || c.getAttribute("title") || "");
-      if (mNum === targetMonth) {
-        targetCell = c;
-        break;
-      }
-    }
-    if (!targetCell && monthCells.length === 12 && targetMonth >= 1 && targetMonth <= 12) {
-      targetCell = monthCells[targetMonth - 1];
-    }
-    if (targetCell) {
-      const td = targetCell.closest(".ant-calendar-month-panel-cell");
-      if (td && td.classList.contains("ant-calendar-month-panel-cell-disabled")) return false;
-      dispatchClick(targetCell);
-      await waitRender(65);
-      return true;
-    }
-    return false;
-  }
-
-  async function navigateAntdV3DatePanelAndClickDay(getPanelRoot, targetYear, targetMonth, targetDay) {
-    const readYM = () => {
-      const panelRoot = getPanelRoot();
-      if (!panelRoot) return { year: null, month: null };
-      const yEl = panelRoot.querySelector(".ant-calendar-year-select");
-      const mEl = panelRoot.querySelector(".ant-calendar-month-select");
-      return {
-        year: yEl ? parseYearNumber(yEl.innerText || yEl.textContent) : null,
-        month: mEl ? parseMonthNumber(mEl.innerText || mEl.textContent) : null,
-      };
-    };
-    let ym = readYM();
-    for (let hop = 0; hop < 30 && ym.year !== null && ym.year !== targetYear; hop++) {
-      const panelRoot = getPanelRoot();
-      if (!panelRoot) break;
-      const btn =
-        targetYear < ym.year
-          ? panelRoot.querySelector(".ant-calendar-prev-year-btn")
-          : panelRoot.querySelector(".ant-calendar-next-year-btn");
-      if (!btn || !isVisible(btn)) break;
-      dispatchClick(btn);
-      await waitRender(28);
-      const nextYm = readYM();
-      if (nextYm.year === ym.year) break;
-      ym = nextYm;
-    }
-    ym = readYM();
-    for (let hop = 0; hop < 14 && ym.month !== null && ym.month !== targetMonth; hop++) {
-      const panelRoot = getPanelRoot();
-      if (!panelRoot) break;
-      const btn =
-        targetMonth < ym.month
-          ? panelRoot.querySelector(".ant-calendar-prev-month-btn")
-          : panelRoot.querySelector(".ant-calendar-next-month-btn");
-      if (!btn || !isVisible(btn)) break;
-      dispatchClick(btn);
-      await waitRender(28);
-      const nextYm = readYM();
-      if (nextYm.month === ym.month && nextYm.year === ym.year) break;
-      ym = nextYm;
-    }
-    // Click matching day cell inside current month (exclude last/next month and disabled cells)
-    const finalRoot = getPanelRoot();
-    if (!finalRoot) return false;
-    const cells = Array.from(
-      finalRoot.querySelectorAll(
-        ".ant-calendar-cell:not(.ant-calendar-last-month-cell):not(.ant-calendar-next-month-cell):not(.ant-calendar-disabled-cell) .ant-calendar-date"
-      )
-    ).filter(isVisible);
-    const dayStr = String(targetDay);
-    const hit = cells.find((el) => norm(el.innerText || el.textContent) === dayStr);
-    if (hit) {
-      dispatchClick(hit);
-      await waitRender(65);
-      return true;
-    }
-    return false;
-  }
-
-  async function driveAntdV3Popup(popup, targetValues, targetInputs) {
-    const getLivePopup = () => findNewlyOpenedContainer() || (popup.isConnected ? popup : null);
-    const getLeftPanel = () => {
-      const p = getLivePopup();
-      return p ? (p.querySelector(".ant-calendar-range-left") || p) : null;
-    };
-    const getRightPanel = () => {
-      const p = getLivePopup();
-      return p ? (p.querySelector(".ant-calendar-range-right") || p) : null;
-    };
-
-    // 1. AntD v3 RangePicker
-    const isRange =
-      Boolean(popup.querySelector(".ant-calendar-range, .ant-calendar-range-left")) ||
-      popup.classList.contains("ant-calendar-range");
-    if (isRange && targetValues.length >= 2) {
-      const pStart = parseDateParts(targetValues[0]);
-      const pEnd = parseDateParts(targetValues[1]);
-      if (pStart.kind === "date" && pEnd.kind === "date") {
-        await navigateAntdV3DatePanelAndClickDay(getLeftPanel, pStart.year, pStart.month, pStart.day);
-        // Wait for React to re-render range start selection & update right panel before clicking end date!
-        await waitRender(90);
-        const leftPanel2 = getLeftPanel();
-        // If end year/month matches left panel's currently shown year/month, click in left panel; otherwise navigate right panel
-        const lyEl = leftPanel2 && leftPanel2.querySelector(".ant-calendar-year-select");
-        const lmEl = leftPanel2 && leftPanel2.querySelector(".ant-calendar-month-select");
-        const lYear = lyEl ? parseYearNumber(lyEl.innerText || lyEl.textContent) : null;
-        const lMonth = lmEl ? parseMonthNumber(lmEl.innerText || lmEl.textContent) : null;
-        if (lYear === pEnd.year && lMonth === pEnd.month) {
-          await navigateAntdV3DatePanelAndClickDay(getLeftPanel, pEnd.year, pEnd.month, pEnd.day);
-        } else {
-          await navigateAntdV3DatePanelAndClickDay(getRightPanel, pEnd.year, pEnd.month, pEnd.day);
-        }
-        await waitRender(75);
-        const lpAfter = getLivePopup();
-        const okBtn = lpAfter && lpAfter.querySelector(".ant-calendar-ok-btn:not(.ant-calendar-ok-btn-disabled)");
-        if (okBtn && isVisible(okBtn)) {
-          dispatchClick(okBtn);
-          await waitRender(60);
-        }
-        return "antd_v3_range_picker";
-      }
-      if (pStart.kind === "month" && pEnd.kind === "month") {
-        const leftPanel = getLeftPanel();
-        if (leftPanel && leftPanel.querySelector(".ant-calendar-month-panel")) {
-          await navigateAntdV3MonthPanel(getLeftPanel, pStart.year, pStart.month);
-          await waitRender(90);
-          await navigateAntdV3MonthPanel(getRightPanel, pEnd.year, pEnd.month);
-          await waitRender(75);
-          return "antd_v3_month_range_picker";
-        }
-      }
-    }
-
-    // 2. AntD v3 MonthPicker
-    const firstParts = parseDateParts(targetValues[0]);
-    const isMonthPanel =
-      Boolean(popup.querySelector(".ant-calendar-month, .ant-calendar-month-calendar, .ant-calendar-month-panel")) ||
-      popup.classList.contains("ant-calendar-month") ||
-      popup.classList.contains("ant-calendar-month-calendar");
-    if (isMonthPanel && (firstParts.kind === "month" || firstParts.kind === "date")) {
-      await navigateAntdV3MonthPanel(getLivePopup, firstParts.year, firstParts.month);
-      return "antd_v3_month_picker";
-    }
-
-    // 3. AntD v3 DatePicker: try .ant-calendar-input first, then calendar grid fallback
-    if (firstParts.kind === "date") {
-      const calInput = popup.querySelector(".ant-calendar-input");
-      if (calInput && isVisible(calInput)) {
-        // Respect existing separator if placeholder/value uses '/' or '.'
-        const sample = String(targetInputs[0].value || targetInputs[0].getAttribute("placeholder") || calInput.getAttribute("placeholder") || "");
-        const sep = sample.includes("/") ? "/" : sample.includes(".") ? "." : "-";
-        const formatted = firstParts.canonical.replace(/-/g, sep);
-        setReactInputValue(calInput, formatted, false);
-        await waitRender(45);
-        // Verify both day AND header year/month match target so same day-of-month in old year isn't mis-clicked
-        const getMatchingSelectedDay = () => {
-          const lp = getLivePopup();
-          if (!lp) return null;
-          const sd = lp.querySelector(".ant-calendar-selected-day .ant-calendar-date");
-          if (!sd || !isVisible(sd) || norm(sd.innerText || sd.textContent) !== String(firstParts.day)) return null;
-          const yEl = lp.querySelector(".ant-calendar-year-select");
-          const mEl = lp.querySelector(".ant-calendar-month-select");
-          const curY = yEl ? parseYearNumber(yEl.innerText || yEl.textContent) : null;
-          const curM = mEl ? parseMonthNumber(mEl.innerText || mEl.textContent) : null;
-          if (curY !== null && curY !== firstParts.year) return null;
-          if (curM !== null && curM !== firstParts.month) return null;
-          return sd;
-        };
-        let selDayEl = getMatchingSelectedDay();
-        if (!allValuesMatch(readInputValues(targetInputs, targetValues.length), targetValues) && !selDayEl) {
-          invokeReactOnChangeFallback(calInput);
-          await waitRender(45);
-          selDayEl = getMatchingSelectedDay();
-        }
-        if (!allValuesMatch(readInputValues(targetInputs, targetValues.length), targetValues)) {
-          if (selDayEl) {
-            dispatchClick(selDayEl);
-            await waitRender(60);
-          } else {
-            calInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, composed: true }));
-            calInput.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, composed: true }));
-            await waitRender(60);
-          }
-        }
-        const lpOk = getLivePopup();
-        const okBtn = lpOk && lpOk.querySelector(".ant-calendar-ok-btn:not(.ant-calendar-ok-btn-disabled)");
-        if (okBtn && isVisible(okBtn)) {
-          dispatchClick(okBtn);
-          await waitRender(55);
-        }
-        if (allValuesMatch(readInputValues(targetInputs, targetValues.length), targetValues)) {
-          return "antd_v3_date_input";
-        }
-      }
-      // Fallback: navigate AntD v3 date panel grid & click target day cell
-      const livePopup = getLivePopup();
-      if (livePopup && isVisible(livePopup)) {
-        await navigateAntdV3DatePanelAndClickDay(getLivePopup, firstParts.year, firstParts.month, firstParts.day);
-        const lpOk2 = getLivePopup();
-        const okBtn = lpOk2 && lpOk2.querySelector(".ant-calendar-ok-btn:not(.ant-calendar-ok-btn-disabled)");
-        if (okBtn && isVisible(okBtn)) {
-          dispatchClick(okBtn);
-          await waitRender(55);
-        }
-        return "antd_v3_date_grid";
-      }
-    }
-    return "antd_v3_unmatched";
-  }
-
-  // Fast path: if the input(s) ALREADY hold the exact normalized target date, avoid opening any calendar popup!
-  const initialValues = readInputValues(inputs, values.length);
-  if (allValuesMatch(initialValues, values)) {
-    return {
-      ok: true,
-      set_date: true,
-      method: "already_matched",
-      values_after: initialValues,
-      value_after: initialValues.join(" ~ "),
-      tab_hidden: Boolean(document.hidden),
-    };
-  }
-
-  let methodUsed = "direct_input";
-  try {
-    const isAntdV3 = inputs.some(
-      (el) =>
-        el.classList.contains("ant-calendar-picker-input") ||
-        el.classList.contains("ant-calendar-range-picker-input") ||
-        Boolean(el.closest(".ant-calendar-picker"))
-    );
-
-    let directMatched = false;
-    if (!isAntdV3) {
-      for (let i = 0; i < Math.min(values.length, inputs.length); i++) {
-        const inp = inputs[i];
-        const valStr = String(values[i] ?? "").trim();
-        const wasReadOnly = Boolean(inp.readOnly);
-        try { inp.scrollIntoView({ block: "center", inline: "center", behavior: "instant" }); } catch {}
-        if (wasReadOnly) inp.readOnly = false;
-        try { inp.focus({ preventScroll: true }); } catch { try { inp.focus(); } catch {} }
-        try { inp.click(); } catch {}
-        setReactInputValue(inp, valStr, pressEnter !== false);
-        try { inp.dispatchEvent(new FocusEvent("blur", { bubbles: false, composed: true })); } catch {}
-        try { inp.dispatchEvent(new FocusEvent("focusout", { bubbles: true, composed: true })); } catch {}
-        if (wasReadOnly) inp.readOnly = true;
-      }
-      await waitRender(55);
-      directMatched = allValuesMatch(readInputValues(inputs, values.length), values);
-    }
-
-    if (!directMatched) {
-      const waitForPopup = async () => {
-        // First try fast unthrottled macrotasks (catches React 16/17/18 sync/microtask portals in <5ms even in hidden tabs)
-        for (let t = 0; t < 4; t++) {
-          let p = findNewlyOpenedContainer();
-          if (p) {
-            flushCalendarAnimations(p);
-            await waitTick();
-            return findNewlyOpenedContainer() || p;
-          }
-          await waitTick();
-        }
-        // Fallback: timed setTimeout polling (50ms up to 450ms in foreground; capped attempts in background)
-        const deadline = Date.now() + 450;
-        const maxPolls = document.hidden ? 2 : 10;
-        for (let i = 0; i < maxPolls && Date.now() < deadline; i++) {
-          await new Promise((resolve) => setTimeout(resolve, 50));
-          let p = findNewlyOpenedContainer();
-          if (p) {
-            flushCalendarAnimations(p);
-            await waitTick();
-            return findNewlyOpenedContainer() || p;
-          }
-        }
-        return null;
-      };
-
-      // Try AntD v3 calendar popup flow (either directly for AntD v3 pickers, or fallback if direct write rolled back)
-      let popup = findNewlyOpenedContainer();
-      if (popup) {
-        flushCalendarAnimations(popup);
-        await waitTick();
-        popup = findNewlyOpenedContainer() || popup;
-      }
-      if (!popup) {
-        const trigger =
-          inputs[0].closest(".ant-calendar-picker-input") ||
-          inputs[0].closest(".ant-calendar-picker") ||
-          inputs[0];
-        try { trigger.scrollIntoView({ block: "center", inline: "center", behavior: "instant" }); } catch {}
-        dispatchClick(trigger);
-        popup = await waitForPopup();
-        if (!popup && trigger !== inputs[0]) {
-          dispatchClick(inputs[0]);
-          popup = await waitForPopup();
-        }
-      }
-      if (popup) {
-        methodUsed = await driveAntdV3Popup(popup, values, inputs);
-      } else if (isAntdV3) {
-        // Rare case: AntD v3 class without portal mounted -> try direct controlled input as fallback
-        for (let i = 0; i < Math.min(values.length, inputs.length); i++) {
-          const inp = inputs[i];
-          const wasRO = Boolean(inp.readOnly);
-          if (wasRO) inp.readOnly = false;
-          setReactInputValue(inp, String(values[i] ?? "").trim(), pressEnter !== false);
-          if (wasRO) inp.readOnly = true;
-        }
-        await waitRender(55);
-      }
-    }
-  } finally {
-    // Always close any calendar popup opened during this call (both on success and on failure)
-    await closeOpenedPopups();
-  }
-
-  await waitRender(45);
-  const finalValues = readInputValues(inputs, values.length);
-  const matched = allValuesMatch(finalValues, values);
-  const expectedStr = values.length === 1 ? values[0] : values.join(" ~ ");
-  const valueAfterStr = finalValues.join(" ~ ");
-
-  if (!matched) {
-    return {
-      ok: false,
-      set_date: false,
-      error: "value_unchanged",
-      expected: expectedStr,
-      expected_values: values,
-      value_after: valueAfterStr,
-      values_after: finalValues,
-      method: methodUsed,
-      tab_hidden: Boolean(document.hidden),
-    };
-  }
-
-  return {
-    ok: true,
-    set_date: true,
-    method: methodUsed,
-    values_after: finalValues,
-    value_after: valueAfterStr,
-    tab_hidden: Boolean(document.hidden),
-  };
-}
-
-async function runDebuggerClickWithDeliveryProbe(tabId, cx, cy, timeoutMs, probeWorld, tabHidden, actionName) {
-  let probeArmed = false;
-  try {
-    await runInTab(tabId, pageArmClickProbe, [], probeWorld, { action: actionName, maxWaitMs: 2000 });
-    probeArmed = true;
-  } catch {}
-  const dbg = await dispatchTrustedMouseClickViaDebugger(tabId, cx, cy, timeoutMs);
+  const beforePress = ref ? async () => {
+    const valid = await runInTab(tabId, "pageClickSelector", [ref, 0, false, false, {x:cx, y:cy, probeId:id}],
+      "ISOLATED", { frameId, check, action:actionName, maxWaitMs:2000 });
+    return valid?.ok === true;
+  } : null;
+  let dbg;
   let probe = { mousedown: false, click: false, trusted: false, navigated: false };
-  if (probeArmed) {
+  try {
+    dbg = await dispatchTrustedMouseClickViaDebugger(tabId, cx, cy, timeoutMs, beforePress, check);
+  } finally {
     try {
-      const pRes = await runInTab(tabId, pageConsumeClickProbe, [], probeWorld, { action: actionName, maxWaitMs: 2000 });
+      const pRes = await consumeProbe(tabId, frameId, probeWorld, pageConsumeClickProbe, id);
       if (pRes && typeof pRes === "object") {
         probe = {
           mousedown: Boolean(pRes.mousedown),
           click: Boolean(pRes.click),
           trusted: Boolean(pRes.trusted),
-          navigated: false,
+          navigated: Number.isFinite(origin) && Number.isFinite(pRes.origin) && origin !== pRes.origin,
         };
       }
     } catch (err) {
@@ -3221,9 +1686,13 @@ async function runDebuggerClickWithDeliveryProbe(tabId, cx, cy, timeoutMs, probe
     }
   }
   const delivered = probe.navigated || probe.mousedown || probe.click;
+  if (ref && (dbg.ok || dbg.pressed) && !probe.navigated && !(probe.click && probe.trusted)) {
+    return {ok:false, delivered, reason:"ACTION_UNCERTAIN"};
+  }
   if (!dbg.ok) {
-    if (probe.navigated) {
-      return { ok: true, delivered: true, navigated: true, reason: null };
+    if (dbg.reason === "STALE_REF") return dbg;
+    if (probe.navigated || (probe.click && probe.trusted)) {
+      return { ok: true, delivered: true, navigated: probe.navigated, reason: null };
     }
     return { ok: false, delivered, navigated: false, reason: dbg.reason || "debugger_failed" };
   }
@@ -3238,9 +1707,10 @@ async function runDebuggerClickWithDeliveryProbe(tabId, cx, cy, timeoutMs, probe
   return { ok: true, delivered: true, navigated: probe.navigated, reason: null };
 }
 
-async function executeClickWithUserGesture(tabId, locateFn, locateArgs, actionName) {
+async function executeClickWithUserGesture(tabId, locateFn, locateArgs, actionName, frameId = null, check = () => {}) {
+  const ref = locateFn === "pageClickSelector" && /^@e\d+$/.test(locateArgs[0]) ? locateArgs[0] : null;
   const beforeIds = await snapshotTabIds();
-  const loc = await runInTab(tabId, locateFn, [...locateArgs, false], "ISOLATED", { action: actionName });
+  const loc = await runInTab(tabId, locateFn, [...locateArgs, false], "ISOLATED", { frameId, check, action: actionName });
   if (!loc || !loc.ok || loc.error_code) {
     return loc;
   }
@@ -3261,8 +1731,15 @@ async function executeClickWithUserGesture(tabId, locateFn, locateArgs, actionNa
       dbgTimeout,
       "ISOLATED",
       tabHidden,
-      actionName
+      actionName,
+      frameId,
+      ref,
+      check
     );
+    if (probeRes.reason === "STALE_REF") {
+      return { ok:false, error_code:"STALE_REF", error:"Target changed on mouse move. Refresh snapshot_page." };
+    }
+    if (probeRes.reason === "ACTION_UNCERTAIN") return {ok:false, error_code:"ACTION_UNCERTAIN", do_not_retry:true};
     if (probeRes.ok) {
       usedDebugger = true;
       method = "debugger_input_mouse";
@@ -3276,29 +1753,39 @@ async function executeClickWithUserGesture(tabId, locateFn, locateArgs, actionNa
   const createdTabs = [];
   if (!usedDebugger) {
     // Arm MAIN-world window.open spy BEFORE ISOLATED-world DOM click so React/Vue/inline onclick popups are captured!
-    let spyArmed = false;
+    const id = newProbeId();
     try {
-      const armed = await runInTab(tabId, pageArmWindowOpenSpy, [], "MAIN", { action: actionName, maxWaitMs: 2000 });
-      spyArmed = Boolean(armed && armed.ok);
+      await runInTab(tabId, pageArmWindowOpenSpy, [id], "MAIN", { frameId, check, action: actionName, maxWaitMs: 2000 });
     } catch {}
+    let failure;
     try {
-      await runInTab(tabId, pageTriggerStoredClick, ["click"], "ISOLATED", { action: actionName });
+      const delivery = await runInTab(tabId, ref ? "pageFinishRefClick" : pageTriggerStoredClick,
+        [ref || "click"], "ISOLATED", { frameId, check, action: actionName });
+      if (!delivery?.ok) failure = delivery || { ok:false, error_code:"STALE_REF", error:"Click target unavailable." };
     } catch (err) {
       if (!isNavDestroyedMessage(err && err.message ? err.message : err)) throw err;
-    }
-    if (spyArmed) {
+    } finally {
       try {
-        const spyRes = await runInTab(tabId, pageConsumeWindowOpenSpy, [], "MAIN", { action: actionName, maxWaitMs: 2000 });
+        const spyRes = await consumeProbe(tabId, frameId, "MAIN", pageConsumeWindowOpenSpy, id);
         if (spyRes && typeof spyRes === "object") {
           popupBlocked = Boolean(spyRes.popup_blocked);
-          blockedOpenUrls = Array.isArray(spyRes.blocked_open_urls) ? spyRes.blocked_open_urls : [];
+          blockedOpenUrls = Array.isArray(spyRes.blocked_open_urls) ?
+            spyRes.blocked_open_urls.slice(0, 8).filter(raw => {
+              try {
+                if (typeof raw !== "string" || raw.length > 8192) return false;
+                const url = new URL(raw);
+                return /^https?:$/.test(url.protocol) && !url.username && !url.password;
+              } catch { return false; }
+            }) : [];
         }
       } catch {}
     }
+    if (failure) return failure;
     if (popupBlocked && blockedOpenUrls.length > 0) {
       const safeHttpUrls = blockedOpenUrls.filter((u) => /^https?:\/\//i.test(String(u || "")));
       for (const safeUrl of safeHttpUrls) {
         try {
+          check();
           const created = await chrome.tabs.create({ url: safeUrl, active: false });
           if (created && created.id) {
             createdTabs.push({
@@ -3316,13 +1803,16 @@ async function executeClickWithUserGesture(tabId, locateFn, locateArgs, actionNa
   }
 
   await sleepMs(180);
-  const diffTabs = await diffOpenedTabs(beforeIds);
+  const diffTabs = await diffOpenedTabs(beforeIds, tabId);
   const tabMap = new Map();
   for (const t of diffTabs) tabMap.set(t.tab_id, t);
   for (const t of createdTabs) {
     if (!tabMap.has(t.tab_id)) tabMap.set(t.tab_id, t);
   }
-  const opened_tabs = Array.from(tabMap.values());
+  const opened_tabs = Array.from(tabMap.values(), t => {
+    const clean = diagnosticsURL(t.url);
+    return {tab_id:t.tab_id, url:clean, title:/^(?:https?:)?\/\//i.test(t.title) ? clean : t.title};
+  });
 
   const out = { ...loc };
   delete out.cx;
@@ -3336,6 +1826,8 @@ async function executeClickWithUserGesture(tabId, locateFn, locateArgs, actionNa
     bridge: "extension",
     tab_id: String(tabId),
     clicked: true,
+    frame_id: frameId ?? 0,
+    trusted: usedDebugger,
     method,
     tab_hidden: tabHidden,
     opened_tabs,
@@ -3346,7 +1838,7 @@ async function executeClickWithUserGesture(tabId, locateFn, locateArgs, actionNa
   if (popupBlocked) {
     result.popup_blocked = true;
     if (blockedOpenUrls.length > 0) {
-      result.blocked_open_urls = blockedOpenUrls;
+      result.blocked_open_urls = blockedOpenUrls.map(diagnosticsURL).filter(Boolean);
     }
   }
   if (popupBlocked && method !== "dom_click_fallback_tab_create") {
@@ -3357,7 +1849,7 @@ async function executeClickWithUserGesture(tabId, locateFn, locateArgs, actionNa
   return result;
 }
 
-async function executeSelectOption(tabId, p) {
+async function executeSelectOption(tabId, p, check = () => {}) {
   const rawOpts = p.option_text ?? p.text ?? "";
   const optionList = Array.isArray(rawOpts)
     ? rawOpts.map((s) => String(s || "").trim()).filter(Boolean)
@@ -3369,10 +1861,10 @@ async function executeSelectOption(tabId, p) {
   const exact = Boolean(p.exact);
   const prep = await runInTab(
     tabId,
-    pagePrepareSelectTrigger,
+    "pagePrepareSelectTrigger",
     [p.selector || "", p.label || "", Number(p.index) || 0, optionList, multiple, exact],
-    "MAIN",
-    { action: "select_option" }
+    "ISOLATED",
+    { check, action: "select_option" }
   );
   if (!prep || !prep.ok || prep.error_code) return prep;
   const tabHidden = Boolean(prep.tab_hidden);
@@ -3384,63 +1876,53 @@ async function executeSelectOption(tabId, p) {
   const triggerInViewport = prep.in_viewport !== undefined ? Boolean(prep.in_viewport) : (prep.w > 0 && prep.h > 0);
   let openMethod = "dom_trigger_click";
   let debuggerFallbackReason = null;
-  if (tabHidden || !triggerInViewport || !(prep.w > 0 && prep.h > 0)) {
-    await runInTab(tabId, pageTriggerStoredClick, ["select_trigger"], "MAIN", { action: "select_option" });
-    debuggerFallbackReason = tabHidden ? "skipped_while_occluded" : (!triggerInViewport ? "out_of_viewport" : "invalid_coords");
+  const clickRef = ref => runInTab(tabId, "pageFinishRefClick", [ref, true], "ISOLATED", { check, action: "select_option" });
+  if (prep.already_open) {
+    openMethod = "already_open";
+  } else if (tabHidden || !triggerInViewport || prep.covered || !(prep.w > 0 && prep.h > 0)) {
+    const delivery = await clickRef(prep.ref);
+    if (!delivery?.ok) return delivery || {ok:false, error_code:"STALE_REF"};
+    debuggerFallbackReason = tabHidden ? "skipped_while_occluded" : (!triggerInViewport ? "out_of_viewport" : (prep.covered ? "covered" : "invalid_coords"));
+    if (debuggerFallbackReason === "covered") openMethod = "dom_trigger_retry";
   } else {
     const openProbe = await runDebuggerClickWithDeliveryProbe(
       tabId,
       prep.cx,
       prep.cy,
       1500,
-      "MAIN",
+      "ISOLATED",
       tabHidden,
-      "select_option"
+      "select_option", null, prep.ref, check
     );
+    if (openProbe.reason === "STALE_REF") return {ok:false, error_code:"STALE_REF", error:"Select trigger changed."};
     if (openProbe.ok) {
       openMethod = "debugger_input_mouse";
     } else {
+      if (openProbe.reason === "ACTION_UNCERTAIN") return {ok:false, error_code:"ACTION_UNCERTAIN", do_not_retry:true};
       debuggerFallbackReason = openProbe.reason || "debugger_failed";
-      await runInTab(tabId, pageTriggerStoredClick, ["select_trigger"], "MAIN", { action: "select_option" });
+      const delivery = await clickRef(prep.ref);
+      if (!delivery?.ok) return delivery || {ok:false, error_code:"STALE_REF"};
       openMethod = "dom_trigger_fallback";
     }
   }
 
   const picked = [];
   let lastOptionClickMethod = null;
-  let domOpenRetried = false;
-  for (let i = 0; i < optionList.length; i++) {
-    const targetOpt = optionList[i];
+  for (const targetOpt of optionList) {
     let hit = null;
     let filteredTried = false;
-    const pollStart = Date.now();
-    const deadline = pollStart + 2200;
+    const deadline = Date.now() + 2200;
     while (Date.now() < deadline) {
       await sleepMs(110);
-      const probe = await runInTab(tabId, pageFindPortalOption, [targetOpt, exact], "MAIN", { action: "select_option" });
-      if (probe && probe.error_code) return probe;
+      const probe = await runInTab(tabId, "pageFindPortalOption", [targetOpt, exact, prep.ref], "ISOLATED", { check, action: "select_option" });
+      if (probe && probe.error_code) return { ...probe, selected_so_far:picked };
       if (probe && probe.found) {
         hit = probe;
         break;
       }
-      // If first-option portal is still completely empty ~350ms after debugger click (e.g. sticky header occluded cx,cy),
-      // retry opening once via direct DOM trigger click!
-      const visOpts = (probe && Array.isArray(probe.visible_options)) ? probe.visible_options : [];
-      if (
-        i === 0 &&
-        openMethod === "debugger_input_mouse" &&
-        !domOpenRetried &&
-        Date.now() - pollStart >= 350 &&
-        visOpts.length === 0
-      ) {
-        domOpenRetried = true;
-        await runInTab(tabId, pageTriggerStoredClick, ["select_trigger"], "MAIN", { action: "select_option" }).catch(() => {});
-        openMethod = "dom_trigger_retry";
-        await sleepMs(120);
-      }
       if (!filteredTried && prep.has_search_input && Date.now() > deadline - 1700) {
         filteredTried = true;
-        await runInTab(tabId, pageFilterSelectInput, [targetOpt], "MAIN", { action: "select_option" }).catch(() => {});
+        await runInTab(tabId, "pageFilterSelectInput", [targetOpt, prep.ref], "ISOLATED", { check, action: "select_option" }).catch(() => {});
         await sleepMs(220);
       }
       hit = probe;
@@ -3464,7 +1946,8 @@ async function executeSelectOption(tabId, p) {
     const optHidden = Boolean(hit.tab_hidden || tabHidden);
     const optInViewport = hit.in_viewport !== undefined ? Boolean(hit.in_viewport) : (hit.w > 0 && hit.h > 0);
     if (optHidden || !optInViewport || !(hit.w > 0 && hit.h > 0)) {
-      await runInTab(tabId, pageTriggerStoredClick, ["select_option"], "MAIN", { action: "select_option" });
+      const delivery = await clickRef(hit.ref);
+      if (!delivery?.ok) return {ok:false, error_code:"STALE_REF", ...delivery, selected_so_far:picked};
       lastOptionClickMethod = "dom_option_click";
     } else {
       const optProbe = await runDebuggerClickWithDeliveryProbe(
@@ -3472,15 +1955,18 @@ async function executeSelectOption(tabId, p) {
         hit.cx,
         hit.cy,
         1500,
-        "MAIN",
+        "ISOLATED",
         optHidden,
-        "select_option"
+        "select_option", null, hit.ref, check
       );
+      if (optProbe.reason === "STALE_REF") return {ok:false, error_code:"STALE_REF", error:"Option changed.", selected_so_far:picked};
       if (optProbe.ok) {
         lastOptionClickMethod = "debugger_input_mouse";
       } else {
+        if (optProbe.reason === "ACTION_UNCERTAIN") return {ok:false, error_code:"ACTION_UNCERTAIN", do_not_retry:true, selected_so_far:picked};
         if (!debuggerFallbackReason && optProbe.reason) debuggerFallbackReason = optProbe.reason;
-        await runInTab(tabId, pageTriggerStoredClick, ["select_option"], "MAIN", { action: "select_option" });
+        const delivery = await clickRef(hit.ref);
+        if (!delivery?.ok) return {ok:false, error_code:"STALE_REF", ...delivery, selected_so_far:picked};
         lastOptionClickMethod = "dom_option_fallback";
       }
     }
@@ -3488,18 +1974,18 @@ async function executeSelectOption(tabId, p) {
     await sleepMs(110);
   }
 
-  if (multiple) {
+  if (multiple && !prep.already_open) {
     if (tabHidden) {
-      await runInTab(tabId, pageDismissSelectDom, [], "MAIN", { action: "select_option" }).catch(() => {});
+      await runInTab(tabId, pageDismissSelectDom, [], "ISOLATED", { check, action: "select_option" }).catch(() => {});
     } else {
-      const escRes = await dispatchTrustedEscapeViaDebugger(tabId, 800);
+      const escRes = await dispatchTrustedEscapeViaDebugger(tabId, 800, check);
       if (!escRes || !escRes.ok) {
-        await runInTab(tabId, pageDismissSelectDom, [], "MAIN", { action: "select_option" }).catch(() => {});
+        await runInTab(tabId, pageDismissSelectDom, [], "ISOLATED", { check, action: "select_option" }).catch(() => {});
       }
     }
     await sleepMs(80);
   }
-  const readBack = await runInTab(tabId, pageReadSelectValue, [], "MAIN", { action: "select_option" }).catch(() => ({
+  const readBack = await runInTab(tabId, "pageReadSelectValue", [], "ISOLATED", { check, action: "select_option" }).catch(() => ({
     value_after: "",
   }));
   const okOut = {
@@ -3540,7 +2026,7 @@ function isCspEvalError(msg) {
   );
 }
 
-async function evalJsViaDebuggerWithNavGuard(tabId, expression, awaitPromise, timeoutMs, prevUrl) {
+async function evalJsViaDebuggerWithNavGuard(tabId, expression, awaitPromise, timeoutMs, prevUrl, check = () => {}) {
   if (!chrome.debugger || typeof chrome.debugger.attach !== "function") {
     return {
       ok: false,
@@ -3582,7 +2068,7 @@ async function evalJsViaDebuggerWithNavGuard(tabId, expression, awaitPromise, ti
     let curUrl = curUrlHint || prevUrl;
     if (!closedFlag) {
       try {
-        const cur = await chrome.tabs.get(tabId);
+        const cur = await raceWithTimeout(chrome.tabs.get(tabId), 500, null);
         if (cur && (cur.url || cur.pendingUrl)) curUrl = String(cur.url || cur.pendingUrl);
       } catch {}
     }
@@ -3606,6 +2092,7 @@ async function evalJsViaDebuggerWithNavGuard(tabId, expression, awaitPromise, ti
 
   try {
     const TICK = Symbol("dbg_eval_tick");
+    check();
     const dbgOut = await TabDebuggerManager.withTabDebugger(
       tabId,
       async ({ target }) => {
@@ -3614,6 +2101,7 @@ async function evalJsViaDebuggerWithNavGuard(tabId, expression, awaitPromise, ti
           trimmedExpr.startsWith("{") && trimmedExpr.endsWith("}")
             ? `(\n${trimmedExpr}\n)`
             : String(expression || "");
+        check();
         const evalPromise = chrome.debugger
           .sendCommand(target, "Runtime.evaluate", {
             expression: evalExpr,
@@ -3745,8 +2233,9 @@ async function evalJsViaDebuggerWithNavGuard(tabId, expression, awaitPromise, ti
   }
 }
 
-async function runEvalJsWithNavGuard(tabId, expression, awaitPromise, timeoutMs) {
-  const beforeTab = await ensureTabAwakeAndScriptable(tabId);
+async function runEvalJsWithNavGuard(tabId, expression, awaitPromise, timeoutMs, check = () => {}) {
+  const beforeTab = await ensureTabAwakeAndScriptable(tabId, check);
+  check();
   const prevUrl = String((beforeTab && beforeTab.url) || "");
   const tMs = Math.max(1000, Math.min(28000, Number(timeoutMs) || 12000));
   const maxWaitMs = tMs + 1500;
@@ -3792,7 +2281,7 @@ async function runEvalJsWithNavGuard(tabId, expression, awaitPromise, timeoutMs)
     let curUrl = curUrlHint || prevUrl;
     if (!closedFlag) {
       try {
-        const cur = await chrome.tabs.get(tabId);
+        const cur = await raceWithTimeout(chrome.tabs.get(tabId), 500, null);
         if (cur && (cur.url || cur.pendingUrl)) curUrl = String(cur.url || cur.pendingUrl);
       } catch {}
     }
@@ -3848,9 +2337,8 @@ async function runEvalJsWithNavGuard(tabId, expression, awaitPromise, timeoutMs)
         // Give synchronous returns 140ms to finish cleanly before declaring PAGE_NAVIGATED
         if (!outcome.tab_closed) {
           const settled = await raceWithTimeout(execPromise, 140, TICK);
-          if (settled !== TICK && !settled.err && settled.results && settled.results.length) {
-            return settled.results[0].result;
-          }
+          const payload = settled?.results?.[0]?.result;
+          if (typeof payload?.ok === "boolean") return payload;
         }
         return await makeNavPayload(outcome.tab_closed, outcome.current_url);
       }
@@ -3859,18 +2347,17 @@ async function runEvalJsWithNavGuard(tabId, expression, awaitPromise, timeoutMs)
         if (navTriggered || tabClosed || isNavDestroyedMessage(errStr)) {
           return await makeNavPayload(tabClosed, navUrl);
         }
-        if (isCspEvalError(errStr)) {
-          cspFallbackNeeded = true;
-          break;
-        }
         throw outcome.err;
       }
-      if (!outcome || !outcome.results || !outcome.results.length) {
+      const res = outcome?.results?.[0]?.result;
+      if (typeof res?.ok !== "boolean") {
+        // Chrome can resolve the injection with a null result just before the
+        // old document's navigation notification. A real null is wrapped by pageEvalJs.
+        if (!navTriggered) await raceWithTimeout(navPromise, 140, null);
         if (navTriggered) return await makeNavPayload(tabClosed, navUrl);
-        throw new Error("Script execution returned no result.");
+        return {ok:false, error_code:"NO_SCRIPT_RESULT", error:"Script context returned no result."};
       }
-      const res = outcome.results[0].result;
-      if (res && !res.ok && isCspEvalError(res.error)) {
+      if (!res.ok && res.compile_failed && isCspEvalError(res.error)) {
         cspFallbackNeeded = true;
         break;
       }
@@ -3882,12 +2369,54 @@ async function runEvalJsWithNavGuard(tabId, expression, awaitPromise, timeoutMs)
   }
 
   if (cspFallbackNeeded) {
-    return await evalJsViaDebuggerWithNavGuard(tabId, expression, awaitPromise, tMs, prevUrl);
+    return await evalJsViaDebuggerWithNavGuard(tabId, expression, awaitPromise, tMs, prevUrl, check);
+  }
+}
+
+async function sendFileCommand(target, method, params) {
+  const timeout = Symbol("debugger_timeout");
+  const result = await raceWithTimeout(chrome.debugger.sendCommand(target, method, params), 3000, timeout);
+  if (result === timeout) throw new Error("Browser debugger timed out during " + method);
+  return result;
+}
+
+// A closed shadow root cannot be inspected in the page world. Give the
+// debugger a temporary handle in *our* isolated world, without changing DOM
+// attributes, exposing a file path to the page, or picking a different match.
+async function locateIsolatedFileInput(tabId, target, selector, index, check = () => {}) {
+  const key = "__wguiFile_" + crypto.randomUUID().replace(/-/g, "");
+  const contexts = [];
+  const listener = (source, method, params) => {
+    const ctx = params?.context;
+    if (source.tabId === tabId && method === "Runtime.executionContextCreated" &&
+        ctx?.auxData?.isDefault === false && ctx.origin === "chrome-extension://" + chrome.runtime.id) {
+      contexts.push(ctx.id);
+    }
+  };
+  chrome.debugger.onEvent.addListener(listener);
+  try {
+    const located = await runInTab(tabId, "pageFileHandle", [selector, index, key], "ISOLATED", {check});
+    if (!located?.ok) return null;
+    check();
+    await sendFileCommand(target, "Runtime.enable");
+    for (const contextId of contexts) {
+      const res = await sendFileCommand(target, "Runtime.evaluate", {
+        contextId, expression: "globalThis." + key, returnByValue: false,
+      });
+      if (res?.result?.objectId) return res.result.objectId;
+    }
+    return null;
+  } finally {
+    chrome.debugger.onEvent.removeListener(listener);
+    await sendFileCommand(target, "Runtime.disable").catch(() => {});
+    // Clean up the handle without waking a discarded page.
+    await raceWithTimeout(chrome.scripting.executeScript({target:{tabId}, world:"ISOLATED",
+      func:k => { delete globalThis[k]; }, args:[key]}).catch(() => {}), 500, null);
   }
 }
 
 // Silent background file upload via unified TabDebuggerManager -> DOM.setFileInputFiles
-async function setFilesViaDebugger(tabId, selector, files, index = 0) {
+async function setFilesViaDebugger(tabId, selector, files, index = 0, check = () => {}) {
   if (!chrome.debugger || typeof chrome.debugger.attach !== "function") {
     return {
       ok: false,
@@ -3897,32 +2426,33 @@ async function setFilesViaDebugger(tabId, selector, files, index = 0) {
         "Extension 'debugger' permission is not active. Click Reload on 'Windows GUI MCP Browser Bridge' in chrome://extensions, or fall back to gui_batch action='handle_file_dialog'.",
     };
   }
-  await ensureTabAwakeAndScriptable(tabId);
+  await ensureTabAwakeAndScriptable(tabId, check);
   const sel = String(selector || 'input[type="file"]');
   const idx = Math.max(0, Number(index) || 0);
+  // Resolve the index once: MAIN cannot see closed siblings and would
+  // otherwise send files to the wrong element for a mixed open/closed query.
+  const dest = await runInTab(tabId, "pageResolveTarget", [sel, idx, true], "ISOLATED", { check, action: "set_files" });
+  if (!dest?.ok) return dest;
   const fileList = Array.isArray(files) ? files.map(String) : [String(files)];
+  check();
   const dbgOut = await TabDebuggerManager.withTabDebugger(
     tabId,
     async ({ target }) => {
       try {
-        await chrome.debugger.sendCommand(target, "DOM.enable");
-        await chrome.debugger.sendCommand(target, "DOM.getDocument", { depth: 0 });
-        const locateExpr = `(() => {
-          function deepAll(root, s, acc) {
-            try { for (const el of root.querySelectorAll(s)) acc.push(el); } catch {}
-            for (const el of root.querySelectorAll("*")) {
-              if (el.shadowRoot) deepAll(el.shadowRoot, s, acc);
-            }
-            return acc;
-          }
-          const list = deepAll(document, ${JSON.stringify(sel)}, []);
-          return list[${idx}] || null;
-        })()`;
-        const evalRes = await chrome.debugger.sendCommand(target, "Runtime.evaluate", {
-          expression: locateExpr,
-          returnByValue: false,
-        });
-        const objId = evalRes && evalRes.result && evalRes.result.objectId;
+        check();
+        await sendFileCommand(target, "DOM.enable");
+        await sendFileCommand(target, "DOM.getDocument", { depth: 0 });
+        let objId;
+        if (dest.closed) {
+          objId = await locateIsolatedFileInput(tabId, target, dest.selector, 0, check);
+        } else {
+          const locateExpr = `(${windowsGuiDOM.toString()})("helpers").queryAll(${JSON.stringify(dest.selector)})[0] || null`;
+          const evalRes = await sendFileCommand(target, "Runtime.evaluate", {
+            expression: locateExpr,
+            returnByValue: false,
+          });
+          objId = !evalRes?.exceptionDetails && evalRes?.result?.objectId;
+        }
         if (!objId) {
           return {
             ok: false,
@@ -3932,19 +2462,20 @@ async function setFilesViaDebugger(tabId, selector, files, index = 0) {
             error: `No file input matched selector '${sel}' at index ${idx}.`,
           };
         }
-        const desc = await chrome.debugger.sendCommand(target, "DOM.describeNode", { objectId: objId });
+        const desc = await sendFileCommand(target, "DOM.describeNode", { objectId: objId });
         const backendNodeId = desc && desc.node && desc.node.backendNodeId;
         if (!backendNodeId) {
           return { ok: false, bridge: "extension", tab_id: String(tabId), error: "Could not resolve backendNodeId for file input." };
         }
-        await chrome.debugger.sendCommand(target, "DOM.setFileInputFiles", {
+        check();
+        await sendFileCommand(target, "DOM.setFileInputFiles", {
           backendNodeId,
           files: fileList,
         });
         // Read back attached files from DOM to verify upload binding
         let verified = [];
         try {
-          const checkRes = await chrome.debugger.sendCommand(target, "Runtime.callFunctionOn", {
+          const checkRes = await sendFileCommand(target, "Runtime.callFunctionOn", {
             objectId: objId,
             functionDeclaration: "function() { return Array.from(this.files || []).map(f => ({ name: f.name, size: f.size, type: f.type })); }",
             returnByValue: true,
@@ -3985,13 +2516,98 @@ async function setFilesViaDebugger(tabId, selector, files, index = 0) {
   return dbgOut;
 }
 
-async function executeCommand(cmd) {
+function frameResult({ frameId, result }) {
+  const value = result || { ok: false, error_code: "PAGE_NAVIGATED", error: "Frame context was destroyed." };
+  value.frame_id = frameId;
+  if (frameId) {
+    for (const key of ["nodes","fields","buttons","elements","matches"]) {
+      for (const item of value[key] || []) {
+        if (/^@e\d+$/.test(item.ref)) item.ref = "@f" + frameId + ":" + item.ref.slice(1);
+      }
+    }
+  }
+  return value;
+}
+
+const frameWaiters = new Map();
+async function runPageCommand(tabId, action, params, check = () => {}) {
+  const p = { ...params };
+  const match = /^@f(\d+):(e\d+)$/.exec(p.selector);
+  if (match) {
+    p.frame_id = Number(match[1]);
+    p.selector = "@" + match[2];
+    p.all_frames = false;
+  }
+  const waiting = action === "wait_for";
+  if (action === "click" && !p.all_frames) {
+    return executeClickWithUserGesture(tabId, "pageClickSelector", [p.selector, p.index || 0], action, p.frame_id, check);
+  }
+  const all = !!p.all_frames;
+  if (all && !["extract_tables","snapshot_page","snapshot_form","query_selector","get_text","wait_for"].includes(action)) {
+    return { ok: false, error: "Cannot write to all frames at once." };
+  }
+  const collecting = action === "scroll_collect";
+  const cap = waiting || collecting ? Math.min(30000, Math.max(1, p.timeout_ms || 15000)) + 1000 : 15000;
+  const opts = { action, check, frameResults: true, frameId: p.frame_id, allFrames: all, maxWaitMs: cap,
+    checkDialogAfterMs: waiting ? Math.min(2200, cap - 1000) : 2200 };
+  let early;
+  if (waiting && all) {
+    p.notifyWait = true;
+    p.observeFrames = true;
+    p.positiveWait = !!(!p.text_gone || p.text || p.selector || p.url_contains);
+    // executeScript(allFrames) otherwise waits for the slowest frame even
+    // after another frame has already observed the requested mutation.
+    p.waitId = crypto.randomUUID();
+    early = new Promise(resolve => frameWaiters.set(p.waitId, {tabId, resolve}));
+  }
+  let watch;
+  if (collecting) {
+    p.collectionId = crypto.randomUUID();
+    watch = setInterval(() => {
+      try { check(); } catch {
+        clearInterval(watch);
+        const target = p.frame_id != null ? {tabId, frameIds:[Number(p.frame_id)]} : {tabId};
+        chrome.scripting.executeScript({target, world:"ISOLATED",
+          func:id => globalThis[Symbol.for("windows-gui.collect.cancel")]?.get(id)?.(),
+          args:[p.collectionId]}).catch(() => {});
+      }
+    }, 80);
+  }
+  try {
+    const run = runInTab(tabId, "pageCommand", [action, p], "ISOLATED", opts);
+    const results = early ? await Promise.race([early, run]) : await run;
+    if (!Array.isArray(results)) return results || {ok:false, error_code:"PAGE_NAVIGATED"};
+    const frames = results.map(frameResult).sort((a,b) => a.frame_id - b.frame_id);
+    if (!all) return frames[0];
+    if (waiting) {
+      if (p.positiveWait) return frames.find(f => f.matched) || frames.find(f => !f.ok) || frames[0];
+      return frames.find(f => !f.ok) || frames.find(f => !f.matched) || frames[0];
+    }
+    return { ok: frames.some(f => f.ok), frame_count: frames.length, frames };
+  } catch (error) {
+    const message = String(error?.message || error);
+    return { ok:false, error:message, error_code: isNavDestroyedMessage(message) ? "PAGE_NAVIGATED" : "FRAME_UNAVAILABLE" };
+  } finally {
+    if (watch != null) clearInterval(watch);
+    if (p.waitId) {
+      frameWaiters.delete(p.waitId);
+      chrome.scripting.executeScript({ target:{tabId,allFrames:true}, world:"ISOLATED",
+        func: id => globalThis[Symbol.for("windows-gui.waiters")]?.get(id)?.(), args:[p.waitId] }).catch(() => {});
+    }
+  }
+}
+
+async function executeCommand(cmd, check = () => {}) {
   const action = String(cmd.action || "");
   const p = cmd.params || {};
   try {
+    check();
     if (action === "release_wake") {
-      const rawTid = p.tab_id !== undefined && p.tab_id !== null && String(p.tab_id).trim() !== "" ? Number(p.tab_id) : null;
-      return await releaseWakeTab(Number.isFinite(rawTid) ? rawTid : null);
+      if (p.tab_id == null && !p.tab_url && !p.tab_title) return await releaseWakeTab(null);
+      if (p.tab_id != null && !/^[1-9]\d*$/.test(String(p.tab_id))) throw new Error("Invalid browser tab id.");
+      const tid = await resolveTabId(p);
+      check();
+      return await releaseWakeTab(tid);
     }
     if (action === "discover" || action === "list_tabs") {
       const tabs = await listTabSummaries(p.tab_url, p.tab_title);
@@ -4017,6 +2633,7 @@ async function executeCommand(cmd) {
             upd.state = "normal";
           }
           try {
+            check();
             await chrome.windows.update(tab.windowId, upd);
             winAfter = await chrome.windows.get(tab.windowId);
           } catch {}
@@ -4051,140 +2668,153 @@ async function executeCommand(cmd) {
       return { ok: true, bridge: "extension", tab_id: String(tid), closed: true };
     }
     if (action === "navigate") {
+      const started = Date.now();
+      const budget = Math.min(30000, Math.max(1, Number(p.timeout_ms ?? 15000) || 1));
+      const remaining = () => Math.max(0, started + budget - Date.now());
       const tid = await resolveTabId(p);
       const targetUrl = String(p.url || "");
       const force = Boolean(p.force);
-      const rawWaitUntil = p.wait_until ? String(p.wait_until).toLowerCase() : null;
-      const waitUntil =
-        rawWaitUntil === "none" || rawWaitUntil === "domcontentloaded" || rawWaitUntil === "load"
-          ? rawWaitUntil
-          : p.wait_load === false
-          ? "none"
-          : "load";
-      const beforeTab = await chrome.tabs.get(tid);
-      const prevUrl = String((beforeTab && beforeTab.url) || "");
-
-      if (force) {
-        // Proactively disarm window.onbeforeunload & BeforeUnloadEvent listeners before navigation
-        const DISARM_STALL = Symbol("disarm_stall");
+      const raw = String(p.wait_until || "").trim().toLowerCase();
+      const waitUntil = ["none","domcontentloaded","load"].includes(raw) ? raw :
+        p.wait_load === false ? "none" : "load";
+      let sent = false, readyState = null;
+      const timeout = () => ({
+        ok:false, bridge:"extension", tab_id:String(tid), error_code:"NAVIGATION_TIMEOUT",
+        timed_out:true, wait_until:waitUntil, ready_state:readyState, do_not_retry:sent,
+        error:`Navigation timed out after ${budget}ms (wait_until=${waitUntil}).`,
+        requested_url:targetUrl, elapsed_ms:Date.now()-started,
+      });
+      const beforeTab = await raceWithTimeout(chrome.tabs.get(tid), remaining(), null);
+      if (!beforeTab || !remaining()) return timeout();
+      const prevUrl = String(beforeTab.url || "");
+      const probe = async () => {
         try {
-          const disarmOut = await raceWithTimeout(
-            chrome.scripting.executeScript({
-              target: { tabId: tid },
-              world: "MAIN",
-              func: pageDisarmBeforeUnload,
-            }),
-            1200,
-            DISARM_STALL
-          );
-          if (disarmOut === DISARM_STALL) {
-            // A dialog may ALREADY be open from a previous attempt -> dismiss it first
-            await dismissDialogViaDebugger(tid, true);
-          }
+          const results = await raceWithTimeout(chrome.scripting.executeScript({
+            target:{tabId:tid}, world:"ISOLATED", injectImmediately:true,
+            func:() => ({ready:document.readyState, url:location.href, title:document.title,
+              dom:performance.getEntriesByType("navigation")[0]?.domContentLoadedEventEnd > 0}),
+          }), Math.min(350, remaining()), null);
+          return results?.[0];
+        } catch { return null; }
+      };
+      // A redirect may land back at the original URL. Distinguish it from a
+      // complete old document while waiting for the first response headers.
+      const fragment = targetUrl === prevUrl && targetUrl.includes("#");
+      const oldId = waitUntil !== "none" && !fragment ? (await probe())?.documentId : null;
+      if (!remaining()) return timeout();
+      const dismiss = async () => {
+        const guard = () => {
+          check();
+          if (!remaining()) throw new Error("Navigation budget elapsed.");
+        };
+        const left = remaining();
+        if (!left) return null;
+        try {
+          return await raceWithTimeout(dismissOnce(tid, true, null, Math.min(1800, left), guard), left, null);
+        } catch (err) {
+          if (!remaining()) return null;
+          throw err;
+        }
+      };
+      if (force) {
+        const stall = Symbol("disarm_stall");
+        check();
+        try {
+          const res = await raceWithTimeout(chrome.scripting.executeScript({
+            target:{tabId:tid}, world:"MAIN", injectImmediately:true,
+            func:pageDisarmBeforeUnload, args:[Math.min(started + budget, Date.now() + 1200)],
+          }), Math.min(1200, remaining()), stall);
+          if (res === stall && !await dismiss()) return timeout();
         } catch {}
       }
 
-      const UPD_STALL = Symbol("upd_stall");
-      const updRes = await raceWithTimeout(chrome.tabs.update(tid, { url: targetUrl }), 2500, UPD_STALL);
-      if (updRes === UPD_STALL) {
-        if (force) {
-          const dRes = await dismissDialogViaDebugger(tid, true);
-          if (!dRes.ok) return makeDialogBlockedError(tid, "navigate");
-        } else {
-          return makeDialogBlockedError(tid, "navigate");
-        }
-      }
-
-      let readyState = null;
-      if (waitUntil !== "none") {
-        const timeoutMs = Math.min(15000, Math.max(1500, Number(p.timeout_ms) || 10000));
-        const started = Date.now();
-        const deadline = started + timeoutMs;
-        let dialogChecked = false;
-        while (Date.now() < deadline) {
-          await sleepMs(waitUntil === "domcontentloaded" ? 100 : 150);
-          const cur = await chrome.tabs.get(tid);
-          const curUrl = String(cur.url || "");
-          const elapsed = Date.now() - started;
-          // If navigating to a different URL and status stays 'complete' on old URL for >1.8s, check for beforeunload dialog!
-          if (!dialogChecked && elapsed >= 1800 && curUrl === prevUrl && targetUrl !== prevUrl) {
-            dialogChecked = true;
-            if (await isTabBlockedByDialog(tid, 900)) {
-              if (force) {
-                const dRes = await dismissDialogViaDebugger(tid, true);
-                if (!dRes.ok) return makeDialogBlockedError(tid, "navigate");
-                continue;
-              }
-              return makeDialogBlockedError(tid, "navigate");
-            }
-          }
-          const urlChangedOrSame = curUrl !== prevUrl || targetUrl === prevUrl || elapsed >= 600;
-          if (waitUntil === "domcontentloaded" && urlChangedOrSame) {
-            if (cur.status === "complete") {
-              readyState = "complete";
+      if (!remaining()) return timeout();
+      check();
+      sent = true;
+      const pending = waitUntil === "none";
+      let finalTab = await raceWithTimeout(chrome.tabs.update(tid, {url:targetUrl}),
+        Math.min(pending ? 180 : 2500, remaining()), null);
+      if (!pending) {
+        let dialogChecked = false, loadingSeen = !!finalTab?.pendingUrl || finalTab?.status === "loading";
+        while (remaining()) {
+          check();
+          const cur = await raceWithTimeout(chrome.tabs.get(tid), remaining(), null);
+          if (!cur || !remaining()) return timeout();
+          const changed = cur.url && cur.url !== prevUrl;
+          if (cur.pendingUrl || cur.status === "loading") loadingSeen = true;
+          if (!cur.pendingUrl && (changed || oldId || fragment || loadingSeen)) {
+            // The document can change between tabs.get and executeScript.
+            // Never combine the old title/readiness with a new document ID.
+            const same = !changed && !fragment;
+            const doc = (same || (waitUntil === "domcontentloaded" && cur.status !== "complete"))
+              ? await probe() : null;
+            if (!remaining()) return timeout();
+            const info = doc?.result;
+            const current = !same || (oldId ? doc?.documentId && doc.documentId !== oldId :
+              loadingSeen && cur.status === "complete");
+            if (current && info && info.url === cur.url) dialogChecked = true;
+            const ready = info?.ready ?? cur.status;
+            if (current && (!info || info.url === cur.url) &&
+                (ready === "complete" || (waitUntil === "domcontentloaded" && info?.dom))) {
+              readyState = ready;
+              finalTab = info || cur;
               break;
             }
-            // Probe document.readyState for interactive/complete so we don't wait on slow images/trackers!
-            try {
-              const rs = await raceWithTimeout(
-                chrome.scripting.executeScript({
-                  target: { tabId: tid },
-                  world: "ISOLATED",
-                  func: () => document.readyState,
-                }),
-                450,
-                null
-              );
-              const val = Array.isArray(rs) && rs[0] ? rs[0].result : null;
-              if (val === "interactive" || val === "complete") {
-                readyState = val;
-                break;
-              }
-            } catch {}
-          } else if (cur.status === "complete" && urlChangedOrSame) {
-            if (curUrl === prevUrl && targetUrl !== prevUrl && (await isTabBlockedByDialog(tid, 700))) {
-              if (force) {
-                await dismissDialogViaDebugger(tid, true);
-                continue;
-              }
-              return makeDialogBlockedError(tid, "navigate");
-            }
-            readyState = "complete";
-            break;
           }
+          // A stalled tabs.update or pendingUrl alone cannot diagnose a dialog.
+          if (!dialogChecked && !changed && Date.now() - started >= 1800 && remaining() > 950) {
+            dialogChecked = true;
+            const blocked = await raceWithTimeout(isTabBlockedByDialog(tid, 900), remaining(), false);
+            if (!remaining()) return timeout();
+            if (blocked) {
+              if (!force) return makeDialogBlockedError(tid, "navigate");
+              const result = await dismiss();
+              if (!result || !remaining()) return timeout();
+              if (!result.ok) return makeDialogBlockedError(tid, "navigate");
+            }
+          }
+          await sleepMs(Math.min(80, remaining()));
         }
+        if (!readyState) return timeout();
       }
-      const finalTab = await chrome.tabs.get(tid);
-      const ph = await probeTabHidden(tid, 500);
+      const ph = (pending && !p.wake) || !remaining() ? null :
+        await raceWithTimeout(probeTabHidden(tid, 500), Math.min(pending ? 140 : 550, remaining()), null);
       const navOut = {
-        ok: true,
-        bridge: "extension",
-        tab_id: String(tid),
-        url: finalTab.url,
-        title: finalTab.title,
-        wait_until: waitUntil,
-        ready_state: readyState,
-        tab_hidden: Boolean(ph.hidden),
-        forced: force,
+        ok:true, bridge:"extension", tab_id:String(tid),
+        url:pending ? targetUrl : finalTab.url, title:pending ? "" : finalTab.title,
+        wait_until:waitUntil, ready_state:readyState, tab_hidden:ph ? Boolean(ph.hidden) : null, forced:force,
+        ...(pending ? {pending:true} : {}),
       };
-      if (ph.hidden && ph.text_len >= 0 && ph.text_len < 40) {
-        if (p.wake === true) {
-          const wRes = await wakeTabViaDebugger(tid, p.wake_ttl_ms || p.timeout_ms || 15000);
-          if (wRes && wRes.ok) {
-            await sleepMs(600);
-            const ph2 = await probeTabHidden(tid, 500);
-            navOut.auto_woken = true;
-            navOut.tab_hidden = Boolean(ph2.hidden);
-            if (ph2.hidden && ph2.text_len >= 0 && ph2.text_len < 40) {
-              navOut.hint = "tab_occluded_throttled";
-            }
-          } else {
-            navOut.hint = "tab_occluded_throttled";
+      if (p.wake && !ph) {
+        navOut.auto_woken = false;
+        navOut.wake_skipped = "visibility_unavailable";
+      }
+      if (ph?.hidden && ph.text_len >= 0 && ph.text_len < 40) {
+        navOut.hint = "tab_occluded_throttled";
+        if (p.wake) {
+          const wakeCheck = () => {
+            check(tid);
+            if (!remaining()) throw new Error("Wake budget elapsed.");
+          };
+          let wRes = null;
+          try {
+            if (remaining() >= 300) wRes = await raceWithTimeout(
+              wakeTabViaDebugger(tid, p.wake_ttl_ms || p.timeout_ms || 15000, wakeCheck), remaining(), null);
+          } catch (err) {
+            check();
+            if (/released/i.test(String(err))) navOut.wake_skipped = "released";
+            else if (remaining()) throw err;
           }
-        } else {
-          navOut.hint = "tab_occluded_throttled";
+          navOut.auto_woken = Boolean(wRes?.ok);
+          if (!wRes) navOut.wake_skipped ??= "time_budget";
+          if (wRes?.ok) {
+            const after = remaining() ? await raceWithTimeout(probeTabHidden(tid, 500), remaining(), null) : null;
+            navOut.tab_hidden = Boolean((after || wRes).hidden ?? wRes.tab_hidden);
+            if (!navOut.tab_hidden) delete navOut.hint;
+          }
         }
       }
+      navOut.elapsed_ms = Date.now() - started;
       if (TabDebuggerManager.isWakeActive(tid)) {
         TabDebuggerManager.touchWake(tid);
       }
@@ -4192,44 +2822,96 @@ async function executeCommand(cmd) {
     }
 
     const tid = await resolveTabId(p);
+    check();
 
+    if (p.return_diff && diffActions.has(action)) return await executeWithDiff(tid, action, p, check);
+    return await executeTabCommand(tid, action, p, check);
+  } catch (err) {
+    return { ok: false, bridge: "extension", error: String(err && err.message ? err.message : err) };
+  }
+}
+
+const diffActions = new Set(["click", "click_text", "fill", "select_option", "set_date"]);
+
+async function executeWithDiff(tid, action, p, check) {
+  const frame = /^@f(\d+):e\d+$/.exec(p.selector || "");
+  const frameId = frame ? Number(frame[1]) : p.frame_id;
+  const probe = async () => {
+    try {
+      const res = await runInTab(tid, "pageFingerprint", [], "ISOLATED",
+        {action, check, frameId, maxWaitMs:2400});
+      return res?.ok ? res.fingerprint : null;
+    } catch { return null; }
+  };
+  const before = await probe();
+  check();
+  const result = await executeTabCommand(tid, action, p, check);
+  if (!result?.ok) return result;
+  if (before) {
+    await sleepMs(120);
+    const after = await probe();
+    if (after) {
+      const added = (values, old) => values.filter(value => !old.includes(value));
+      const fallback = added(after.fallback || [], before.descriptions || []);
+      const errors = Array.from(new Set([...after.errors, ...fallback]));
+      return {...result, diff:{
+        url_changed:before.url !== after.url,
+        new_dialogs:added(after.dialogs, before.dialogs).length,
+        closed_dialogs:added(before.dialogs, after.dialogs).length,
+        validation_errors_added:added(errors, before.errors),
+        toasts:added(after.toasts, before.toasts)
+      }};
+    }
+  }
+  return {...result, diff:null, diff_error:"Observation unavailable. Check the tab without repeating the action."};
+}
+
+async function executeTabCommand(tid, action, p, check) {
+  try {
+    if (action === "extract_tables" || action === "scroll_collect" ||
+        action === "snapshot_page" || action === "wait_for" || p.all_frames ||
+        p.frame_id != null || /^@(?:f\d+:)?e\d+$/.test(p.selector)) {
+      const value = await runPageCommand(tid, action, p, check);
+      return { ...value, tab_id: String(tid), bridge: "extension" };
+    }
     if (action === "wake_tab") {
-      return await wakeTabViaDebugger(tid, p.timeout_ms || 15000);
+      return await wakeTabViaDebugger(tid, p.timeout_ms || 15000, check);
     }
     if (TabDebuggerManager.isWakeActive(tid)) {
       TabDebuggerManager.touchWake(tid);
     }
 
     if (action === "dismiss_dialog") {
-      return await dismissDialogViaDebugger(tid, p.accept !== false, p.prompt_text ?? null);
+      return await dismissOnce(tid, p.accept !== false, p.prompt_text ?? null, 1800, check);
     }
     if (action === "probe_blocked") {
       const blocked = await isTabBlockedByDialog(tid, Math.max(300, Math.min(2000, Number(p.timeout_ms) || 800)));
-      return { ok: true, bridge: "extension", tab_id: String(tid), blocked };
+      const tab = await chrome.tabs.get(tid);
+      return { ok: true, bridge: "extension", tab_id: String(tid), active: Boolean(tab.active), blocked };
     }
     if (action === "probe_hidden") {
       const ph = await probeTabHidden(tid, Math.max(150, Math.min(1500, Number(p.timeout_ms) || 350)));
       return { ok: true, bridge: "extension", tab_id: String(tid), tab_hidden: Boolean(ph.hidden) };
     }
     if (action === "set_files") {
-      return await setFilesViaDebugger(tid, p.selector || 'input[type="file"]', p.file_paths || [], Number(p.index) || 0);
+      return await setFilesViaDebugger(tid, p.selector || 'input[type="file"]', p.file_paths || [], Number(p.index) || 0, check);
     }
     if (action === "query_selector") {
-      return await runInTab(tid, pageQuerySelector, [String(p.selector), Number(p.limit) || 20], "ISOLATED", { action });
+      return await runInTab(tid, "pageQuerySelector", [String(p.selector), Number(p.limit) || 30], "ISOLATED", { action, check });
     }
     if (action === "click") {
-      return await executeClickWithUserGesture(tid, pageClickSelector, [String(p.selector), Number(p.index) || 0], action);
+      return await executeClickWithUserGesture(tid, "pageClickSelector", [String(p.selector), Number(p.index) || 0], action, null, check);
     }
     if (action === "click_text") {
       return await executeClickWithUserGesture(
         tid,
-        pageClickText,
+        "pageClickText",
         [String(p.text || ""), Boolean(p.exact), Number(p.index) || 0, p.selector || ""],
-        action
+        action, null, check
       );
     }
     if (action === "select_option") {
-      return await executeSelectOption(tid, p);
+      return await executeSelectOption(tid, p, check);
     }
     if (action === "set_date") {
       const rawVal = p.text ?? p.date ?? "";
@@ -4242,19 +2924,20 @@ async function executeCommand(cmd) {
       if (!values.length) {
         return { ok: false, bridge: "extension", error: "Provide non-empty text (date string or [start, end] range) for action='set_date'." };
       }
-      return await runInTab(
-        tid,
-        pageSetDate,
-        [p.selector || "", p.label || "", values, Number(p.index) || 0, p.press_enter !== false],
-        "MAIN",
-        { action }
-      );
+      const index = Math.max(0, Number(p.index) || 0);
+      const dest = p.selector
+        ? await runInTab(tid, "pageResolveTarget", [p.selector, index, false], "ISOLATED", { action, check })
+        : await runInTab(tid, "pageSetDate", ["", p.label || "", values, index, false, true], "ISOLATED", { action, check });
+      if (!dest?.ok) return dest;
+      // Use MAIN for React private handlers only after resolving identity.
+      const dateArgs = [dest.selector, p.label || "", values, 0, p.press_enter !== false];
+      return await runInTab(tid, "pageSetDate", dateArgs, dest.closed ? "ISOLATED" : "MAIN", { action, check });
     }
     if (action === "fill") {
       const blurMode = p.blur === undefined ? null : p.blur;
       return await runInTab(
         tid,
-        pageFillSelector,
+        "pageFillSelector",
         [
           String(p.selector),
           String(p.text ?? ""),
@@ -4263,39 +2946,36 @@ async function executeCommand(cmd) {
           Number(p.index) || 0,
           blurMode,
         ],
-        "MAIN",
-        { action }
+        "ISOLATED",
+        { action, check }
       );
     }
     if (action === "snapshot_form") {
-      return await runInTab(tid, pageSnapshotForm, [p.selector || "", Number(p.limit) || 80], "ISOLATED", { action });
+      return await runInTab(tid, "pageSnapshotForm", [p.selector || "", Number(p.limit) || 80], "ISOLATED", { action, check });
     }
     if (action === "wait_for_probe") {
       return await runInTab(
         tid,
-        pageWaitForProbe,
+        "pageWaitForProbe",
         [p.selector || "", p.text || "", p.text_gone || "", p.url_contains || ""],
         "ISOLATED",
-        { action: "wait_for", maxWaitMs: 3500, checkDialogAfterMs: 1800 }
+        { check, action: "wait_for", maxWaitMs: 3500, checkDialogAfterMs: 1800 }
       );
     }
     if (action === "get_text") {
       return await runInTab(
         tid,
-        pageGetText,
+        "pageGetText",
         [p.selector || "", p.include_links !== false, Number(p.max_chars) || 30000],
         "ISOLATED",
-        { action }
+        { action, check }
       );
     }
-    if (action === "network_entries") {
-      return await runInTab(tid, pageNetworkEntries, [Number(p.limit) || 30], "ISOLATED", { action });
+    if (action === "network_entries" || action === "console_logs") {
+      return await diagnosticsForTab(tid, action, Number(p.limit) || 30, check);
     }
     if (action === "eval_js") {
-      return await runEvalJsWithNavGuard(tid, String(p.expression), p.await_promise !== false, Number(p.timeout_ms) || 12000);
-    }
-    if (action === "console_logs") {
-      return { ok: true, bridge: "extension", logs: [], note: "Use CDP (--remote-debugging-port) for live DevTools console streaming." };
+      return await runEvalJsWithNavGuard(tid, String(p.expression), p.await_promise !== false, Number(p.timeout_ms) || 12000, check);
     }
     return { ok: false, error: `Unsupported extension action: ${action}` };
   } catch (err) {
@@ -4303,31 +2983,248 @@ async function executeCommand(cmd) {
   }
 }
 
+const writes = new Map();
+const concurrentActions = new Set(["probe_blocked", "dismiss_dialog", "probe_hidden"]);
+const readActions = new Set(["extract_tables", "snapshot_page", "get_text", "snapshot_form", "query_selector",
+                            "console_logs", "network_entries", "wait_for"]);
+let activeConnection = null;
+let tabUpdateTimer = null;
+
+function clientIdentity(clientId) {
+  return {client_id:clientId, browser:navigator.userAgent.includes("Edg/") ? "Edge" : "Chrome"};
+}
+
+let routingTail = Promise.resolve();
+
+// Bound the whole job, not just individual Chrome APIs. A promise may never
+// settle after a tab is discarded. Invalidating its guard before releasing the
+// queue also prevents late callbacks from resuming a cancelled command.
+const pendingCommands = new Set();
+
+function cancelDisconnectedCommands() {
+  for (const job of pendingCommands) {
+    if (!job.live()) job.cancel();
+  }
+}
+
+async function dispatchCommand(command, current) {
+  const operation = command.params?.operation_id;
+  if (command.action === "_cancel_browser_command") {
+    let cancelled = false;
+    if (current() && /^[0-9a-f]{32}$/.test(operation || "")) {
+      for (const job of pendingCommands) {
+        if (job.operation === operation) { job.cancel(); cancelled = true; }
+      }
+    }
+    return {ok:true, cancelled};
+  }
+  const now = Date.now();
+  const deadline = Math.min(now + 35000, Number(command.expires_at) || now + 35000);
+  let closed = false, timer;
+  const live = () => !closed && current() && Date.now() < deadline;
+  const expired = {ok:false, error_code:"EXTENSION_TIMEOUT", error:"Command cancelled or expired. Verify the tab before retrying."};
+  if (!live()) return expired;
+  let cancel;
+  const stopped = new Promise(resolve => {
+    cancel = () => { closed = true; resolve(expired); };
+    timer = setTimeout(cancel, Math.max(0, deadline - now));
+  });
+  const job = {live, cancel, operation, released:new Set()};
+  pendingCommands.add(job);
+  try {
+    return await Promise.race([routeCommand(command, live, stopped, job), stopped]);
+  } finally {
+    closed = true;
+    clearTimeout(timer);
+    pendingCommands.delete(job);
+  }
+}
+
+function routeCommand(command, live, stopped, ticket) {
+  const action = command.action;
+  const params = {...(command.params || {})};
+  delete params.operation_id;
+  function check(wakeTid) {
+    if (!live()) throw new Error("Command cancelled or expired before delivery.");
+    if (wakeTid != null && (ticket.released.has(null) || ticket.released.has(wakeTid))) {
+      throw new Error("Wake request was released before execution.");
+    }
+  }
+  if (action === "release_wake") {
+    // Include implicit targets still resolving and navigations that might
+    // request auto-wake much later. Do not cancel subsequently received work.
+    const earlier = Array.from(pendingCommands);
+    return (async () => {
+      if (params.tab_id != null && !/^[1-9]\d*$/.test(String(params.tab_id))) throw new Error("Invalid browser tab id.");
+      const tid = params.tab_id != null || params.tab_url || params.tab_title ? await resolveTabId(params) : null;
+      check();
+      for (const old of earlier) old.released.add(tid);
+      return globalThis.executeCommand({...command, params:{...params, tab_id:tid}}, check);
+    })();
+  }
+  if (!live()) return Promise.resolve({ok:false, error_code:"EXTENSION_TIMEOUT", error:"Command expired before execution."});
+  if (["list_tabs", "discover", "new_tab"].includes(action) || concurrentActions.has(action)) {
+    return globalThis.executeCommand(command, check);
+  }
+  // Serialize only resolution and insertion. Never await a page action in the
+  // routing chain: a slow navigation must not block a different tab.
+  const scheduled = routingTail.then(async () => {
+    check();
+    const tid = await Promise.race([resolveTabId(params), stopped]);
+    check();
+    params.tab_id = String(tid);
+    const write = !readActions.has(action);
+    const previous = writes.get(tid) || Promise.resolve();
+    const job = previous.catch(() => {}).then(async () => {
+      try {
+        if (!live()) return {ok:false, error_code:"EXTENSION_TIMEOUT", error:"Command cancelled."};
+        if (write && tabLoads.has(tid)) {
+          await Promise.race([tabLoads.get(tid).promise, stopped]);
+          check();
+        }
+        const result = await Promise.race([globalThis.executeCommand({...command, params}, check), stopped]);
+        return {tab_id:String(tid), ...result};
+      } finally {
+        if (write && writes.get(tid) === job) writes.delete(tid);
+      }
+    });
+    if (write) writes.set(tid, job);
+    return {job};
+  });
+  routingTail = scheduled.then(() => {}, () => {});
+  return scheduled.then(({job}) => job);
+}
+
+function runWebSocket(cfg, myGen, info) {
+  return new Promise(resolve => {
+    let ws;
+    try { ws = new WebSocket(cfg.baseUrl.replace(/^http:/, "ws:") + "/ext/ws"); }
+    catch { resolve(false); return; }
+    let ready = false, closed = false, timer = null, lastAck = Date.now();
+    const handshake = setTimeout(finish, 4000);
+    const current = () => !closed && myGen === pollGeneration && ws.readyState === 1;
+    function finish() {
+      if (closed) return;
+      closed = true;
+      cancelDisconnectedCommands();
+      clearTimeout(handshake);
+      if (timer !== null) clearInterval(timer);
+      if (activeConnection?.ws === ws) {
+        activeConnection = null;
+        clearTimeout(tabUpdateTimer);
+      }
+      try { ws.close(); } catch {}
+      resolve(ready);
+    }
+    function send(packet) {
+      if (!current()) return;
+      try { ws.send(JSON.stringify(packet)); } catch { finish(); }
+    }
+    async function heartbeat() {
+      if (!ready || !current()) return;
+      if (Date.now() - lastAck > 45000) { finish(); return; }
+      const tabs = await optionalTabSnapshot();
+      send({type:"heartbeat", tabs});
+    }
+    activeConnection = {ws, finish, heartbeat};
+    ws.onopen = () => send({type:"hello", authorization:"Bearer " + cfg.token, client_info:info});
+    ws.onerror = finish;
+    ws.onclose = finish;
+    ws.onmessage = event => {
+      if (!current()) return;
+      let packet;
+      try { packet = JSON.parse(event.data); } catch { finish(); return; }
+      if (packet?.type === "ready" && !ready) {
+        ready = true;
+        clearTimeout(handshake);
+        lastAck = Date.now();
+        lastConnected = true;
+        lastError = "";
+        updateBadge(true, true);
+        timer = setInterval(heartbeat, 20000);
+        return;
+      }
+      if (packet?.type === "pong") { lastAck = Date.now(); return; }
+      if (!ready || packet?.type !== "command" || !packet.req_id || packet.command?.id !== packet.req_id) {
+        finish();
+        return;
+      }
+      dispatchCommand(packet.command, current).then(async result => {
+        if (!current()) return;
+        const tabs = await optionalTabSnapshot();
+        send({type:"reply", req_id:packet.req_id, result, tabs});
+      }).catch(err => {
+        send({type:"reply", req_id:packet.req_id, result:{ok:false,error:String(err?.message || err)}});
+      });
+    };
+  });
+}
+
+function scheduleTabUpdate() {
+  if (!activeConnection) return;
+  clearTimeout(tabUpdateTimer);
+  tabUpdateTimer = setTimeout(() => activeConnection?.heartbeat(), 150);
+}
+for (const event of [chrome.tabs.onCreated, chrome.tabs.onRemoved, chrome.tabs.onActivated, chrome.tabs.onUpdated]) {
+  event?.addListener(scheduleTabUpdate);
+}
+
+async function reconnectDelay(attempt) {
+  const delay = [500, 1000, 2000, 5000][Math.min(attempt, 3)];
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  pollAbortController = ctrl;
+  await sleepMs(delay, ctrl?.signal);
+  if (pollAbortController === ctrl) pollAbortController = null;
+}
+
 async function pollLoop() {
   if (polling) return;
   const myGen = pollGeneration;
+  let wsAfter = 0, failures = 0;
+  const replying = new Set();
   polling = true;
   try {
     while (myGen === pollGeneration) {
       const cfg = await getConfig();
       if (myGen !== pollGeneration) break;
       if (!cfg.enabled) {
+        await syncDiagnostics(false).catch(() => {});
+        if (myGen !== pollGeneration) break;
         lastConnected = false;
         lastError = "";
         updateBadge(false, false);
         break;
       }
       if (!cfg.token) {
+        syncDiagnostics(false).catch(() => {});
         lastConnected = false;
         lastError = "Missing Bearer token (copy from http_token.txt).";
         updateBadge(false, true);
         break;
       }
       if (!isAllowedLoopback(cfg.baseUrl)) {
+        syncDiagnostics(false).catch(() => {});
         lastConnected = false;
         lastError = "Only loopback http://127.0.0.1:<port> is permitted.";
         updateBadge(false, true);
         break;
+      }
+      if (!lastConnected) syncDiagnostics(true).catch(() => {});
+      // A successful WS upgrade invalidates the outstanding poll waiters.
+      if (!replying.size && typeof WebSocket === "function" && Date.now() >= wsAfter) {
+        const [tabs, clientId] = await Promise.all([optionalTabSnapshot(), ensureClientId()]);
+        if (myGen !== pollGeneration) break;
+        const started = Date.now();
+        const opened = await runWebSocket(cfg, myGen, {...clientIdentity(clientId), extension_version:EXT_VERSION, tabs});
+        if (myGen !== pollGeneration) break;
+        if (opened) {
+          lastConnected = false;
+          updateBadge(false, true, true);
+          if (Date.now() - started >= 20000) failures = 0;
+          await reconnectDelay(failures++);
+          continue;
+        }
+        wsAfter = Date.now() + 30000;
       }
       const isHandshake = !lastConnected;
       const waitMs = isHandshake ? 0 : 20000;
@@ -4346,12 +3243,12 @@ async function pollLoop() {
           }, isHandshake ? 6000 : 28000)
         : null;
       try {
-        const tabs = await listTabSummaries();
+        const tabs = await optionalTabSnapshot();
         if (myGen !== pollGeneration) break;
         const clientId = await ensureClientId();
         if (myGen !== pollGeneration) break;
         const fetchOpts = {
-          method: "POST",
+          method: "POST", redirect:"error",
           headers: {
             "Authorization": `Bearer ${cfg.token}`,
             "Content-Type": "application/json",
@@ -4361,6 +3258,7 @@ async function pollLoop() {
             client_info: {
               client_id: clientId,
               browser: navigator.userAgent.includes("Edg/") ? "Edge" : "Chrome",
+              transport: "poll",
               extension_version: EXT_VERSION,
               tabs,
             },
@@ -4373,6 +3271,8 @@ async function pollLoop() {
           throw new Error(`HTTP ${resp.status}`);
         }
         const data = await resp.json();
+        if (data.superseded) throw new Error("Connection superseded.");
+        failures = 0;
         if (fetchTimeoutId !== null) {
           clearTimeout(fetchTimeoutId);
           fetchTimeoutId = null;
@@ -4386,36 +3286,46 @@ async function pollLoop() {
         updateBadge(true, true);
 
         if (data && data.command && data.command.id) {
-          const result = await executeCommand(data.command);
-          if (myGen !== pollGeneration) break;
-          const freshTabs = await listTabSummaries().catch(() => []);
-          if (myGen !== pollGeneration) break;
-          const replyCtrl = typeof AbortController === "function" ? new AbortController() : null;
-          pollAbortController = replyCtrl;
-          const replyTimer = replyCtrl
-            ? setTimeout(() => {
-                try {
-                  replyCtrl.abort();
-                } catch {}
-              }, 10000)
-            : null;
-          try {
-            const replyOpts = {
-              method: "POST",
-              headers: {
-                "Authorization": `Bearer ${cfg.token}`,
-                "Content-Type": "application/json",
-              },
-              body: JSON.stringify({ id: data.command.id, result, tabs: freshTabs }),
-            };
-            if (replyCtrl) replyOpts.signal = replyCtrl.signal;
-            await fetch(`${cfg.baseUrl}/ext/reply`, replyOpts);
-          } finally {
-            if (replyTimer !== null) clearTimeout(replyTimer);
-            if (pollAbortController === replyCtrl) {
-              pollAbortController = null;
+          // Keep polling through any commands queued behind a collection:
+          // a snapshot waiting on that same tab must not block Esc delivery.
+          const interruptible = replying.size || !!data.command.params?.operation_id;
+          const reply = async () => {
+            const result = await dispatchCommand(data.command, () => myGen === pollGeneration)
+              .catch(err => ({ok:false,error:String(err?.message || err)}));
+            if (myGen !== pollGeneration) return;
+            const freshTabs = await optionalTabSnapshot();
+            if (myGen !== pollGeneration) return;
+            const replyCtrl = typeof AbortController === "function" ? new AbortController() : null;
+            if (replyCtrl) replyControllers.add(replyCtrl);
+            const replyTimer = replyCtrl
+              ? setTimeout(() => {
+                  try {
+                    replyCtrl.abort();
+                  } catch {}
+                }, 10000)
+              : null;
+            try {
+              const replyOpts = {
+                method: "POST",
+                headers: {
+                  "Authorization": `Bearer ${cfg.token}`,
+                  "Content-Type": "application/json",
+                },
+                redirect:"error",
+                body: JSON.stringify({ id: data.command.id, result, tabs: freshTabs, client_info:clientIdentity(clientId) }),
+              };
+              if (replyCtrl) replyOpts.signal = replyCtrl.signal;
+              await fetch(`${cfg.baseUrl}/ext/reply`, replyOpts);
+            } finally {
+              if (replyTimer !== null) clearTimeout(replyTimer);
+              replyControllers.delete(replyCtrl);
             }
-          }
+          };
+          if (interruptible) {
+            const pending = reply().catch(() => {}).finally(() => replying.delete(pending));
+            replying.add(pending);
+            if (replying.size >= 64) await Promise.race(replying);
+          } else await reply();
         }
       } catch (err) {
         if (fetchTimeoutId !== null) {
@@ -4431,12 +3341,8 @@ async function pollLoop() {
           ? "Connection timed out waiting for local daemon."
           : String(err && err.message ? err.message : err);
         updateBadge(false, true);
-        const sleepCtrl = typeof AbortController === "function" ? new AbortController() : null;
-        pollAbortController = sleepCtrl;
-        await sleepMs(3000, sleepCtrl ? sleepCtrl.signal : null);
-        if (pollAbortController === sleepCtrl) {
-          pollAbortController = null;
-        }
+        wsAfter = 0;
+        await reconnectDelay(failures++);
       } finally {
         if (fetchTimeoutId !== null) {
           clearTimeout(fetchTimeoutId);
@@ -4472,6 +3378,14 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg?.type === "wgui_frame_match") {
+    const w = frameWaiters.get(msg.waitId);
+    if (w && w.tabId === _sender.tab?.id && (msg.result?.matched || msg.result?.error_code === "PAGE_NAVIGATED")) {
+      w.resolve([{ frameId:_sender.frameId, result:msg.result }]);
+    }
+    sendResponse({});
+    return false;
+  }
   (async () => {
     if (msg && msg.type === "get_state") {
       const cfg = await getConfig();
@@ -4505,15 +3419,22 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return;
       }
       await chrome.storage.local.set(next);
+      // Invalidate in-flight and queued work before waiting for tab cleanup.
+      stopPollLoop();
+      const saveGen = pollGeneration;
+      const synced = await syncDiagnostics(Boolean(next.enabled && next.token)).catch(() => false);
+      if (saveGen !== pollGeneration) {
+        sendResponse({ok:false, error:"Configuration superseded."});
+        return;
+      }
       if (!next.enabled) {
-        stopPollLoop();
         const disableGen = pollGeneration;
         lastConnected = false;
         lastError = "";
         updateBadge(false, false);
         await releaseWakeTab(null).catch(() => {});
-        const discToken = next.token || prevCfg.token;
-        const discBaseUrl = isAllowedLoopback(next.baseUrl) ? next.baseUrl : prevCfg.baseUrl;
+        const discToken = prevCfg.token || next.token;
+        const discBaseUrl = isAllowedLoopback(prevCfg.baseUrl) ? prevCfg.baseUrl : next.baseUrl;
         if (disableGen === pollGeneration && discToken && isAllowedLoopback(discBaseUrl)) {
           const discCtrl = typeof AbortController === "function" ? new AbortController() : null;
           const discTimer = discCtrl
@@ -4526,7 +3447,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           try {
             const discOpts = {
               method: "POST",
-              headers: { "Authorization": `Bearer ${discToken}` },
+              headers: { "Authorization": `Bearer ${discToken}`, "Content-Type":"application/json" },
+              redirect:"error", body:JSON.stringify({...clientIdentity(await ensureClientId()), transport:"poll"}),
             };
             if (discCtrl) discOpts.signal = discCtrl.signal;
             await fetch(`${discBaseUrl}/ext/disconnect`, discOpts);
@@ -4536,7 +3458,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           }
         }
       } else if (!next.token) {
-        stopPollLoop();
         lastConnected = false;
         lastError = "Missing Bearer token (copy from http_token.txt).";
         updateBadge(false, true);
@@ -4547,6 +3468,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         restartPollLoop();
       }
       const connecting = Boolean(next.enabled && !lastConnected && !lastError && polling);
+      if (!synced) {
+        sendResponse({ok:false, error:next.enabled && next.token ?
+          "Settings saved, but diagnostic registration failed. Retry after checking extension access." :
+          "Settings saved. Some tabs still need diagnostic cleanup. Retry or reload those tabs."});
+        return;
+      }
       sendResponse({ ok: true, connected: lastConnected, connecting, lastError });
       return;
     }
@@ -4558,6 +3485,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       }
       try {
         const resp = await fetch(`${cfg.baseUrl}/ext/status`, {
+          redirect:"error",
           headers: { "Authorization": `Bearer ${cfg.token}` },
         });
         if (!resp.ok) {
@@ -4573,3 +3501,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   })();
   return true;
 });
+
+// Keep the service-worker command API available in its own execution context.
+// No worker state, credentials or extension functions are exported into pages.
+Object.assign(globalThis, {executeCommand, stopPollLoop, pollLoop, runEvalJsWithNavGuard,
+  dispatchTrustedMouseClickViaDebugger, dispatchTrustedEscapeViaDebugger, TabDebuggerManager, EXT_VERSION});
+  })();
+}
+})();

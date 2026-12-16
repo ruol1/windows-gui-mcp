@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import time
+import uuid
 import winreg
 from ctypes import wintypes
 from pathlib import Path
@@ -386,6 +387,54 @@ def hwnd_from_id(window_id: str) -> int:
     return int(window_id[2:])
 
 
+def virtual_desktop_membership(window_ids: list[str]) -> dict[str, bool | None]:
+    """Probe top-level windows with one apartment-local IVirtualDesktopManager.
+
+    Unknown (unsupported shell, stale HWND or failed HRESULT) differs from False.
+    Never share the COM interface across MCP worker threads.
+    """
+    ids = dict.fromkeys(window_ids)
+    if not ids:
+        return ids
+    manager = ctypes.c_void_p()
+    ole = ctypes.WinDLL("ole32")
+    init = _bind(ole, "CoInitializeEx", ctypes.c_long, ctypes.c_void_p, wintypes.DWORD)
+    create = _bind(ole, "CoCreateInstance", ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p,
+                   wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+    uninit = _bind(ole, "CoUninitialize", None)
+    hr = init(None, 2)
+    if hr < 0 and hr != -2147417850:  # RPC_E_CHANGED_MODE: already initialized as MTA
+        return ids
+    try:
+        clsid = uuid.UUID("AA509086-5CA9-4C25-8F95-589D3C07B48A").bytes_le
+        iid = uuid.UUID("A5CD92FF-29BE-454C-8D04-D82879FB3F1B").bytes_le
+        if create(clsid, None, 5, iid, ctypes.byref(manager)) < 0 or not manager.value:
+            return ids
+        table = ctypes.cast(manager, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        release = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)(table[2])
+        try:
+            query = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.HWND,
+                                       ctypes.POINTER(wintypes.BOOL))(table[3])
+            for wid in ids:
+                try:
+                    hwnd = hwnd_from_id(wid)
+                    current = wintypes.BOOL()
+                    if is_window(hwnd) and query(manager, hwnd, ctypes.byref(current)) == 0:
+                        ids[wid] = bool(current.value)
+                except (ValueError, OSError, TypeError):
+                    continue
+        finally:
+            release(manager)
+    finally:
+        if hr >= 0:
+            uninit()
+    return ids
+
+
+def is_window_on_current_virtual_desktop(window_id: str) -> bool | None:
+    return virtual_desktop_membership([window_id])[window_id]
+
+
 def _office_paths(exe: str):
     for directory in sorted(PROGRAM_DIRS):
         root = directory / "Microsoft Office"
@@ -462,6 +511,35 @@ def window_application(window: dict) -> str | None:
     if reported:
         return _canonical_app_name(reported)
     return "unknown"
+
+
+def listed_window(window: dict) -> dict | None:
+    """Resolve one visible driver record without modifying the driver's snapshot."""
+    if not window.get("visible"):
+        return None
+    name = window_application(window)
+    if not name:
+        return None
+    item = {**window, "app": name}
+    pid = window.get("pid")
+    if item.get("title") or type(pid) is not int or pid <= 0 or pid == current_process_id():
+        return item
+
+    # A busy UI thread can time out in the driver. GetWindowTextW reads a foreign
+    # caption without waiting for that thread. Never ask our own UI thread here.
+    hwnd = hwnd_from_id(window["id"])
+    owner = wintypes.DWORD()
+    tid = window_thread(hwnd, ctypes.byref(owner))
+    if not tid or owner.value != pid:
+        return None
+    try:
+        item["title"] = _hwnd_title(hwnd)
+    except (OSError, UnicodeError):
+        pass
+    if (not is_window_visible(hwnd) or window_thread(hwnd, ctypes.byref(owner)) != tid
+            or owner.value != pid):
+        return None
+    return item
 
 
 def _norm_app_token(text: str) -> str:
@@ -852,6 +930,123 @@ def _launch_exe_as_medium_user(
         close_handle(h_proc)
 
 
+def _application_id(pid: int) -> str:
+    """The package family and entry point identify a Store app across splash windows."""
+    query = getattr(kernel32, "GetApplicationUserModelId", None)
+    process = open_process(0x1000, False, pid) if query and pid else None
+    if not process:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(256)
+        size = wintypes.DWORD(len(buf))
+        if query(wintypes.HANDLE(process), ctypes.byref(size), buf) == 0:
+            return buf.value.casefold()
+        return ""
+    finally:
+        close_handle(process)
+
+
+def _window_processes(window):
+    pid = int(window.get("pid") or 0)
+    if pid:
+        yield pid
+        if str(window.get("app_name") or "").casefold() == "applicationframehost.exe":
+            yield from _uwp_child_pids(hwnd_from_id(window["id"]), pid)
+
+
+def _shortcut_target(path: Path) -> str:
+    import ps_worker
+    try:
+        result = ps_worker.call("shortcut_target", {"path": str(path.absolute())}, timeout=3.0)
+        return str(result.get("target") or "") if result.get("ok") else ""
+    except Exception:
+        return ""
+
+
+def _folder_windows(windows: list[dict], folder: Path) -> list[dict] | None:
+    import ps_worker
+    try:
+        data = ps_worker.call("explorer_windows", {"limit": 1}, timeout=3.0)
+        if not data.get("ok") or data.get("skipped"):
+            return None
+        paths = {}
+        for row in data["windows"]:
+            if not row.get("path"):
+                return None
+            paths.setdefault(f"w-{row['hwnd']}", set()).add(Path(row["path"]))
+    except Exception:
+        return None
+    # Shell.Windows can enumerate multiple tabs sharing one HWND. The active
+    # path cannot be inferred from their order.
+    ids = {wid for wid, values in paths.items() if folder in values}
+    if any(len(paths[wid]) > 1 for wid in ids):
+        return None
+    matches = [w for w in windows if w["id"] in ids and w.get("app") == "explorer"]
+    return matches if len(matches) == len(ids) else None
+
+
+def _protocol_handler(scheme: str) -> str:
+    """Query the registered open command without invoking it."""
+    buf = ctypes.create_unicode_buffer(32768)
+    n = wintypes.DWORD(len(buf))
+    try:
+        query = ctypes.WinDLL("shlwapi").AssocQueryStringW
+        if query(0x1000, 2, scheme, "open", buf, ctypes.byref(n)) == 0:  # IS_PROTOCOL, EXECUTABLE
+            return buf.value
+    except OSError:
+        pass
+    return ""
+
+
+def launch_filter(app: str, resolved_target: str | None = None):
+    """Filter by identity. None means unverifiable, as distinct from no matching windows."""
+    raw = os.path.expandvars(app.strip().strip('"'))
+    target = str(resolved_target or raw)
+    shortcut = target.lower().endswith(".lnk") and not is_uri_scheme(target)
+    if shortcut:
+        target = _shortcut_target(Path(target))
+    low = target.casefold()
+    if low.startswith("shell:appsfolder\\"):
+        wanted = low.partition("\\")[2]
+        return lambda rows: [w for w in rows if wanted and any(
+            _application_id(pid) == wanted for pid in _window_processes(w))]
+    if low.startswith("ms-settings:") or "ms-settings:" in FRIENDLY_APP_ALIASES.get(low, ()):
+        return lambda rows: [w for w in rows if w.get("app") == "systemsettings"]
+    protocol = is_uri_scheme(target)
+    if protocol:
+        target = _protocol_handler(low.partition(":")[0])
+        if not target:
+            return lambda rows: None
+    if shortcut and not target:
+        return lambda rows: None
+    if target and ("\\" in target or "/" in target or Path(target).is_absolute()):
+        path = Path(target).absolute()
+        if path.is_dir():
+            return lambda rows: _folder_windows(rows, path)
+        if path.suffix.casefold() == ".exe":
+            # System launchers such as calc.exe can forward to a packaged application.
+            launcher = path.parent in (SYSTEM, SYSTEM / "System32")
+            canonical = _canonical_app_name(path.name)
+
+            def belongs(window):
+                for pid in _window_processes(window):
+                    if _process_image_path(pid) == path:
+                        return True
+                    if launcher and window.get("app") == canonical and _application_id(pid):
+                        return True
+                return False
+
+            return lambda rows: [w for w in rows if belongs(w)]
+        return lambda rows: None
+    key = raw.casefold().removesuffix(".exe")
+    names = {_canonical_app_name(n) for n in (key + ".exe", *FRIENDLY_APP_ALIASES.get(key, ()))}
+    if target and low.endswith(".exe"):
+        names.add(_canonical_app_name(Path(target).name))
+    names.discard("unknown")
+    names.discard("")
+    return lambda rows: [w for w in rows if str(w.get("app") or "").casefold() in names]
+
+
 class BrowserProfileLaunchBlocked(RuntimeError):
     """Stop an agent retry loop before a second Chromium first-run setup."""
 
@@ -972,12 +1167,22 @@ def window_exists(window_id: str) -> bool:
 
 
 def _hwnd_title(hwnd: int) -> str:
-    n = get_window_text_len(hwnd)
-    if n <= 0:
-        return ""
-    buf = ctypes.create_unicode_buffer(n + 2)
-    get_window_text(hwnd, buf, n + 2)
-    return buf.value
+    # Titles may grow between the two calls. Never publish a clipped name as
+    # an exact match or return half a surrogate pair to the JSON encoder.
+    for _ in range(2):
+        n = get_window_text_len(hwnd)
+        if n <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(n + 2)
+        if get_window_text(hwnd, buf, n + 2) >= n + 1:
+            continue
+        try:
+            title = buf.value
+            title.encode("utf-8")
+        except UnicodeError:
+            return ""
+        return title
+    return ""
 
 
 def _hwnd_class(hwnd: int) -> str:
@@ -1005,13 +1210,126 @@ def window_title(window_id: str) -> str:
     return _hwnd_title(hwnd)
 
 
-def visible_top_windows(owner_window_id: str | None = None) -> list[dict]:
-    """
-    Fast Win32 EnumWindows snapshot of visible top-level windows (including modal dialogs / file pickers).
-    If owner_window_id is given, includes only windows owned by that window or sharing its PID (excluding itself).
-    """
-    owner_hwnd = hwnd_from_id(owner_window_id) if owner_window_id else None
-    owner_pids = _window_pids(owner_hwnd) if owner_hwnd else set()
+def matches_dialog_app(window: dict, app: str) -> bool:
+    """Dialog ownership requires an exact application name or known alias."""
+    name = window_application(window)
+    if not name or name == "unknown":
+        return False
+    key = app.strip().casefold().removesuffix(".exe")
+    names = (key + ".exe", *FRIENDLY_APP_ALIASES.get(key, ()))
+    return any(_canonical_app_name(candidate) == name.casefold() for candidate in names)
+
+
+def is_owned_by(hwnd: int, owner_hwnd: int) -> bool:
+    """Follow GW_OWNER. Two unrelated top-level windows can share the same PID."""
+    seen = set()
+    while hwnd and hwnd not in seen:
+        seen.add(hwnd)
+        hwnd = int(get_window(hwnd, 4) or 0)
+        if hwnd and hwnd == owner_hwnd:
+            return True
+    return False
+
+
+class WindowEnumerationError(RuntimeError):
+    """A partial enumeration cannot establish uniqueness."""
+
+
+def _enum_checked(callback, parent=None):
+    failed = False
+
+    def guarded(hwnd, lparam):
+        nonlocal failed
+        try:
+            return callback(hwnd, lparam)
+        except Exception:
+            # Exceptions cannot cross the ctypes callback boundary.
+            failed = True
+            return False
+
+    proc = WNDENUMPROC(guarded)
+    ok = enum_windows(proc, 0) if parent is None else enum_child_windows(parent, proc, 0)
+    if failed or not ok:
+        raise WindowEnumerationError("Window enumeration did not complete.")
+
+
+class _COMBOBOXINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD), ("rcItem", wintypes.RECT), ("rcButton", wintypes.RECT),
+        ("stateButton", wintypes.DWORD), ("hwndCombo", wintypes.HWND),
+        ("hwndItem", wintypes.HWND), ("hwndList", wintypes.HWND),
+    ]
+
+
+_get_combo_info = _bind(user32, "GetComboBoxInfo", wintypes.BOOL, wintypes.HWND, ctypes.POINTER(_COMBOBOXINFO))
+
+
+def menu_belongs_to(popup, hwnd, tid, menu_owner) -> bool:
+    """Combine thread state with any explicit owner chain, including submenus."""
+    if not popup or not menu_owner or window_ancestor(menu_owner, _GA_ROOT) != hwnd:
+        return False
+    seen = set()
+    while popup:
+        if popup in seen or _hwnd_class(popup) != "#32768" or window_thread(popup, None) != tid:
+            return False
+        seen.add(popup)
+        popup = get_window(popup, 4)  # GW_OWNER can be absent on a native popup menu.
+        if popup and _hwnd_class(popup) != "#32768":
+            return window_ancestor(popup, _GA_ROOT) == hwnd
+    return True
+
+
+def window_popups(hwnd: int, tid: int, menu_owner: int | None, *, menus_only=False) -> tuple[list[dict], int]:
+    """Return owned surfaces and a desktop-wide native menu count for the legacy reader."""
+    popups = []
+    menu_count = 0
+    lists = {}
+
+    def combo(child, _):
+        if is_window_visible(child) and _hwnd_class(child).casefold() == "combobox":
+            info = _COMBOBOXINFO()
+            info.cbSize = ctypes.sizeof(info)
+            if _get_combo_info(child, ctypes.byref(info)) and info.hwndCombo == child and info.hwndList:
+                lists[info.hwndList] = child
+        return True
+
+    def visit(popup, _):
+        nonlocal menu_count
+        if not is_window_visible(popup):
+            return True
+        cls = _hwnd_class(popup)
+        if cls == "#32768":
+            menu_count += 1
+            if not menu_belongs_to(popup, hwnd, tid, menu_owner):
+                return True
+            kind = "menu"
+        elif menus_only or popup == hwnd:
+            return True
+        elif popup in lists:
+            child = lists[popup]
+            if (cls.casefold() != "combolbox" or window_ancestor(child, _GA_ROOT) != hwnd
+                    or window_thread(child, None) != window_thread(popup, None)):
+                return True
+            kind = "dropdown"
+        elif is_owned_by(popup, hwnd):
+            owner = get_window(popup, 4)
+            kind = "sheet" if cls == "#32770" or (owner and not is_window_enabled(owner)) else "window"
+        else:
+            return True
+        if not is_window_cloaked(popup):
+            popups.append({"id": f"w-{popup}", "type": kind, "title": _hwnd_title(popup)})
+        return True
+
+    # Neither #32768 nor ComboLBox reliably has a GW_OWNER.
+    if not menus_only and get_window(hwnd, 5):  # GW_CHILD. EnumChildWindows can return 0 for no children.
+        _enum_checked(combo, hwnd)
+    _enum_checked(visit)
+    return popups, menu_count
+
+
+def visible_top_windows(owner_window_id: str | None = None, *, picker_target: int | None = None) -> list[dict]:
+    """Visible top-level windows, optionally restricted to the specified owner's popup chain."""
+    owner_hwnd = hwnd_from_id(owner_window_id) if owner_window_id is not None else None
     found: list[dict] = []
 
     def _cb(hwnd, _lparam):
@@ -1028,11 +1346,13 @@ def visible_top_windows(owner_window_id: str | None = None) -> list[dict]:
         pid_val = wintypes.DWORD()
         window_thread(hwnd, ctypes.byref(pid_val))
         pid = int(pid_val.value)
-        if owner_hwnd is not None:
-            if owner != owner_hwnd and pid not in owner_pids:
-                return True
+        if owner_hwnd is not None and not is_owned_by(hwnd, owner_hwnd):
+            return True
         title = _hwnd_title(hwnd)
         cls = _hwnd_class(hwnd)
+        if (picker_target is not None and not cls and is_window(hwnd) and is_window_visible(hwnd)
+                and (not picker_target or hwnd == picker_target or is_owned_by(hwnd, picker_target))):
+            raise WindowEnumerationError("Cannot classify a possible file dialog.")
         # Skip invisible/tool chrome without title unless it's a standard dialog (#32770)
         if not title and cls != "#32770":
             return True
@@ -1049,7 +1369,7 @@ def visible_top_windows(owner_window_id: str | None = None) -> list[dict]:
         )
         return True
 
-    enum_windows(WNDENUMPROC(_cb), 0)
+    _enum_checked(_cb)
     return found
 
 
@@ -1105,25 +1425,21 @@ def chrome_render_bounds(window_id: str) -> list[int] | None:
     return best
 
 
-def _is_same_process_or_owned_popup(owner_hwnd: int, fg_hwnd: int) -> bool:
+def _is_target_or_owned_popup(owner_hwnd: int, fg_hwnd: int, *, verify=False) -> bool:
+    """Independent top-level windows often share a process. Follow ownership instead."""
     if not fg_hwnd or not owner_hwnd:
         return False
     if fg_hwnd == owner_hwnd:
         return True
     try:
-        if get_last_active_popup(owner_hwnd) == fg_hwnd:
+        if is_window_enabled(owner_hwnd):
+            return False
+        # The last popup is only an activation hint. Input requires a live owner chain.
+        if not verify and get_last_active_popup(owner_hwnd) == fg_hwnd:
             return True
-        if get_window(fg_hwnd, 4) == owner_hwnd:  # GW_OWNER = 4
-            return True
-        owner_pids = _window_pids(owner_hwnd)
-        if owner_pids:
-            fg_pid = wintypes.DWORD()
-            window_thread(fg_hwnd, ctypes.byref(fg_pid))
-            if fg_pid.value and fg_pid.value in owner_pids:
-                return True
-    except Exception:
-        pass
-    return False
+        return is_owned_by(fg_hwnd, owner_hwnd)
+    except OSError:
+        return False
 
 
 def force_focus_window(window_id: str) -> bool:
@@ -1180,7 +1496,7 @@ def force_focus_window(window_id: str) -> bool:
         if attached_fg:
             attach_thread_input(cur_tid, fg_tid, False)
     fg_after = foreground_window()
-    return fg_after == focus_target or _is_same_process_or_owned_popup(hwnd, fg_after)
+    return fg_after == focus_target or _is_target_or_owned_popup(hwnd, fg_after)
 
 
 def require_foreground(window_id, *, allow_same_process_popup: bool = False):
@@ -1188,86 +1504,147 @@ def require_foreground(window_id, *, allow_same_process_popup: bool = False):
     fg = foreground_window()
     if fg == hwnd:
         return
-    if allow_same_process_popup and _is_same_process_or_owned_popup(hwnd, fg):
+    if allow_same_process_popup and _is_target_or_owned_popup(hwnd, fg):
         return
     raise ValueError("Focus the selected window before sending physical input.")
 
 
-def fill_file_dialog_win32(dlg_hwnd: int, text: str, confirm: bool = True) -> dict:
-    """
-    Fill a standard Windows #32770 File Open / Save dialog directly via Win32 control IDs:
-      - Control ID 1148 (ComboBoxEx32 -> ComboBox -> Edit) via WM_SETTEXT (UTF-16LE, zero clipboard touch)
-      - Control ID 1 (IDOK Open/Save button) via BM_CLICK / PostMessage
-    Returns `{"ok": True, "method": "win32_1148", ...}` or `{"ok": False, "error": ...}`.
-    """
-    WM_SETTEXT = 0x000C
-    BM_CLICK = 0x00F5
-    WM_COMMAND = 0x0111
-    SMTO_ABORTIFHUNG = 0x0002
+def _picker_class(hwnd: int) -> str:
+    kind = _hwnd_class(hwnd)
+    if not kind and is_window(hwnd) and is_window_visible(hwnd):
+        raise WindowEnumerationError("Cannot classify a file dialog control.")
+    return kind
 
-    if not is_window(dlg_hwnd):
-        return {"ok": False, "error": "File dialog handle is no longer valid."}
 
-    # Locate Edit control for filename (standard ID 1148 inside ComboBoxEx32 -> ComboBox -> Edit)
-    edit_hwnd = 0
-    c1148 = get_dlg_item(dlg_hwnd, 1148)
-    if c1148:
-        cls = _hwnd_class(c1148)
-        if cls.casefold() == "edit":
-            edit_hwnd = int(c1148)
-        else:
-            cb = find_window_ex(c1148, 0, "ComboBox", None) or c1148
-            ed = find_window_ex(cb, 0, "Edit", None)
-            if ed:
-                edit_hwnd = int(ed)
-    if not edit_hwnd:
-        # Fallback: scan child windows for an Edit inside ComboBoxEx32 / ComboBox
-        found_edits: list[int] = []
+def _shell_filename_edit(hwnd: int) -> int | None:
+    """Only the shell filename combo, never the address bar or search edit."""
+    matches = []
 
-        def _cb(child_hwnd, _lparam):
-            if is_window_visible(child_hwnd) and _hwnd_class(child_hwnd).casefold() == "edit":
-                found_edits.append(int(child_hwnd))
+    def collect(child, _):
+        if not is_window_visible(child) or _picker_class(child) != "Edit":
             return True
+        ancestor = window_ancestor(child, 1)
+        if not ancestor or get_dlg_item(ancestor, 1001) != child:
+            return True
+        for kind in ("ComboBox", "FloatNotifySink", "DirectUIHWND", "DUIViewWndClassName"):
+            if not ancestor or _picker_class(ancestor) != kind:
+                return True
+            ancestor = window_ancestor(ancestor, 1)
+        if ancestor == hwnd:
+            matches.append(int(child))
+        return True
 
-        enum_child_windows(dlg_hwnd, WNDENUMPROC(_cb), 0)
-        if found_edits:
-            edit_hwnd = found_edits[-1]
+    _enum_checked(collect, hwnd)
+    if len(matches) > 1:
+        raise WindowEnumerationError("Ambiguous filename fields.")
+    return matches[0] if matches else None
 
-    if not edit_hwnd:
-        return {"ok": False, "error": "Could not locate filename Edit control (ID 1148) inside #32770 dialog."}
 
-    buf = ctypes.create_unicode_buffer(str(text))
+def _control_text(hwnd: int, size: int) -> str | None:
+    buf = ctypes.create_unicode_buffer(size)
+    result = ctypes.c_size_t()
+    if send_message_timeout(hwnd, 0x000D, size, ctypes.addressof(buf), 2, 1000, ctypes.byref(result)):
+        return buf.value
+    return None
+
+
+def is_save_button(hwnd: int) -> bool:
+    caption = _control_text(hwnd, 64) or ""
+    label = re.sub(r"\(&.\)$", "", caption.strip()).replace("&", "").strip().casefold()
+    return label in {"save", "save as", "保存", "另存为", "儲存", "另存新檔"}
+
+
+def file_dialog_controls(hwnd: int) -> tuple[int, int] | None:
+    """Recognize a file picker by its filename control and IDOK, not by #32770 alone."""
+    if (not is_window(hwnd) or _picker_class(hwnd) != "#32770" or not is_window_visible(hwnd)
+            or not is_window_enabled(hwnd) or is_window_cloaked(hwnd)):
+        return None
+    field = get_dlg_item(hwnd, 1148) or _shell_filename_edit(hwnd)
+    button = get_dlg_item(hwnd, 1)
+    if not field or not button or _picker_class(button).casefold() != "button" or not is_window_visible(button):
+        return None
+    kind = _picker_class(field).casefold()
+    if kind == "comboboxex32":
+        field = find_window_ex(field, 0, "ComboBox", None)
+    if field and _picker_class(field).casefold() == "combobox":
+        field = find_window_ex(field, 0, "Edit", None)
+    if (not field or _picker_class(field).casefold() != "edit" or not is_window_visible(field)
+            or not is_window_enabled(field) or window_ancestor(field, 2) != hwnd):
+        return None
+    return int(field), int(button)
+
+
+def fill_file_dialog_win32(dlg_hwnd: int, text: str, confirm: bool = True, *,
+                           expected: dict | None = None, target_hwnd: int | None = None,
+                           check_cancelled=None, check_unique=None) -> dict:
+    """Set and read back the exact path, then submit at most once to this same file picker."""
+    controls = file_dialog_controls(dlg_hwnd)
+    if not controls:
+        return {"ok": False, "error_code": "NOT_FILE_DIALOG", "error": "No active filename control."}
+    edit_hwnd, ok_btn = controls
+    combo = None if get_dlg_item(dlg_hwnd, 1148) else window_ancestor(edit_hwnd, 1)
+    new_file = bool(expected and expected.get("new_file"))
+    pid = window_pid(dlg_hwnd)
+    owner = int(get_window(dlg_hwnd, 4) or 0)
+    if expected is not None and (expected["pid"], expected["owner_hwnd"], expected["controls"]) != (pid, owner, controls):
+        return {"ok": False, "error_code": "DIALOG_CHANGED", "error": "The file picker changed before entry."}
+
+    def same_dialog():
+        valid = (file_dialog_controls(dlg_hwnd) == controls
+                 and (not combo or window_ancestor(edit_hwnd, 1) == combo)
+                 and (not target_hwnd or target_hwnd == dlg_hwnd or is_owned_by(dlg_hwnd, target_hwnd))
+                 and pid and window_pid(dlg_hwnd) == pid and int(get_window(dlg_hwnd, 4) or 0) == owner)
+        if check_cancelled:
+            check_cancelled()
+        return valid
+
+    def current(*, recheck=False):
+        if check_cancelled:
+            check_cancelled()
+        if new_file and (not is_save_button(ok_btn) or os.path.lexists(text)
+                         or not os.path.isdir(os.path.dirname(text))):
+            return False
+        if recheck and check_unique and not check_unique():
+            return False
+        return same_dialog()
+
+    buf = ctypes.create_unicode_buffer(text)
     out = ctypes.c_size_t(0)
-    ok_set = send_message_timeout(
-        edit_hwnd,
-        WM_SETTEXT,
-        0,
-        ctypes.addressof(buf),
-        SMTO_ABORTIFHUNG,
-        2000,
-        ctypes.byref(out),
-    )
-    if not ok_set:
-        return {"ok": False, "error": "WM_SETTEXT failed on filename Edit control."}
+    if not current(recheck=True):
+        return {"ok": False, "error_code": "DIALOG_CHANGED", "error": "The file picker is no longer current."}
+    # The shell combo tracks real edit changes. Replace its selection and verify both controls.
+    if combo:
+        sent = (send_message_timeout(edit_hwnd, 0x00B1, 0, -1, 2, 1000, ctypes.byref(out))  # EM_SETSEL
+                and current()
+                and send_message_timeout(edit_hwnd, 0x00C2, 1, ctypes.addressof(buf),
+                                         2, 2000, ctypes.byref(out)))  # EM_REPLACESEL
+    else:
+        sent = (send_message_timeout(edit_hwnd, 0x000C, 0, ctypes.addressof(buf),  # WM_SETTEXT
+                                     2, 2000, ctypes.byref(out)) and out.value)
+    if not sent:
+        return {"ok": False, "error_code": "ACTION_UNCERTAIN", "do_not_retry": True,
+                "error": "Could not verify filename entry. Inspect the dialog."}
+    if combo:
+        time.sleep(0.1)
 
-    ok_btn = int(get_dlg_item(dlg_hwnd, 1) or 0)
-    clicked_ok = False
-    if confirm:
-        if ok_btn and is_window(ok_btn):
-            post_message(ok_btn, BM_CLICK, 0, 0)
-            clicked_ok = True
-        else:
-            post_message(dlg_hwnd, WM_COMMAND, 1, 0)
-            clicked_ok = True
+    def matches():
+        # Use UTF-16 capacity plus one spare character to detect an unexpected suffix.
+        return ((not combo or _control_text(combo, len(buf) + 1) == text)
+                and _control_text(edit_hwnd, len(buf) + 1) == text)
 
-    return {
-        "ok": True,
-        "method": "win32_1148",
-        "dialog_hwnd": int(dlg_hwnd),
-        "edit_hwnd": edit_hwnd,
-        "ok_button_hwnd": ok_btn,
-        "confirmed": clicked_ok,
-    }
+    # File checks and cross-process control reads can both block. Reject stale observations.
+    if not current() or (new_file and not matches()) or not current(recheck=True):
+        return {"ok": False, "error_code": "DIALOG_CHANGED", "do_not_retry": True,
+                "error": "The filename or file picker changed. No confirmation sent."}
+    start = time.perf_counter()
+    if not matches() or not current() or (new_file and time.perf_counter() - start > 0.25):
+        return {"ok": False, "error_code": "DIALOG_CHANGED", "do_not_retry": True,
+                "error": "Filename or target changed. No confirmation sent."}
+    if confirm and (not is_window_enabled(ok_btn) or not post_message(ok_btn, 0x00F5, 0, 0)):  # BM_CLICK
+        return {"ok": False, "error_code": "DIALOG_CONFIRM_FAILED",
+                "error": "Filename verified but the dialog could not be confirmed."}
+    return {"ok": True, "method": "win32_shell" if combo else "win32_1148", "dialog_hwnd": dlg_hwnd, "edit_hwnd": edit_hwnd,
+            "ok_button_hwnd": ok_btn, "confirmed": confirm}
 
 
 def _window_pids(hwnd: int) -> set[int]:
@@ -1286,19 +1663,40 @@ def require_point(window_id, x, y, allow_same_process_popup: bool = True):
     hwnd = window_from_point(wintypes.POINT(x, y))
     if not hwnd:
         raise ValueError("The point is outside any live window.")
-    hit_root = window_ancestor(hwnd, 2) or hwnd
+    hit_root = window_ancestor(hwnd, _GA_ROOT) or hwnd
     if hit_root == target_hwnd:
-        return
+        return int(hwnd)
     if allow_same_process_popup:
-        # Allow clicking context menus, dropdown popups, or owned modal dialogs belonging to the same app
-        owner = get_window(hit_root, 4)  # GW_OWNER
-        if owner == target_hwnd:
-            return
-        target_pids = _window_pids(target_hwnd)
-        hit_pids = _window_pids(hit_root)
-        if target_pids and hit_pids and (target_pids & hit_pids):
-            return
+        # A PID alone cannot distinguish two independent documents. Some
+        # native menu and combo list windows have no GW_OWNER.
+        cls = _hwnd_class(hit_root)
+        if cls == "#32768":
+            import vision_tools
+            tid = window_thread(target_hwnd, None)
+            if tid and menu_belongs_to(hit_root, target_hwnd, tid, vision_tools.menu_owner(tid)):
+                return int(hwnd)
+        elif is_owned_by(hit_root, target_hwnd):
+            return int(hwnd)
+        elif cls.casefold() == "combolbox":
+            popups, _ = window_popups(target_hwnd, window_thread(target_hwnd, None), None)
+            if any(p["id"] == f"w-{hit_root}" and p["type"] == "dropdown" for p in popups):
+                return int(hwnd)
     raise ValueError("The point is outside the selected window or covered by another window.")
+
+
+def point_identity(window_id, x, y):
+    """Bind a physical point to its actual child and top-level window."""
+    hit = (require_point(window_id, x, y) if window_id is not None
+           else window_from_point(wintypes.POINT(x, y)))
+    if not hit:
+        return None
+    root = window_ancestor(hit, _GA_ROOT) or hit
+    pid = window_pid(hit)
+    root_pid = window_pid(root) if root != hit else pid
+    if (not pid or not root_pid or not is_window_enabled(hit) or not is_window_enabled(root)
+            or not is_window_visible(hit) or not is_window_visible(root)):
+        return None
+    return hit, pid, root, root_pid
 
 
 def close_window(window_id):
@@ -1661,6 +2059,26 @@ def is_process_elevated(pid: int) -> bool | None:
     return None
 
 
+def process_snapshot() -> list[tuple[int, int, str]]:
+    """Toolhelp process snapshot as (pid, parent pid, executable name)."""
+    snap = _create_toolhelp32(_TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == _INVALID_HANDLE_VALUE:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        pe = _PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(pe)
+        rows = []
+        more = _process32_first(snap, ctypes.byref(pe))
+        while more:
+            rows.append((int(pe.th32ProcessID), int(pe.th32ParentProcessID), pe.szExeFile))
+            more = _process32_next(snap, ctypes.byref(pe))
+        if ctypes.get_last_error() not in (0, 18):  # ERROR_NO_MORE_FILES
+            raise ctypes.WinError(ctypes.get_last_error())
+        return rows
+    finally:
+        close_handle(snap)
+
+
 def descendant_pids(root_pid: int | None) -> set[int]:
     """
     Fast (~1-2ms) pure-Win32 Toolhelp snapshot returning {root_pid} plus all currently live
@@ -1669,27 +2087,15 @@ def descendant_pids(root_pid: int | None) -> set[int]:
     if not root_pid or int(root_pid) <= 0:
         return set()
     root = int(root_pid)
-    snap = _create_toolhelp32(_TH32CS_SNAPPROCESS, 0)
-    if not snap or snap == _INVALID_HANDLE_VALUE:
-        return {root}
     children_map: dict[int, list[int]] = {}
     live_pids: set[int] = set()
     try:
-        pe = _PROCESSENTRY32W()
-        pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
-        if _process32_first(snap, ctypes.byref(pe)):
-            while True:
-                p = int(pe.th32ProcessID)
-                pp = int(pe.th32ParentProcessID)
-                live_pids.add(p)
-                if pp and pp != p:
-                    children_map.setdefault(pp, []).append(p)
-                if not _process32_next(snap, ctypes.byref(pe)):
-                    break
-    except Exception:
+        for pid, parent, _ in process_snapshot():
+            live_pids.add(pid)
+            if parent and parent != pid:
+                children_map.setdefault(parent, []).append(pid)
+    except OSError:
         return {root}
-    finally:
-        close_handle(snap)
 
     out: set[int] = set()
     if root in live_pids:

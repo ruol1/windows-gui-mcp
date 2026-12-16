@@ -9,6 +9,7 @@ action-center / quick-settings, headless WinRT notifications) and adds rich OS c
 from __future__ import annotations
 
 import ctypes
+import fnmatch
 from ctypes import wintypes
 import json
 from pathlib import Path
@@ -18,6 +19,7 @@ import threading
 import time
 from typing import Any, Callable
 
+import desktop_scope as desktop
 import ps_worker
 import win32_input
 
@@ -90,8 +92,9 @@ namespace WinGuiAudio {
             return (IAudioEndpointVolume)obj;
         }
 
-        public static string GetState() {
-            var ep = GetEndpoint();
+        public static string GetState() { return ReadState(GetEndpoint()); }
+
+        private static string ReadState(IAudioEndpointVolume ep) {
             float scalar;
             bool muted;
             Marshal.ThrowExceptionForHR(ep.GetMasterVolumeLevelScalar(out scalar));
@@ -108,7 +111,7 @@ namespace WinGuiAudio {
             if (muteFlag == 0 || muteFlag == 1) {
                 Marshal.ThrowExceptionForHR(ep.SetMute(muteFlag == 1, ref ctx));
             }
-            return GetState();
+            return ReadState(ep);
         }
     }
 }
@@ -131,9 +134,33 @@ def _run_ps_json(ps_args: list[str], timeout: float = 15.0) -> dict[str, Any]:
     if not stdout:
         return {"ok": False, "error": stderr or f"PowerShell exited with code {proc.returncode}."}
     try:
-        return json.loads(stdout)
+        result = json.loads(stdout)
+        if isinstance(result, dict) and type(result.get("ok")) is bool:
+            return result
     except ValueError:
-        return {"ok": False, "error": stdout[:400], "stderr": stderr[:400]}
+        pass
+    return {"ok": False, "error": stdout[:400], "stderr": stderr[:400]}
+
+
+def _run_ps_write(args: list[str], timeout: float) -> dict[str, Any]:
+    res = _run_ps_json(args, timeout=timeout)
+    if res.get("ok") or res.get("access_status") or res.get("error_code") in (
+        "NOTIFICATIONS_NOT_READY", "NOTIFICATION_NOT_FOUND",
+    ):
+        return res
+    return {**res, "error_code": "ACTION_UNCERTAIN", "do_not_retry": True}
+
+
+def can_fallback(result: dict[str, Any], *, audio: bool = False) -> bool:
+    """Only use another write path when the first provider never acted."""
+    if result.get("ok") is not False or result.get("do_not_retry"):
+        return False
+    if audio:
+        return result.get("error_code") in ("WORKER_NOT_STARTED", "AUDIO_NOT_READY")
+    return (
+        result.get("error_code") in ("WORKER_NOT_STARTED", "NOTIFICATIONS_NOT_READY") or
+        result.get("access_status") in ("Denied", "Unspecified")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -161,28 +188,35 @@ def list_notifications_headless(
     return _run_ps_json(args, timeout=15.0)
 
 
+def require_notification_index(index: int | None) -> None:
+    if type(index) is not int or not 1 <= index <= 0x7FFFFFFF:
+        raise ValueError("Provide a positive, 1-based integer notification index.")
+
+
 def dismiss_notification_headless(index: int | None = None, notification_id: int | None = None) -> dict[str, Any]:
-    if (notification_id is None or int(notification_id) <= 0) and (index is None or int(index) < 1):
-        raise ValueError("Provide 1-based index or notification_id.")
+    if notification_id is not None and (type(notification_id) is not int or not 0 < notification_id <= 0xFFFFFFFF):
+        raise ValueError("notification_id must be a positive UInt32 or omitted.")
+    if notification_id is None or index is not None:
+        require_notification_index(index)
     w_res = ps_worker.call(
         "notifications",
         {
             "action": "dismiss",
-            "index": int(index or 0),
-            "notification_id": int(notification_id or 0),
+            "index": index or 0,
+            "notification_id": notification_id or 0,
         },
         timeout=12.0,
     )
-    if w_res.get("ok") or w_res.get("access_status"):
+    if not can_fallback(w_res) or w_res.get("access_status"):
         return w_res
     if not WIN_NOTIF_PS1.is_file():
         return w_res
     args = ["-File", str(WIN_NOTIF_PS1), "-Action", "dismiss"]
-    if notification_id is not None and int(notification_id) > 0:
-        args += ["-NotificationId", str(int(notification_id))]
+    if notification_id is not None:
+        args += ["-NotificationId", str(notification_id)]
     else:
-        args += ["-Index", str(int(index))]
-    return _run_ps_json(args, timeout=15.0)
+        args += ["-Index", str(index)]
+    return _run_ps_write(args, timeout=15.0)
 
 
 def dismiss_all_notifications_headless(app: str | None = None, text: str | None = None) -> dict[str, Any]:
@@ -191,7 +225,7 @@ def dismiss_all_notifications_headless(app: str | None = None, text: str | None 
         {"action": "dismiss_all", "app_filter": app or "", "text_filter": text or ""},
         timeout=12.0,
     )
-    if w_res.get("ok") or w_res.get("access_status"):
+    if not can_fallback(w_res) or w_res.get("access_status"):
         return w_res
     if not WIN_NOTIF_PS1.is_file():
         return w_res
@@ -200,7 +234,7 @@ def dismiss_all_notifications_headless(app: str | None = None, text: str | None 
         args += ["-AppFilter", app]
     if text:
         args += ["-TextFilter", text]
-    return _run_ps_json(args, timeout=15.0)
+    return _run_ps_write(args, timeout=15.0)
 
 
 # ---------------------------------------------------------------------------
@@ -298,17 +332,38 @@ def open_shell_surface(surface: str, driver_fn: Callable[..., dict]) -> dict[str
 # ---------------------------------------------------------------------------
 # System Audio Volume, Display Brightness, Virtual Desktops, Keep-Awake, Processes
 # ---------------------------------------------------------------------------
-def get_volume() -> dict[str, Any]:
-    w_res = ps_worker.call("volume", {"op": "get"}, timeout=10.0)
-    if w_res.get("ok"):
-        return w_res
-    cmd = (
-        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+def _audio_result(result: dict[str, Any], *, writing: bool = False) -> dict[str, Any]:
+    if result.get("ok") is not False:
+        return result
+    # A setter may have failed after changing only the level or during readback.
+    if writing and not result.get("do_not_retry"):
+        result = {**result, "error_code": result.get("error_code") or "ACTION_UNCERTAIN",
+                  "do_not_retry": True}
+    # Older workers can only supply wrapped text.
+    error = "".join(str(result.get("error", "")).split()).casefold()
+    if result.get("hresult") == -2147023728 or "0x80070490" in error:
+        return {**result, "error_code": result.get("error_code") or "AUDIO_ENDPOINT_NOT_FOUND",
+                "error": "No default audio output endpoint (0x80070490). Check the Windows sound output device."}
+    return result
+
+
+def _audio_command(method: str) -> list[str]:
+    return ["-Command", (
+        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
         f"Add-Type -TypeDefinition @'\n{_VOLUME_CSHARP}\n'@; "
-        "$st = [WinGuiAudio.MasterVolume]::GetState().Split('|'); "
-        "@{ ok=$true; volume=[int]$st[0]; muted=($st[1] -eq 'true') } | ConvertTo-Json -Compress"
-    )
-    return _run_ps_json(["-Command", cmd], timeout=12.0)
+        "try { "
+        f"$st = [WinGuiAudio.MasterVolume]::{method}.Split('|'); "
+        "@{ok=$true; volume=[int]$st[0]; muted=($st[1] -eq 'true')} | ConvertTo-Json -Compress "
+        "} catch { @{ok=$false; error=$_.Exception.Message; hresult=$_.Exception.GetBaseException().HResult} "
+        "| ConvertTo-Json -Compress }"
+    )]
+
+
+def get_volume() -> dict[str, Any]:
+    w_res = _audio_result(ps_worker.call("volume", {"op": "get"}, timeout=10.0))
+    if w_res.get("ok") or w_res.get("error_code") == "AUDIO_ENDPOINT_NOT_FOUND":
+        return w_res
+    return _audio_result(_run_ps_json(_audio_command("GetState()"), timeout=12.0))
 
 
 def set_volume(level: int | None = None, mute: bool | None = None) -> dict[str, Any]:
@@ -320,46 +375,111 @@ def set_volume(level: int | None = None, mute: bool | None = None) -> dict[str, 
             raise ValueError("Volume level must be between 0 and 100.")
         lvl = int(level)
     w_res = ps_worker.call("volume", {"op": "set", "level": level, "mute": mute}, timeout=10.0)
-    if w_res.get("ok"):
-        return w_res
+    if not can_fallback(w_res, audio=True):
+        return _audio_result(w_res, writing=True)
     mflag = -1 if mute is None else (1 if mute else 0)
-    cmd = (
-        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
-        f"Add-Type -TypeDefinition @'\n{_VOLUME_CSHARP}\n'@; "
-        f"$st = [WinGuiAudio.MasterVolume]::SetState({lvl}, {mflag}).Split('|'); "
-        "@{ ok=$true; volume=[int]$st[0]; muted=($st[1] -eq 'true') } | ConvertTo-Json -Compress"
-    )
-    return _run_ps_json(["-Command", cmd], timeout=12.0)
+    cmd = _audio_command(f"SetState({lvl}, {mflag})")
+    return _audio_result(_run_ps_write(cmd, timeout=12.0), writing=True)
 
 
-def get_brightness() -> dict[str, Any]:
-    w_res = ps_worker.call("brightness", {"op": "get"}, timeout=10.0)
-    if w_res.get("ok"):
-        return w_res
-    cmd = (
-        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
-        "try { $b = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction Stop | Select-Object -First 1; "
-        "@{ ok=$true; brightness=[int]$b.CurrentBrightness; levels=@($b.Level) } | ConvertTo-Json -Compress } "
-        "catch { @{ ok=$false; error=$_.Exception.Message } | ConvertTo-Json -Compress }"
-    )
-    return _run_ps_json(["-Command", cmd], timeout=10.0)
+class _DisplayDevice(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD), ("name", wintypes.WCHAR * 32), ("description", wintypes.WCHAR * 128),
+        ("flags", wintypes.DWORD), ("device_id", wintypes.WCHAR * 128), ("key", wintypes.WCHAR * 128),
+    ]
 
 
-def set_brightness(level: int) -> dict[str, Any]:
+class _PhysicalMonitor(ctypes.Structure):
+    _fields_ = [("handle", wintypes.HANDLE), ("description", wintypes.WCHAR * 128)]
+
+
+def _wmi_panel_id(device: str) -> str | None:
+    """Translate a unique display interface name to the WMI InstanceName prefix."""
+    enum = desktop._bind(desktop.user32, "EnumDisplayDevicesW", wintypes.BOOL,
+                         wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(_DisplayDevice), wintypes.DWORD)
+    item = _DisplayDevice()
+    item.cb = ctypes.sizeof(item)
+    if not enum(device, 0, ctypes.byref(item), 1):  # EDD_GET_DEVICE_INTERFACE_NAME
+        return None
+    parts = item.device_id.removeprefix("\\\\?\\").split("#")
+    if len(parts) < 4 or parts[0].upper() != "DISPLAY" or enum(device, 1, ctypes.byref(item), 1):
+        return None
+    return "\\".join(parts[:3])
+
+
+def _ddc_brightness(monitor: dict, level: int | None) -> dict[str, Any]:
+    """Read or write MCCS VCP 0x10 on exactly one physical monitor."""
+    failure = {"ok": False, "method": "ddc_ci", "monitor_index": monitor["index"],
+               "error": "DDC/CI brightness unavailable. Check monitor settings or choose a different monitor_index."}
+    try:
+        hmon = int(monitor["id"].removeprefix("monitor-"))
+        dx = ctypes.WinDLL("dxva2", use_last_error=True)
+        dword_p = ctypes.POINTER(wintypes.DWORD)
+        physical_p = ctypes.POINTER(_PhysicalMonitor)
+        count = desktop._bind(dx, "GetNumberOfPhysicalMonitorsFromHMONITOR", wintypes.BOOL,
+                              wintypes.HMONITOR, dword_p)
+        acquire = desktop._bind(dx, "GetPhysicalMonitorsFromHMONITOR", wintypes.BOOL,
+                                wintypes.HMONITOR, wintypes.DWORD, physical_p)
+        destroy = desktop._bind(dx, "DestroyPhysicalMonitors", wintypes.BOOL, wintypes.DWORD, physical_p)
+        read = desktop._bind(dx, "GetVCPFeatureAndVCPFeatureReply", wintypes.BOOL,
+                             wintypes.HANDLE, wintypes.BYTE, dword_p, dword_p, dword_p)
+        write = desktop._bind(dx, "SetVCPFeature", wintypes.BOOL, wintypes.HANDLE, wintypes.BYTE, wintypes.DWORD)
+        size = wintypes.DWORD()
+        if not count(hmon, ctypes.byref(size)) or size.value == 0:
+            return failure
+        if size.value != 1:
+            return {**failure, "error_code": "MONITOR_AMBIGUOUS",
+                    "error": "Multiple physical screens share this monitor_index. Cannot safely select a screen."}
+        screens = (_PhysicalMonitor * 1)()
+        if not acquire(hmon, 1, screens):
+            return failure
+        try:
+            handle = screens[0].handle
+            cur, maximum = wintypes.DWORD(), wintypes.DWORD()
+            if (not read(handle, 0x10, None, ctypes.byref(cur), ctypes.byref(maximum))
+                    or not maximum.value or cur.value > maximum.value):
+                return failure
+            value = cur.value
+            if level is not None:
+                value = (level * maximum.value + 50) // 100
+                if not write(handle, 0x10, value):
+                    return {**failure, "error": "DDC/CI brightness write failed."}
+            return {"ok": True, "method": "ddc_ci", "monitor_index": monitor["index"],
+                    "brightness": round(100 * value / maximum.value)}
+        finally:
+            destroy(1, screens)
+    except (AttributeError, OSError, ValueError):
+        return failure
+
+
+def _brightness(level: int | None, monitor_index: int | None) -> dict[str, Any]:
+    import vision_tools
+
+    monitors = vision_tools.list_monitors()
+    index = 0 if monitor_index is None else monitor_index
+    if type(index) is not int or not 0 <= index < len(monitors):
+        raise ValueError("Use a monitor_index returned by gui_system(action='list_monitors').")
+    target = monitors[index]
+    panel = _wmi_panel_id(target["device"]) if monitor_index is not None else None
+    if monitor_index is None or panel:
+        params = {"op": "get" if level is None else "set", "level": level, "instance": panel}
+        result = ps_worker.call("brightness", params, timeout=10.0)
+        if result.get("ok"):
+            return {**result, **({"monitor_index": index} if monitor_index is not None else {})}
+        # Do not replay a possibly completed WMI write against a different screen.
+        if result.get("do_not_retry") or result.get("error_code") != "WMI_UNAVAILABLE":
+            return result
+    return _ddc_brightness(target, level)
+
+
+def get_brightness(monitor_index: int | None = None) -> dict[str, Any]:
+    return _brightness(None, monitor_index)
+
+
+def set_brightness(level: int, monitor_index: int | None = None) -> dict[str, Any]:
     if not 0 <= int(level) <= 100:
         raise ValueError("Brightness level must be between 0 and 100.")
-    lvl = int(level)
-    w_res = ps_worker.call("brightness", {"op": "set", "level": lvl}, timeout=10.0)
-    if w_res.get("ok"):
-        return w_res
-    cmd = (
-        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
-        f"try {{ $m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction Stop | Select-Object -First 1; "
-        f"$null = Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness -Arguments @{{ Brightness=[byte]{lvl}; Timeout=[uint32]1 }}; "
-        f"@{{ ok=$true; brightness={lvl} }} | ConvertTo-Json -Compress }} "
-        "catch { @{ ok=$false; error=$_.Exception.Message } | ConvertTo-Json -Compress }"
-    )
-    return _run_ps_json(["-Command", cmd], timeout=10.0)
+    return _brightness(int(level), monitor_index)
 
 
 def switch_virtual_desktop(direction: str) -> dict[str, Any]:
@@ -499,20 +619,74 @@ def set_keep_awake(enabled: bool = True, keep_display: bool = True) -> dict[str,
     }
 
 
+def list_explorer_windows(limit: int = 20) -> dict[str, Any]:
+    """Return Explorer tabs and up to limit selected item paths per tab via the user's shell."""
+    if not 1 <= limit <= 100:
+        raise ValueError("limit must be between 1 and 100.")
+    return ps_worker.call_office("explorer_windows", {"limit": int(limit)}, timeout=5.0)
+
+
+class _ProcessMemoryCounters(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD), ("page_fault_count", wintypes.DWORD),
+        ("peak_working_set", ctypes.c_size_t), ("working_set", ctypes.c_size_t),
+        ("other_counters", ctypes.c_size_t * 6),
+    ]
+
+
+_process_memory = desktop._bind(kernel32, "K32GetProcessMemoryInfo", wintypes.BOOL,
+                                wintypes.HANDLE, ctypes.POINTER(_ProcessMemoryCounters), wintypes.DWORD)
+_wait_process = desktop._bind(kernel32, "WaitForSingleObject", wintypes.DWORD, wintypes.HANDLE, wintypes.DWORD)
+_process_exit_code = desktop._bind(kernel32, "GetExitCodeProcess", wintypes.BOOL,
+                                   wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+
+
+def _working_set(pid: int) -> int | None:
+    # Keep the limited-query fallback for processes denying SYNCHRONIZE.
+    handle = desktop.open_process(0x101000, False, pid)
+    can_wait = bool(handle)
+    if not handle:
+        handle = desktop.open_process(0x1000, False, pid)
+    if not handle:
+        return None
+    try:
+        memory = _ProcessMemoryCounters()
+        memory.cb = ctypes.sizeof(memory)
+        if not _process_memory(handle, ctypes.byref(memory), memory.cb):
+            return None
+        # Windows can still report residual pages for a terminated process.
+        if can_wait:
+            if _wait_process(handle, 0) != 258:  # WAIT_TIMEOUT
+                return None
+        else:
+            status = wintypes.DWORD()
+            # With only query access, exit code 259 is indistinguishable from STILL_ACTIVE.
+            if not _process_exit_code(handle, ctypes.byref(status)) or status.value != 259:  # STILL_ACTIVE
+                return None
+        return int(memory.working_set)
+    finally:
+        desktop.close_handle(handle)
+
+
 def list_processes(name: str | None = None, limit: int = 50) -> dict[str, Any]:
+    """Enumerate once in-process. Protected or exiting processes have unknown memory."""
     if not 1 <= int(limit) <= 300:
         raise ValueError("limit must be between 1 and 300.")
-    w_res = ps_worker.call("processes", {"name": name or "", "limit": int(limit)}, timeout=10.0)
-    if w_res.get("ok"):
-        return w_res
-    filt = (name or "").replace("'", "''").strip()
-    where = f" | Where-Object {{ $_.ProcessName -like '*{filt}*' }}" if filt else ""
-    cmd = (
-        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
-        f"$procs = @(Get-Process -ErrorAction SilentlyContinue{where} | "
-        "Sort-Object WorkingSet64 -Descending | "
-        f"Select-Object -First {int(limit)} | ForEach-Object {{ "
-        "[ordered]@{ pid=$_.Id; name=$_.ProcessName; memory_mb=[math]::Round($_.WorkingSet64/1MB,1); title=$_.MainWindowTitle } }); "
-        "@{ ok=$true; count=$procs.Count; processes=$procs } | ConvertTo-Json -Depth 4 -Compress"
-    )
-    return _run_ps_json(["-Command", cmd], timeout=12.0)
+    needle = (name or "").strip().casefold().removesuffix(".exe")
+    try:
+        rows = []
+        for pid, _, exe in desktop.process_snapshot():
+            stem = exe[:-4] if exe.lower().endswith(".exe") else exe
+            if pid and (not needle or fnmatch.fnmatchcase(stem.casefold(), f"*{needle}*")):
+                rows.append((pid, stem, _working_set(pid)))
+        rows.sort(key=lambda row: -(row[2] if row[2] is not None else -1))
+        titles = {}
+        for window in desktop.visible_top_windows() if rows else ():
+            if window.get("title"):
+                titles.setdefault(window["pid"], window["title"])
+        processes = [{"pid": pid, "name": stem,
+                      "memory_mb": round(size / 1048576, 1) if size is not None else None,
+                      "title": titles.get(pid, "")} for pid, stem, size in rows[:int(limit)]]
+        return {"ok": True, "count": len(processes), "processes": processes}
+    except OSError as exc:
+        return {"ok": False, "error": f"Win32 process enumeration failed: {exc}"}

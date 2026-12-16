@@ -18,6 +18,7 @@ from __future__ import annotations
 import atexit
 import base64
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -26,10 +27,9 @@ import socket
 import struct
 import threading
 import time
+from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlparse
-from urllib.request import Request, urlopen
 
 DEFAULT_CDP_PORTS = (9222, 9223, 9229)
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -57,18 +57,32 @@ def _validate_loopback_ws(ws_url: str) -> tuple[str, int, str]:
     return ("127.0.0.1" if host == "localhost" else host), port, path
 
 
+class _CdpHttpError(OSError):
+    def __init__(self, status: int):
+        self.status = status
+        super().__init__(f"CDP returned HTTP {status}")
+
+
 def _http_json(port: int, path: str, method: str = "GET", timeout: float = 0.8) -> Any:
-    port = _validate_port(port)
-    url = f"http://127.0.0.1:{port}{path}"
-    req = Request(url, method=method, headers={"Accept": "application/json"})
-    with urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", errors="replace").strip()
-        if not raw:
-            return None
-        try:
-            return json.loads(raw)
-        except ValueError:
-            return raw
+    # Avoid environment proxies and HTTP redirects, including from custom ports.
+    connection = http.client.HTTPConnection("127.0.0.1", _validate_port(port), timeout=timeout)
+    try:
+        connection.request(method, path, headers={"Accept": "application/json"})
+        with connection.getresponse() as resp:
+            if not 200 <= resp.status < 300:
+                raise _CdpHttpError(resp.status)
+            raw = resp.read(16 * 1024 * 1024 + 1)
+            if len(raw) > 16 * 1024 * 1024:
+                raise ValueError("CDP metadata too large.")
+            text = raw.decode("utf-8", errors="replace").strip()
+            if not text:
+                return None
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+    finally:
+        connection.close()
 
 
 # ---------------------------------------------------------------------------
@@ -174,16 +188,9 @@ class _LocalWebSocket:
         mask = os.urandom(4)
         header.extend(mask)
         if payload:
-            m0, m1, m2, m3 = mask
-            masked = bytearray(payload)
-            for i in range(0, length, 4):
-                masked[i] ^= m0
-                if i + 1 < length:
-                    masked[i + 1] ^= m1
-                if i + 2 < length:
-                    masked[i + 2] ^= m2
-                if i + 3 < length:
-                    masked[i + 3] ^= m3
+            # Mask the frame in native big-int loops, including a partial final word.
+            stream = (mask * ((length + 3) // 4))[:length]
+            masked = (int.from_bytes(payload, "little") ^ int.from_bytes(stream, "little")).to_bytes(length, "little")
             self._sock.sendall(bytes(header) + bytes(masked))
         else:
             self._sock.sendall(bytes(header))
@@ -279,6 +286,7 @@ class CDPSession:
         self._req_id = 0
         self.events: list[dict[str, Any]] = []
         self.auto_accept_dialogs = bool(auto_accept_dialogs)
+        self.navigation_sent = False
 
     def __enter__(self) -> "CDPSession":
         self._ws.connect()
@@ -287,13 +295,18 @@ class CDPSession:
     def __exit__(self, exc_type, exc, tb):
         self._ws.close()
 
-    def send(self, method: str, params: dict[str, Any] | None = None, timeout: float = 10.0) -> dict[str, Any]:
+    def send(self, method: str, params: dict[str, Any] | None = None, timeout: float = 10.0,
+             *, session_id: str | None = None) -> dict[str, Any]:
         self._req_id += 1
         rid = self._req_id
         payload: dict[str, Any] = {"id": rid, "method": method}
+        if session_id:
+            payload["sessionId"] = session_id
         if params:
             payload["params"] = params
         self._ws.send_text(json.dumps(payload, ensure_ascii=False))
+        if method == "Page.navigate":
+            self.navigation_sent = True
         deadline = time.monotonic() + timeout
         while True:
             rem = deadline - time.monotonic()
@@ -313,6 +326,8 @@ class CDPSession:
                     dtype = str(dp.get("type") or "dialog")
                     dmsg = str(dp.get("message") or "")
                     if self.auto_accept_dialogs:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("Timed out before handling the dialog.")
                         self._req_id += 1
                         self._ws.send_text(
                             json.dumps(
@@ -358,6 +373,104 @@ class CDPSession:
             except (socket.timeout, TimeoutError):
                 break
         return list(self.events)
+
+
+# Only idle sockets live in the pool. A long observer never owns the pool lock
+# or blocks another tool targeting the same tab. Keep one idle socket per tab.
+_POOL_LOCK = threading.Lock()
+_POOL_TTL = 15.0
+_POOL: dict[tuple[int, str], tuple[str, CDPSession, float]] = {}
+_POOL_TIMER: threading.Timer | None = None
+_POOL_EPOCH = 0
+_POOL_DEADLINE = 0.0
+
+
+def _schedule_expiry() -> None:
+    global _POOL_TIMER, _POOL_DEADLINE
+    if not _POOL:
+        return
+    expires = min(v[2] for v in _POOL.values())
+    if _POOL_TIMER is not None:
+        if _POOL_DEADLINE <= expires:
+            return
+        _POOL_TIMER.cancel()
+    _POOL_DEADLINE = expires
+    _POOL_TIMER = threading.Timer(max(.01, expires - time.monotonic()), _expire_sockets)
+    _POOL_TIMER.daemon = True
+    _POOL_TIMER.start()
+
+
+def _expire_sockets() -> None:
+    global _POOL_TIMER
+    with _POOL_LOCK:
+        if _POOL_TIMER is not threading.current_thread():
+            return
+        _POOL_TIMER = None
+        now = time.monotonic()
+        expired = [_POOL.pop(k)[1] for k, v in list(_POOL.items()) if v[2] <= now]
+        _schedule_expiry()
+    for sess in expired:
+        sess._ws.close()
+
+
+def clear_connections(port: int | None = None, tab_id: str | None = None) -> None:
+    global _POOL_EPOCH, _POOL_TIMER
+    with _POOL_LOCK:
+        _POOL_EPOCH += 1
+        sessions = [_POOL.pop(k)[1] for k in list(_POOL) if
+                    (port is None or k[0] == port) and (tab_id is None or k[1] == tab_id)]
+        if not _POOL and _POOL_TIMER is not None:
+            _POOL_TIMER.cancel()
+            _POOL_TIMER = None
+    for sess in sessions:
+        sess._ws.close()
+
+
+atexit.register(clear_connections)
+
+
+def _pooled_eval(port: int, tab_id: str, url: str, expression: str, await_promise: bool,
+                 timeout: float, retry_read: bool) -> Any:
+    key = (port, tab_id)
+    with _POOL_LOCK:
+        cached = _POOL.pop(key, None)
+        epoch = _POOL_EPOCH
+    for attempt in range(2):
+        sess = None
+        if cached is not None:
+            previous_url, previous, expires = cached
+            cached = None
+            sock = previous._ws._sock
+            if previous_url == url and expires > time.monotonic() and sock and sock.fileno() >= 0:
+                # No subscriptions on these sockets. Queued data can be a close frame.
+                if not select.select([sock], [], [], 0)[0]:
+                    sess = previous
+            if sess is None:
+                previous._ws.close()
+        try:
+            if sess is None:
+                sess = CDPSession(url, timeout=timeout)
+                sess._ws.connect()
+            sess.events.clear()
+            value = _eval_in_session(sess, expression, await_promise=await_promise, timeout=timeout)
+        except (ConnectionError, EOFError, OSError) as exc:
+            if sess is not None:
+                sess._ws.close()
+            if attempt or not retry_read or isinstance(exc, TimeoutError):
+                raise
+            continue
+        except BaseException:
+            if sess is not None:
+                sess._ws.close()
+            raise
+        with _POOL_LOCK:
+            keep = epoch == _POOL_EPOCH and key not in _POOL and len(_POOL) < 32
+            if keep:
+                _POOL[key] = (url, sess, time.monotonic() + _POOL_TTL)
+                _schedule_expiry()
+        if not keep:
+            sess._ws.close()
+        return value
 
 
 # ---------------------------------------------------------------------------
@@ -440,6 +553,67 @@ def fast_probe_open_ports(ports: list[int], timeout: float = 0.08) -> list[int]:
     return sorted(set(open_ports), key=lambda p: order.get(p, 999))
 
 
+_PORT_LOCK = threading.Lock()
+_port_job: threading.Event | None = None
+_port_candidates: tuple[int, ...] = ()
+_port_checked = -10.0
+_port_roots = None
+
+
+def _browser_roots() -> frozenset[int] | None:
+    """Cheap invalidation: browser roots and renamed apps with same-executable children."""
+    try:
+        import desktop_scope
+
+        rows = desktop_scope.process_snapshot()
+    except (ImportError, OSError):
+        return None
+    browsers = {"chrome.exe", "msedge.exe", "chromium.exe", "brave.exe", "vivaldi.exe",
+                "opera.exe", "electron.exe", "msedgewebview2.exe"}
+    names = {pid: name.casefold() for pid, _, name in rows}
+    roots = {parent for pid, parent, _ in rows if parent and names.get(parent) == names[pid]}
+    roots.update(pid for pid, parent, _ in rows if names[pid] in browsers and names.get(parent) != names[pid])
+    return frozenset(roots)
+
+
+def _refresh_debug_ports(done: threading.Event, roots: frozenset[int] | None) -> None:
+    global _port_job, _port_checked, _port_candidates, _port_roots
+    ports = ()
+    try:
+        import ps_worker
+
+        # Keep WMI off the OCR / audio lane and use the interactive user session.
+        result = ps_worker.call_office("cdp_ports", timeout=4.0)
+        if result.get("ok"):
+            ports = tuple(p for p in result.get("ports", []) if type(p) is int and 0 < p < 65536)[:32]
+    except Exception:
+        pass  # Optional discovery must not interfere with explicit or default ports.
+    finally:
+        with _PORT_LOCK:
+            if _port_job is done:
+                _port_candidates, _port_checked, _port_roots = ports, time.monotonic(), roots
+                _port_job = None
+            done.set()
+
+
+def _process_debug_ports(quick: bool) -> tuple[int, ...]:
+    """Coalesce concurrent scans. An overview never waits for WMI startup."""
+    global _port_job
+    roots = _browser_roots()
+    with _PORT_LOCK:
+        if roots == _port_roots and time.monotonic() - _port_checked < 5:
+            return _port_candidates
+        if _port_job is None:
+            _port_job = threading.Event()
+            threading.Thread(target=_refresh_debug_ports, args=(_port_job, roots), daemon=True,
+                             name="gui-cdp-discovery").start()
+        job = _port_job
+    if not quick:
+        job.wait(4.0)
+    with _PORT_LOCK:
+        return _port_candidates if _port_roots == roots else ()
+
+
 def discover(
     port: int | None = None,
     ports: list[int] | None = None,
@@ -450,6 +624,8 @@ def discover(
     candidates = [_validate_port(port)] if port is not None else [
         _validate_port(p) for p in (ports or list(DEFAULT_CDP_PORTS))
     ]
+    if port is None and ports is None:
+        candidates = list(dict.fromkeys([*candidates, *_process_debug_ports(quick=timeout <= 0.1)]))
     probe_list = (
         fast_probe_open_ports(candidates, timeout=min(0.10, float(timeout)))
         if fast_probe
@@ -459,9 +635,11 @@ def discover(
     for p in probe_list:
         try:
             ver = _http_json(p, "/json/version", timeout=timeout)
-            if not isinstance(ver, dict):
+            if not isinstance(ver, dict) or not (ver.get("Browser") or ver.get("Protocol-Version")):
                 continue
             raw_targets = _http_json(p, "/json/list", timeout=timeout) or []
+            if not isinstance(raw_targets, list):
+                continue
             pages = [
                 {
                     "id": t.get("id"),
@@ -484,17 +662,21 @@ def discover(
                     "tabs": pages,
                 }
             )
-        except (URLError, HTTPError, OSError, TimeoutError, ValueError):
+        except (http.client.HTTPException, OSError, ValueError):
             continue
 
     if not endpoints:
         return _unavailable_response(candidates)
+    preferred = endpoints[0]
+    if port is None and ports is None:
+        # A Node inspector on 9229 is not a usable page if Electron has one.
+        preferred = next((ep for ep in endpoints if ep["tabs"]), preferred)
     return {
         "ok": True,
         "cdp_available": True,
-        "port": endpoints[0]["port"],
+        "port": preferred["port"],
         "endpoints": endpoints,
-        "tabs": endpoints[0]["tabs"],
+        "tabs": preferred["tabs"],
     }
 
 
@@ -575,26 +757,25 @@ def new_tab(url: str = "about:blank", port: int | None = None) -> dict[str, Any]
     assert resolved_port is not None
     encoded = quote(url, safe=":/?&=#%+-_.~")
     path = f"/json/new?{encoded}" if url else "/json/new"
-    # Chrome 113+ requires PUT for /json/new; older versions accept GET
-    last_exc: Exception | None = None
-    for method in ("PUT", "GET"):
+    base = {"cdp_available": True, "port": resolved_port}
+    try:
         try:
-            res = _http_json(resolved_port, path, method=method, timeout=3.0)
-            if isinstance(res, dict):
-                return {
-                    "ok": True,
-                    "cdp_available": True,
-                    "port": resolved_port,
-                    "tab": {
-                        "id": res.get("id"),
-                        "title": res.get("title", ""),
-                        "url": res.get("url", url),
-                        "ws_url": res.get("webSocketDebuggerUrl"),
-                    },
-                }
-        except Exception as exc:
-            last_exc = exc
-    return {"ok": False, "cdp_available": True, "port": resolved_port, "error": f"Failed to open new tab: {last_exc}"}
+            res = _http_json(resolved_port, path, method="PUT", timeout=3.0)
+        except _CdpHttpError as exc:
+            # Only an explicit method rejection permits trying legacy GET.
+            if exc.status not in (405, 501):
+                raise
+            res = _http_json(resolved_port, path, method="GET", timeout=3.0)
+        if not isinstance(res, dict) or not isinstance(res.get("id"), str) or not res["id"].strip():
+            raise ValueError("CDP returned no tab ID.")
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        if isinstance(exc, _CdpHttpError) and 400 <= exc.status < 500:
+            return {**base, "ok": False, "error": str(exc)}
+        return {**base, "ok": False, "error_code": "ACTION_UNCERTAIN", "do_not_retry": True,
+                "error": f"Could not confirm new tab: {exc} Check list_tabs before taking further action."}
+    return {**base, "ok": True, "tab_id": res["id"],
+            "tab": {"id": res["id"], "title": res.get("title", ""), "url": res.get("url", url),
+                    "ws_url": res.get("webSocketDebuggerUrl")}}
 
 
 def activate_tab(tab_id: str, port: int | None = None, focus_window: bool = False) -> dict[str, Any]:
@@ -688,6 +869,7 @@ def close_tab(tab_id: str, port: int | None = None) -> dict[str, Any]:
         return err
     assert resolved_port is not None
     try:
+        clear_connections(resolved_port, tab_id)
         res = _http_json(resolved_port, f"/json/close/{quote(tab_id, safe='')}", method="GET", timeout=2.0)
         return {"ok": True, "cdp_available": True, "port": resolved_port, "tab_id": tab_id, "detail": res}
     except Exception as exc:
@@ -697,65 +879,39 @@ def close_tab(tab_id: str, port: int | None = None) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Deep Shadow-DOM Aware JS Helpers
 # ---------------------------------------------------------------------------
-_JS_QUERY_DEEP = r"""
-function __agyQueryAll(selector) {
-  let direct = [];
-  try { direct = Array.from(document.querySelectorAll(selector)); } catch (e) { throw e; }
-  if (direct.length > 0) return direct;
-  const out = [];
-  const seen = new Set();
-  function walk(root) {
-    let matched = [];
-    try { matched = root.querySelectorAll(selector); } catch (_) {}
-    for (const el of matched) {
-      if (!seen.has(el)) { seen.add(el); out.push(el); }
-    }
-    const all = root.querySelectorAll('*');
-    for (const node of all) {
-      if (node.shadowRoot) walk(node.shadowRoot);
-    }
-  }
-  walk(document);
-  return out;
-}
-"""
+def _read_dom_core() -> str:
+    scripts = Path(__file__).resolve().parent
+    if scripts.name == "_runtime":
+        source = scripts.parent / "_ext" / "dom_core.js"
+    else:
+        source = scripts.parents[2] / "extensions" / "browser-bridge" / "dom_core.js"
+    return source.read_text(encoding="utf-8")
 
 
-_JS_IS_VISIBLE = r"""
-function __agyIsVisible(el) {
-  const r = el.getBoundingClientRect();
-  if (r.width <= 0 || r.height <= 0) return false;
-  const cs = window.getComputedStyle(el);
-  if (cs.display === 'none' || cs.visibility === 'hidden') return false;
-  if (parseFloat(cs.opacity || '1') <= 0) return false;
-  return true;
-}
-"""
+_DOM_CORE = _read_dom_core()
 
-_JS_DISARM_BEFOREUNLOAD = r"""(() => {
-  try { window.onbeforeunload = null; } catch (_) {}
-  try {
-    if (typeof BeforeUnloadEvent !== 'undefined' && BeforeUnloadEvent.prototype) {
-      BeforeUnloadEvent.prototype.preventDefault = function() {};
-      Object.defineProperty(BeforeUnloadEvent.prototype, 'returnValue', {
-        configurable: true,
-        get() { return ''; },
-        set() {},
-      });
-    }
-  } catch (_) {}
-  try {
-    if (!window.__wguiOrigAddEventListener) {
-      const orig = window.addEventListener;
-      window.__wguiOrigAddEventListener = orig;
-      window.addEventListener = function(type, ...rest) {
-        if (String(type || '').toLowerCase() === 'beforeunload') return;
-        return orig.call(this, type, ...rest);
-      };
-    }
-  } catch (_) {}
-  return true;
-})()"""
+
+def _dom_expr(method: str, *args: Any) -> str:
+    return f"({_DOM_CORE})(...{json.dumps([method, *args])})"
+
+
+# Keep the same query/visibility primitives in the trusted-input JS snippets.
+_HELPERS, _BOUNDARY, _ = _DOM_CORE.partition("// End shared helpers (CDP locator boundary).")
+_JS_QUERY_DEEP = "const {queryAll: __agyQueryAll, editable: __agyEditable} = (" + (
+    _HELPERS + "}" if _BOUNDARY else _DOM_CORE
+) + ')("helpers");'
+
+
+def _dom_read(method: str, *args: Any, **target: Any) -> dict[str, Any]:
+    res = eval_js(_dom_expr(method, *args), await_promise=False, _retry_read=True, **target)
+    if res.get("ok"):
+        value = res.pop("value", None)
+        if not isinstance(value, dict):
+            return {**res, "ok": False, "error": "DOM operation returned no result."}
+        res.update(value)
+    return res
+
+
 
 _JS_DISPATCH_DOM_CLICK = r"""
 function __agyDispatchDomClick(el) {
@@ -785,12 +941,12 @@ _JS_ARM_CLICK_PROBE = r"""(() => {
     try { document.removeEventListener('click', onClick, true); } catch (_) {}
   };
   window.__wguiClickProbe = { state, cleanup };
-  return { ok: true };
+  return { ok: true, origin: performance.timeOrigin };
 })()"""
 
 _JS_CONSUME_CLICK_PROBE = r"""(() => {
   const probe = window.__wguiClickProbe;
-  if (!probe) return { mousedown: false, click: false, trusted: false };
+  if (!probe) return { mousedown: false, click: false, trusted: false, origin: performance.timeOrigin };
   try { if (typeof probe.cleanup === 'function') probe.cleanup(); } catch (_) {}
   try { delete window.__wguiClickProbe; } catch (_) { window.__wguiClickProbe = null; }
   const st = probe.state || {};
@@ -866,12 +1022,14 @@ def _dispatch_cdp_mouse_with_probe(
     *,
     tab_hidden: bool = False,
     timeout_s: float = 1.5,
+    ref: str | None = None,
 ) -> tuple[bool, str | None, bool]:
     """
     Send CDP Input.dispatchMouseEvent wrapped with a DOM delivery probe.
     Returns (ok, fallback_reason, navigated).
     """
     probe_armed = False
+    armed = None
     try:
         armed = _eval_in_session(sess, _JS_ARM_CLICK_PROBE, await_promise=False, timeout=1.0)
         probe_armed = isinstance(armed, dict) and armed.get("ok") is True
@@ -879,10 +1037,22 @@ def _dispatch_cdp_mouse_with_probe(
         probe_armed = False
 
     dispatch_err: str | None = None
+    pressed = False
     try:
         sess.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": cx, "y": cy}, timeout=timeout_s)
-        sess.send("Input.dispatchMouseEvent", {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1}, timeout=timeout_s)
-        sess.send("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1}, timeout=timeout_s)
+        if ref:
+            expr = _dom_expr("pageClickSelector", ref, 0, False, bool(getattr(sess, "sid", None)), {"x":cx, "y":cy})
+            current = _eval_in_session(sess, expr, await_promise=False, timeout=timeout_s)
+            if not isinstance(current, dict) or not current.get("ok"):
+                raise _ClickTargetChanged("Target changed on mouse move.")
+            probe_armed = True
+        pressed = True
+        try:
+            sess.send("Input.dispatchMouseEvent", {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1}, timeout=timeout_s)
+        finally:
+            sess.send("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1}, timeout=timeout_s)
+    except _ClickTargetChanged:
+        dispatch_err = "STALE_REF"
     except TimeoutError:
         dispatch_err = "dispatch_timeout"
     except Exception as exc:
@@ -890,30 +1060,46 @@ def _dispatch_cdp_mouse_with_probe(
 
     navigated = False
     probe_has_fields = False
-    delivered = False
+    delivered = trusted_click = False
     if probe_armed:
         try:
             p_res = _eval_in_session(sess, _JS_CONSUME_CLICK_PROBE, await_promise=False, timeout=1.0)
             if isinstance(p_res, dict) and "mousedown" in p_res:
                 probe_has_fields = True
-                delivered = bool(p_res.get("mousedown") or p_res.get("click"))
+                # The new document may already be ready instead of throwing
+                # "execution context destroyed". Never click a fallback there.
+                navigated = bool(isinstance(armed, dict) and armed.get("origin") and p_res.get("origin")
+                                 and armed["origin"] != p_res["origin"])
+                trusted_click = bool(p_res.get("click") and p_res.get("trusted"))
+                delivered = bool(navigated or p_res.get("mousedown") or p_res.get("click"))
         except Exception as exc:
             if _is_nav_destroyed_error(str(exc)) or isinstance(exc, ConnectionError):
                 navigated = True
                 delivered = True
 
+    # An unanswered press can already have changed the page (e.g. pointerdown).
+    # Never dispatch a second click to a referenced control in that case.
+    if ref and pressed and not (navigated or trusted_click):
+        return False, "ACTION_UNCERTAIN", False
     if dispatch_err is not None:
-        if navigated:
-            return True, None, True
+        if dispatch_err == "STALE_REF":
+            return False, dispatch_err, False
+        if navigated or trusted_click:
+            return True, None, navigated
         return False, dispatch_err, False
     if probe_has_fields and not delivered:
         return False, ("dropped_while_occluded" if tab_hidden else "event_not_delivered"), False
     return True, None, navigated
 
 
+class _ClickTargetChanged(RuntimeError):
+    pass
+
+
 def _dispatch_dom_click_with_open_spy(
     sess: CDPSession,
     slot: str = "click",
+    ref: str | None = None,
 ) -> tuple[bool, list[str]]:
     """
     Run full DOM pointer/mouse/click event chain on stored slot while spying on window.open
@@ -927,9 +1113,17 @@ def _dispatch_dom_click_with_open_spy(
         spy_armed = False
 
     try:
-        _eval_in_session(sess, _js_click_stored_slot(slot), await_promise=False, timeout=2.0)
+        expr = _dom_expr("pageFinishRefClick", ref) if ref else _js_click_stored_slot(slot)
+        delivery = _eval_in_session(sess, expr, await_promise=False, timeout=2.0)
+        if not isinstance(delivery, dict) or not delivery.get("ok"):
+            raise _ClickTargetChanged((delivery or {}).get("error") if isinstance(delivery, dict) else "Target unavailable.")
     except Exception as exc:
         if not (_is_nav_destroyed_error(str(exc)) or isinstance(exc, ConnectionError)):
+            if spy_armed:
+                try:
+                    _eval_in_session(sess, _JS_CONSUME_OPEN_SPY, await_promise=False, timeout=1.0)
+                except Exception:
+                    pass
             raise
 
     if not spy_armed:
@@ -972,6 +1166,7 @@ def eval_js(
     tab_title: str | None = None,
     await_promise: bool = True,
     timeout_ms: int = 10000,
+    *, _retry_read: bool = False,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     resolved_port, tab, err = _pick_tab(port=port, tab_id=tab_id, tab_url=tab_url, tab_title=tab_title)
@@ -984,15 +1179,11 @@ def eval_js(
         return {"ok": False, "cdp_available": True, "error": "Selected tab has no webSocketDebuggerUrl (may already be attached)."}
     prev_url = str(tab.get("url") or "")
     try:
-        tab_hidden = False
-        with CDPSession(ws_url, timeout=max(2.0, timeout_ms / 1000.0)) as sess:
-            val = _eval_in_session(sess, expression, await_promise=await_promise, timeout=max(2.0, timeout_ms / 1000.0))
-            try:
-                h_val = _eval_in_session(sess, "Boolean(document.hidden)", await_promise=False, timeout=0.5)
-                if isinstance(h_val, bool):
-                    tab_hidden = h_val
-            except Exception:
-                pass
+        val = _pooled_eval(resolved_port, str(tab["id"]), ws_url, expression, await_promise,
+                           max(0.2, timeout_ms / 1000.0), _retry_read)
+        # Built-in reads return visibility inline. Do not probe arbitrary scripts
+        # again after they might have changed or navigated the document.
+        tab_hidden = val.get("tab_hidden") if isinstance(val, dict) else None
         return {
             "ok": True,
             "cdp_available": True,
@@ -1057,6 +1248,7 @@ def navigate(
     wait_until: str | None = None,
     force: bool = False,
     timeout_ms: int = 15000,
+    wake: bool = False,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     resolved_port, tab, err = _pick_tab(port=port, tab_id=tab_id, tab_url=tab_url, tab_title=tab_title)
@@ -1071,55 +1263,100 @@ def navigate(
         eff_wait = raw_wu
     else:
         eff_wait = "load" if wait_load else "none"
-    timeout_s = max(2.0, timeout_ms / 1000.0)
+    budget_s = max(0.001, timeout_ms / 1000.0)
+    deadline = t0 + budget_s
+    ready_state = None
+    final_url = url
+    final_title = ""
+    sent = False
+
+    def remaining():
+        left = deadline - time.perf_counter()
+        if left <= 0:
+            raise TimeoutError("Navigation deadline elapsed.")
+        return left
+
+    def dispatched():
+        out = {"ok": True, "cdp_available": True, "port": resolved_port, "tab_id": tab["id"],
+               "pending": True, "url": url, "wait_until": eff_wait, "forced": bool(force),
+               "ready_state": None, "title": "", "tab_hidden": None,
+               "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1)}
+        if wake:
+            out.update(auto_woken=False, wake_skipped="navigation_pending")
+        return out
+
+    def timed_out():
+        return {"ok": False, "cdp_available": True, "port": resolved_port, "tab_id": tab["id"],
+                "error_code": "NAVIGATION_TIMEOUT", "timed_out": True, "wait_until": eff_wait,
+                "error": f"Navigation timed out after {timeout_ms}ms (wait_until={eff_wait}).",
+                "ready_state": ready_state, "url": final_url, "requested_url": url,
+                "do_not_retry": sent, "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1)}
+
     try:
         tab_hidden = False
         text_len = -1
-        with CDPSession(ws_url, timeout=timeout_s, auto_accept_dialogs=bool(force)) as sess:
-            sess.send("Page.enable", timeout=timeout_s)
+        with CDPSession(ws_url, timeout=remaining(), auto_accept_dialogs=bool(force)) as sess:
+            sess.send("Page.enable", timeout=remaining())
             if force:
                 try:
-                    _eval_in_session(sess, _JS_DISARM_BEFOREUNLOAD, await_promise=False, timeout=1.2)
+                    # The session already handles new dialogs. Probe for a
+                    # pre-existing modal without changing the current document.
+                    _eval_in_session(sess, "true", await_promise=False, timeout=min(1.2, remaining()))
                 except Exception:
                     try:
-                        sess.send("Page.handleJavaScriptDialog", {"accept": True}, timeout=1.0)
+                        sess.send("Page.handleJavaScriptDialog", {"accept": True}, timeout=min(1.0, remaining()))
                     except Exception:
                         pass
-            nav = sess.send("Page.navigate", {"url": url}, timeout=timeout_s)
+            # Page.navigate itself can block on response headers. In none mode
+            # a pending command is a dispatch receipt, not a completed load.
+            wait = remaining()
+            sent = True
+            nav = sess.send("Page.navigate", {"url": url}, timeout=min(.18, wait) if eff_wait == "none" else wait)
             if nav.get("errorText"):
                 return {"ok": False, "cdp_available": True, "port": resolved_port, "tab_id": tab["id"], "error": nav["errorText"]}
-            ready_state = None
-            final_url = url
-            final_title = ""
-            if eff_wait != "none":
-                deadline = time.monotonic() + timeout_s
-                while time.monotonic() < deadline:
-                    try:
-                        st = _eval_in_session(
-                            sess,
-                            "({ready: document.readyState, url: location.href, title: document.title, hidden: Boolean(document.hidden), text_len: ((document.body && (document.body.innerText || document.body.textContent)) || '').trim().length})",
-                            await_promise=False,
-                            timeout=min(3.0, max(0.5, deadline - time.monotonic())),
-                        )
-                        if isinstance(st, dict):
-                            ready_state = st.get("ready")
-                            final_url = st.get("url") or final_url
-                            final_title = st.get("title") or ""
-                            if isinstance(st.get("hidden"), bool):
-                                tab_hidden = bool(st["hidden"])
-                            if isinstance(st.get("text_len"), int):
-                                text_len = int(st["text_len"])
-                            url_ready = url == "about:blank" or final_url != "about:blank"
-                            if eff_wait == "domcontentloaded":
-                                if ready_state in ("interactive", "complete") and url_ready:
-                                    break
-                            elif ready_state == "complete" and url_ready:
-                                break
-                    except BrowserDialogBlockedError:
+            if eff_wait == "none" and not wake:
+                return {**dispatched(), "frame_id": nav.get("frameId")}
+            loader = nav.get("loaderId")
+            while eff_wait != "none" or wake:
+                # A previous complete document may still be scriptable. Match
+                # the committed main-frame loader before accepting its status.
+                if loader:
+                    tree = sess.send("Page.getFrameTree", timeout=min(.14, remaining()) if eff_wait == "none" else remaining())
+                    committed = tree["frameTree"]["frame"].get("loaderId") == loader or any(
+                        e.get("method") == "Page.frameNavigated" and
+                        e.get("params", {}).get("frame", {}).get("loaderId") == loader for e in sess.events)
+                    if not committed:
+                        if eff_wait == "none":
+                            return dispatched()
+                        time.sleep(min(0.04, remaining()))
+                        continue
+                    loader = None
+                try:
+                    st = _eval_in_session(
+                        sess,
+                        """({ready:document.readyState, url:location.href, title:document.title,
+                            dom:performance.getEntriesByType('navigation')[0]?.domContentLoadedEventEnd > 0,
+                            hidden:Boolean(document.hidden),
+                            text_len:document.hidden ? (document.body?.innerText || '').trim().length : -1})""",
+                        await_promise=False, timeout=min(.14, remaining()) if eff_wait == "none" else remaining(),
+                    )
+                except RuntimeError as exc:
+                    if not _is_nav_destroyed_error(str(exc)):
                         raise
-                    except Exception:
-                        pass
-                    time.sleep(0.10 if eff_wait == "domcontentloaded" else 0.15)
+                    st = None
+                if eff_wait == "none" and not isinstance(st, dict):
+                    return dispatched()
+                remaining()
+                if isinstance(st, dict):
+                    ready_state = st.get("ready")
+                    final_url = st.get("url") or final_url
+                    final_title = st.get("title") or ""
+                    tab_hidden = bool(st.get("hidden"))
+                    text_len = st.get("text_len", -1)
+                    if (eff_wait == "none" or ready_state == "complete"
+                            or (eff_wait == "domcontentloaded" and st.get("dom"))):
+                        break
+                time.sleep(min(.08, remaining()))
         out: dict[str, Any] = {
             "ok": True,
             "cdp_available": True,
@@ -1134,11 +1371,26 @@ def navigate(
             "forced": bool(force),
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         }
+        if eff_wait == "none":
+            out.update(pending=True, url=url, title="", ready_state=None)
         if tab_hidden and 0 <= text_len < 40:
             out["hint"] = "tab_occluded_throttled"
+            if wake:
+                if deadline - time.perf_counter() <= 1.25:
+                    out.update(auto_woken=False, wake_skipped="time_budget")
+                else:
+                    woken = wake_tab(port=resolved_port, tab_id=tab["id"], timeout_ms=timeout_ms,
+                                     _navigation=({**tab, "url": final_url}, deadline))
+                    out["auto_woken"] = bool(woken.get("ok"))
+                    if out["auto_woken"] and woken.get("tab_hidden") is False:
+                        out["tab_hidden"] = False
+                        out.pop("hint", None)
+                out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
         return out
     except BrowserDialogBlockedError as exc:
         return _dialog_blocked_payload(exc, resolved_port, tab["id"], "navigate")
+    except TimeoutError:
+        return dispatched() if sent and sess.navigation_sent and eff_wait == "none" else timed_out()
     except Exception as exc:
         return {"ok": False, "cdp_available": True, "port": resolved_port, "tab_id": tab["id"], "error": str(exc)}
 
@@ -1342,49 +1594,28 @@ def query_selector(
     tab_url: str | None = None,
     tab_title: str | None = None,
 ) -> dict[str, Any]:
-    expr = f"""(() => {{
-{_JS_QUERY_DEEP}
-const els = __agyQueryAll({json.dumps(selector)});
-const total = els.length;
-const out = els.slice(0, {max(1, min(200, int(limit)))}).map((el, idx) => {{
-  const r = el.getBoundingClientRect();
-  const cs = window.getComputedStyle(el);
-  const visible = r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none' && parseFloat(cs.opacity || '1') > 0;
-  const tag = el.tagName.toLowerCase();
-  const inputType = el.getAttribute('type') || null;
-  const isPassword = tag === 'input' && String(el.type || inputType || '').toLowerCase() === 'password';
-  const rawVal = ('value' in el && el.value !== undefined) ? String(el.value) : null;
-  return {{
-    index: idx,
-    tag,
-    id: el.id || null,
-    name: el.getAttribute('name') || null,
-    role: el.getAttribute('role') || null,
-    aria_label: el.getAttribute('aria-label') || null,
-    type: inputType,
-    text: (el.innerText || el.textContent || '').trim().slice(0, 160),
-    value: rawVal === null ? null : (isPassword ? (rawVal ? '***' : '') : rawVal.slice(0, 160)),
-    href: el.getAttribute('href') || null,
-    visible,
-    rect: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
-  }};
-}});
-return {{ total, elements: out }};
-}})()"""
-    res = eval_js(expr, port=port, tab_id=tab_id, tab_url=tab_url, tab_title=tab_title, await_promise=False)
+    res = _dom_read("pageQuerySelector", selector, limit, port=port, tab_id=tab_id, tab_url=tab_url, tab_title=tab_title)
     if not res.get("ok"):
         return res
-    val = res.pop("value") or {}
-    elements = val.get("elements", []) or []
+    elements = res.get("elements") or res.get("matches") or []
     for item in elements:
-        if isinstance(item, dict):
-            if str(item.get("tag") or "").strip().lower() == "input" and str(item.get("type") or "").strip().lower() == "password":
-                if item.get("value"):
-                    item["value"] = "***"
-    res["selector"] = selector
-    res["total"] = val.get("total", 0)
-    res["elements"] = elements
+        if isinstance(item, dict) and str(item.get("tag")).lower() == "input":
+            if str(item.get("type")).strip().lower() == "password" and item.get("value"):
+                item["value"] = "***"
+    total = res.get("total", len(elements))
+    res.update(selector=selector, elements=elements, matches=elements, total=total, count=total)
     return res
+
+
+class _FrameCommands:
+    """Bind click probes and input to a single flattened session and JS world."""
+    def __init__(self, session: CDPSession, sid: str | None, context: int):
+        self.session, self.sid, self.context = session, sid, context
+
+    def send(self, method: str, params: dict[str, Any], timeout: float = 10.0) -> dict[str, Any]:
+        if method == "Runtime.evaluate":
+            params = {**params, "contextId": self.context}
+        return self.session.send(method, params, timeout, session_id=self.sid)
 
 
 def click_selector(
@@ -1394,6 +1625,7 @@ def click_selector(
     tab_id: str | None = None,
     tab_url: str | None = None,
     tab_title: str | None = None,
+    frame_id: int | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     resolved_port, tab, err = _pick_tab(port=port, tab_id=tab_id, tab_url=tab_url, tab_title=tab_title)
@@ -1403,33 +1635,6 @@ def click_selector(
     ws_url = tab.get("ws_url")
     if not ws_url:
         return {"ok": False, "cdp_available": True, "error": "Selected tab has no webSocketDebuggerUrl."}
-    locate_js = f"""(() => {{
-{_JS_QUERY_DEEP}
-const els = __agyQueryAll({json.dumps(selector)});
-if (!els.length) return {{ found: false, total: 0 }};
-const idx = Math.max(0, Math.min({int(index)}, els.length - 1));
-const el = els[idx];
-el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
-try {{ el.focus({{ preventScroll: true }}); }} catch (_) {{}}
-const r = el.getBoundingClientRect();
-const cx = r.left + r.width / 2;
-const cy = r.top + r.height / 2;
-const inViewport = r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx <= window.innerWidth && cy <= window.innerHeight;
-window.__wguiLastClickTarget = el;
-return {{
-  found: true,
-  total: els.length,
-  index: idx,
-  tag: el.tagName.toLowerCase(),
-  text: (el.innerText || el.textContent || '').trim().slice(0, 120),
-  tab_hidden: Boolean(document.hidden),
-  in_viewport: inViewport,
-  cx: cx,
-  cy: cy,
-  w: r.width,
-  h: r.height,
-}};
-}})()"""
     try:
         assert resolved_port is not None
         before_ids = _snapshot_tab_ids(resolved_port)
@@ -1438,16 +1643,25 @@ return {{
         popup_blocked = False
         blocked_open_urls: list[str] = []
         created_tabs: list[dict[str, str]] = []
-        with CDPSession(ws_url, timeout=10.0) as sess:
+        with CDPSession(ws_url, timeout=10.0) as parent:
+            sess = parent
+            sid = None
+            if frame_id:
+                frame = _frame_contexts(parent).get(frame_id)
+                if frame is None:
+                    return {"ok": False, "error_code": "STALE_REF", "error": "Frame no longer exists."}
+                sid, ctx = frame
+                sess = _FrameCommands(parent, sid, ctx)
+            locate_js = _dom_expr("pageClickSelector", selector, index, False, bool(sid))
             info = _eval_in_session(sess, locate_js, await_promise=False)
-            if not isinstance(info, dict) or not info.get("found"):
+            if not isinstance(info, dict) or not info.get("ok"):
                 return {
                     "ok": False,
                     "cdp_available": True,
                     "port": resolved_port,
                     "tab_id": tab["id"],
                     "selector": selector,
-                    "error": f"No DOM element matched selector {selector!r}.",
+                    **(info if isinstance(info, dict) else {"error": "Click target not found."}),
                 }
             tab_hidden = bool(info.get("tab_hidden", False))
             w_val = float(info.get("w") or 0)
@@ -1462,7 +1676,12 @@ return {{
                     cy,
                     tab_hidden=tab_hidden,
                     timeout_s=0.45 if tab_hidden else 1.5,
+                    ref=selector if re.fullmatch(r"@e\d+", selector) else None,
                 )
+                if fb_reason == "ACTION_UNCERTAIN":
+                    return {"ok": False, "error_code": fb_reason, "do_not_retry": True}
+                if fb_reason == "STALE_REF":
+                    return {"ok": False, "error_code": fb_reason, "error": "Target changed on mouse move."}
                 if ok_cdp:
                     used_cdp_mouse = True
                     method = "cdp_input_mouse"
@@ -1473,7 +1692,11 @@ return {{
 
             if not used_cdp_mouse:
                 method = "dom_click_fallback"
-                popup_blocked, blocked_open_urls = _dispatch_dom_click_with_open_spy(sess, slot="click")
+                ref = selector if re.fullmatch(r"@e\d+", selector) else None
+                try:
+                    popup_blocked, blocked_open_urls = _dispatch_dom_click_with_open_spy(sess, ref=ref)
+                except _ClickTargetChanged as exc:
+                    return {"ok": False, "error_code": "STALE_REF", "error": str(exc), "tab_id": tab["id"]}
                 if popup_blocked and blocked_open_urls:
                     for u in blocked_open_urls:
                         if u.lower().startswith(("http://", "https://")):
@@ -1499,9 +1722,12 @@ return {{
             "method": method,
             "port": resolved_port,
             "tab_id": tab["id"],
-            "selector": selector,
+            "selector": f"@f{frame_id}:{selector[1:]}" if frame_id and re.fullmatch(r"@e\d+", selector) else selector,
             "tab_hidden": tab_hidden,
-            "element": info,
+            "clicked": True,
+            "element": {**info, "clicked": True},
+            "trusted": used_cdp_mouse,
+            "frame_id": frame_id or 0,
             "opened_tabs": opened_tabs,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         }
@@ -1516,6 +1742,8 @@ return {{
         elif tab_hidden and method == "dom_click_fallback":
             out["hint"] = "tab_occluded_throttled"
         return out
+    except BrowserDialogBlockedError as exc:
+        return _dialog_blocked_payload(exc, resolved_port, tab["id"], "click")
     except Exception as exc:
         return {"ok": False, "cdp_available": True, "port": resolved_port, "tab_id": tab["id"], "error": str(exc)}
 
@@ -1533,98 +1761,16 @@ def fill_selector(
     tab_url: str | None = None,
     tab_title: str | None = None,
 ) -> dict[str, Any]:
-    t0 = time.perf_counter()
-    resolved_port, tab, err = _pick_tab(port=port, tab_id=tab_id, tab_url=tab_url, tab_title=tab_title)
-    if err is not None:
-        return err
-    assert tab is not None
-    ws_url = tab.get("ws_url")
-    if not ws_url:
-        return {"ok": False, "cdp_available": True, "error": "Selected tab has no webSocketDebuggerUrl."}
-    prep_js = f"""(() => {{
-{_JS_QUERY_DEEP}
-const els = __agyQueryAll({json.dumps(selector)});
-if (!els.length) return {{ found: false, total: 0 }};
-const idx = Math.max(0, Math.min({int(index)}, els.length - 1));
-const el = els[idx];
-el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
-el.focus();
-if ({'true' if clear else 'false'}) {{
-  if (el.isContentEditable) {{
-    const range = document.createRange();
-    range.selectNodeContents(el);
-    const sel = window.getSelection();
-    sel.removeAllRanges();
-    sel.addRange(range);
-    document.execCommand('delete');
-  }} else if ('value' in el) {{
-    const prev = String(el.value ?? '');
-    if ('select' in el && typeof el.select === 'function') el.select();
-    const tag = (el.tagName || '').toUpperCase();
-    const proto = tag === 'TEXTAREA' ? HTMLTextAreaElement.prototype : (tag === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype);
-    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-    if (setter) setter.call(el, ''); else el.value = '';
-    try {{ if (el._valueTracker && typeof el._valueTracker.setValue === 'function') el._valueTracker.setValue(prev); }} catch (_) {{}}
-    el.dispatchEvent(new Event('input', {{ bubbles: true, composed: true }}));
-  }}
-}}
-return {{ found: true, index: idx, tag: el.tagName.toLowerCase(), is_content_editable: !!el.isContentEditable }};
-}})()"""
-    blur_js_arg = "null" if blur is None else ("true" if blur else "false")
-    try:
-        with CDPSession(ws_url, timeout=10.0) as sess:
-            info = _eval_in_session(sess, prep_js, await_promise=False)
-            if not isinstance(info, dict) or not info.get("found"):
-                return {
-                    "ok": False,
-                    "cdp_available": True,
-                    "port": resolved_port,
-                    "tab_id": tab["id"],
-                    "selector": selector,
-                    "error": f"No DOM element matched selector {selector!r}.",
-                }
-            if text:
-                sess.send("Input.insertText", {"text": text})
-            if press_enter:
-                sess.send("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13})
-                sess.send("Input.dispatchKeyEvent", {"type": "char", "text": "\r"})
-                sess.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13})
-            after_val = _eval_in_session(
-                sess,
-                f"""(() => {{
-{_JS_QUERY_DEEP}
-const el = __agyQueryAll({json.dumps(selector)})[{info['index']}];
-if (!el) return null;
-try {{
-  el.dispatchEvent(new Event('change', {{ bubbles: true, composed: true }}));
-  const role = (el.getAttribute('role') || '').toLowerCase();
-  const isCombo = role === 'combobox' || el.hasAttribute('aria-autocomplete') || (el.getAttribute('aria-haspopup') || '').toLowerCase() === 'listbox' || Boolean(el.closest('[role="combobox"], .ant-select, [class*="select-selector"]'));
-  const bm = {blur_js_arg};
-  const shouldBlur = bm === true || (bm === null && !isCombo && {'false' if press_enter else 'true'});
-  if (shouldBlur) {{
-    el.dispatchEvent(new FocusEvent('blur', {{ bubbles: false, composed: true }}));
-    el.dispatchEvent(new FocusEvent('focusout', {{ bubbles: true, composed: true }}));
-  }}
-}} catch (_) {{}}
-const v = el.isContentEditable ? el.innerText : el.value;
-return (el.type === 'password' && v) ? '***' : v;
-}})()""",
-                await_promise=False,
-            )
-        return {
-            "ok": True,
-            "cdp_available": True,
-            "method": "cdp_insert_text",
-            "port": resolved_port,
-            "tab_id": tab["id"],
-            "selector": selector,
-            "value_after": after_val,
-            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
-        }
-    except BrowserDialogBlockedError as exc:
-        return _dialog_blocked_payload(exc, resolved_port, tab["id"], "fill")
-    except Exception as exc:
-        return {"ok": False, "cdp_available": True, "port": resolved_port, "tab_id": tab["id"], "error": str(exc)}
+    # Keep input and focus checks in one page invocation. A subsequent CDP
+    # Input.insertText command could be delivered to a different active field.
+    result = page_command(
+        "fill",
+        {"selector": selector, "text": text, "clear": clear, "press_enter": press_enter,
+         "index": index, "blur": blur},
+        port=port, tab_id=tab_id, tab_url=tab_url, tab_title=tab_title,
+    )
+    result.setdefault("selector", selector)
+    return result
 
 
 
@@ -1646,265 +1792,7 @@ def click_text(
     ws_url = tab.get("ws_url")
     if not ws_url:
         return {"ok": False, "cdp_available": True, "error": "Selected tab has no webSocketDebuggerUrl."}
-    scope_js = json.dumps(selector) if selector else "null"
-    locate_template = r"""(() => {
-__QUERY_DEEP__
-const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
-const needle = norm(__TEXT__);
-if (!needle) return { found: false, error: 'Empty text' };
-const needleLow = needle.toLowerCase();
-const exact = __EXACT__;
-const scopeSel = __SCOPE__;
-const root = scopeSel ? (__agyQueryAll(scopeSel)[0] || null) : document;
-if (!root) return { found: false, error: 'Scope selector not found' };
-
-const MODAL_SEL = [
-  '[role="dialog"]',
-  '[role="alertdialog"]',
-  'dialog[open]',
-  '.ant-modal-wrap',
-  '.ant-modal',
-  '.el-dialog__wrapper',
-  '.el-dialog',
-  '.el-message-box__wrapper',
-  '.mtd-modal-wrap',
-  '.ud__modal__wrap',
-  '.ud__dialog__wrap',
-  '[class*="modal-wrap"]',
-  '[class*="dialog-wrap"]',
-  '[class*="modal-dialog"]',
-].join(', ');
-
-const HIDDEN_MODAL_CLASS_RE = /\b(ant-modal-hidden|ant-modal-wrap-hidden|el-dialog--hidden|modal-hidden|dialog-hidden|is-hidden|v-leave|v-leave-active|v-leave-to)\b/i;
-
-function parentAcrossShadow(node) {
-  if (!node) return null;
-  if (node.parentElement) return node.parentElement;
-  const rn = node.getRootNode ? node.getRootNode() : null;
-  if (rn && rn.host && rn.host !== node) return rn.host;
-  return null;
-}
-
-function containsAcrossShadow(container, el) {
-  let cur = el;
-  while (cur) {
-    if (cur === container) return true;
-    cur = parentAcrossShadow(cur);
-  }
-  return false;
-}
-
-function isTrulyVisible(el, checkSelfPointerEvents = false) {
-  if (!el || !el.isConnected) return false;
-  const r = el.getBoundingClientRect();
-  if (r.width <= 0 || r.height <= 0) return false;
-  let cur = el;
-  while (cur && cur.nodeType === 1) {
-    if (cur.hidden === true || cur.hasAttribute('inert')) return false;
-    if (cur.getAttribute('aria-hidden') === 'true') return false;
-    if (cur.tagName === 'DIALOG' && !cur.open) return false;
-    const clsStr = typeof cur.className === 'string' ? cur.className : '';
-    if (clsStr && HIDDEN_MODAL_CLASS_RE.test(clsStr)) return false;
-    const cs = window.getComputedStyle(cur);
-    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
-    if (parseFloat(cs.opacity || '1') <= 0) return false;
-    if (cur === el && checkSelfPointerEvents && cs.pointerEvents === 'none') return false;
-    const isModalWrap =
-      cur.matches &&
-      (cur.matches('.ant-modal-wrap, .el-dialog__wrapper, .el-message-box__wrapper, [role="dialog"], [role="alertdialog"], dialog') ||
-        /modal-wrap|dialog-wrap|modal-dialog/i.test(clsStr));
-    if (isModalWrap) {
-      if (cs.pointerEvents === 'none') return false;
-      const mr = cur.getBoundingClientRect();
-      if (mr.width <= 0 || mr.height <= 0) return false;
-    }
-    if (cur !== el && (cs.overflow === 'hidden' || cs.overflowX === 'hidden' || cs.overflowY === 'hidden')) {
-      const cr = cur.getBoundingClientRect();
-      if (cr.width <= 0 || cr.height <= 0) return false;
-    }
-    if (cur === document.documentElement || cur === document.body) break;
-    cur = parentAcrossShadow(cur);
-  }
-  return true;
-}
-
-function effectiveZIndex(el) {
-  let maxZ = 0;
-  let cur = el;
-  while (cur && cur.nodeType === 1 && cur !== document.documentElement) {
-    const cs = window.getComputedStyle(cur);
-    const z = parseInt(cs.zIndex, 10);
-    if (Number.isFinite(z) && z > maxZ && (cs.position !== 'static' || z > 0)) {
-      maxZ = z;
-    }
-    cur = parentAcrossShadow(cur);
-  }
-  return maxZ;
-}
-
-function isInteractive(el) {
-  const tag = (el.tagName || '').toLowerCase();
-  if (['button', 'a', 'label', 'option', 'summary'].includes(tag)) return true;
-  if (tag === 'input' && ['button', 'submit', 'reset', 'checkbox', 'radio'].includes((el.type || '').toLowerCase())) return true;
-  const role = (el.getAttribute('role') || '').toLowerCase();
-  if (['button', 'link', 'option', 'menuitem', 'menuitemradio', 'menuitemcheckbox', 'tab', 'radio', 'checkbox', 'switch', 'treeitem'].includes(role)) return true;
-  if (el.hasAttribute('onclick') || el.tabIndex >= 0) return true;
-  try { if (window.getComputedStyle(el).cursor === 'pointer') return true; } catch (_) {}
-  return false;
-}
-function getLabel(el) {
-  const tag = (el.tagName || '').toLowerCase();
-  if (tag === 'input' && ['button', 'submit', 'reset'].includes((el.type || '').toLowerCase())) return norm(el.value || el.getAttribute('aria-label') || '');
-  const t = norm(el.innerText || el.textContent || '');
-  return t || norm(el.getAttribute('aria-label') || el.getAttribute('title') || '');
-}
-const allEls = [];
-function collect(node) {
-  for (const el of (node.querySelectorAll ? node.querySelectorAll('*') : [])) {
-    allEls.push(el);
-    if (el.shadowRoot) collect(el.shadowRoot);
-  }
-}
-collect(root);
-
-const rawHits = [];
-for (const el of allEls) {
-  const tag = (el.tagName || '').toLowerCase();
-  if (['html', 'body', 'script', 'style', 'noscript', 'head'].includes(tag)) continue;
-  if (!isTrulyVisible(el, false)) continue;
-  const lbl = getLabel(el);
-  if (!lbl || lbl.length > 300) continue;
-  const low = lbl.toLowerCase();
-  const isExact = low === needleLow;
-  if (exact && !isExact) continue;
-  if (!exact && !low.includes(needleLow)) continue;
-  const r = el.getBoundingClientRect();
-  rawHits.push({ el, lbl, isExact, interactive: isInteractive(el), area: Math.max(1, r.width * r.height) });
-}
-const filtered = rawHits.filter(h => {
-  for (const other of rawHits) {
-    if (other.el !== h.el && h.el.contains(other.el)) {
-      if (h.interactive && !other.interactive && h.isExact === other.isExact) continue;
-      return false;
-    }
-  }
-  return true;
-});
-const promoted = [];
-const seen = new Set();
-for (const h of filtered) {
-  let target = h.el;
-  if (!h.interactive) {
-    const anc = target.closest('button, a, [role="button"], [role="option"], [role="menuitem"], [role="tab"], [role="radio"], [role="checkbox"], [role="switch"], label, li');
-    if (anc && isTrulyVisible(anc, true)) {
-      const ancLbl = getLabel(anc);
-      if (ancLbl.length <= Math.max(h.lbl.length + 24, 60)) target = anc;
-    }
-  }
-  if (!isTrulyVisible(target, true)) continue;
-  if (seen.has(target)) continue;
-  seen.add(target);
-  const r = target.getBoundingClientRect();
-  const lbl = getLabel(target);
-  promoted.push({ el: target, lbl, isExact: lbl.toLowerCase() === needleLow, interactive: isInteractive(target), area: Math.max(1, r.width * r.height) });
-}
-promoted.sort((a, b) => {
-  if (a.isExact !== b.isExact) return a.isExact ? -1 : 1;
-  if (a.interactive !== b.interactive) return a.interactive ? -1 : 1;
-  if (a.lbl.length !== b.lbl.length) return a.lbl.length - b.lbl.length;
-  return a.area - b.area;
-});
-const idx = Math.max(0, __INDEX__);
-let candidates = promoted;
-let scopedToTopModal = false;
-const totalVisibleMatches = promoted.length;
-
-if (!scopeSel && idx === 0 && promoted.length > 0) {
-  const rawModals = [];
-  for (let di = 0; di < allEls.length; di++) {
-    const m = allEls[di];
-    try { if (!m.matches || !m.matches(MODAL_SEL)) continue; } catch (_) { continue; }
-    if (!isTrulyVisible(m, true)) continue;
-    const mr = m.getBoundingClientRect();
-    if (mr.width < 80 || mr.height < 40) continue;
-    rawModals.push({ el: m, domOrder: di, z: effectiveZIndex(m) });
-  }
-  if (rawModals.length > 0) {
-    const groups = [];
-    for (const m of rawModals) {
-      let merged = false;
-      for (const g of groups) {
-        if (containsAcrossShadow(g.el, m.el)) {
-          if (m.z > g.z) g.z = m.z;
-          if (m.domOrder > g.domOrder) g.domOrder = m.domOrder;
-          merged = true;
-          break;
-        }
-        if (containsAcrossShadow(m.el, g.el)) {
-          g.el = m.el;
-          if (m.z > g.z) g.z = m.z;
-          if (m.domOrder > g.domOrder) g.domOrder = m.domOrder;
-          merged = true;
-          break;
-        }
-      }
-      if (!merged) groups.push({ ...m });
-    }
-    groups.sort((a, b) => {
-      if (a.z !== b.z) return b.z - a.z;
-      return b.domOrder - a.domOrder;
-    });
-    const topModal = groups[0];
-    const modalHits = promoted.filter(h => containsAcrossShadow(topModal.el, h.el));
-    if (modalHits.length > 0) {
-      candidates = modalHits;
-      scopedToTopModal = true;
-    }
-  }
-}
-
-if (idx >= candidates.length) return { found: false, matched_count: candidates.length };
-const chosen = candidates[idx];
-const el = chosen.el;
-el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-try { el.focus({ preventScroll: true }); } catch (_) {}
-const r = el.getBoundingClientRect();
-const cx = r.left + r.width / 2;
-const cy = r.top + r.height / 2;
-const inViewport = r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx <= window.innerWidth && cy <= window.innerHeight;
-window.__wguiLastClickTarget = el;
-const out = {
-  found: true,
-  matched_count: candidates.length,
-  index: idx,
-  exact_match: chosen.isExact,
-  tag: el.tagName.toLowerCase(),
-  role: el.getAttribute('role') || '',
-  text: chosen.lbl.slice(0, 120),
-  tab_hidden: Boolean(document.hidden),
-  in_viewport: inViewport,
-  cx: cx,
-  cy: cy,
-  w: r.width,
-  h: r.height,
-  bounds: { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) },
-};
-if (scopedToTopModal) {
-  out.scoped_to_top_modal = true;
-  if (totalVisibleMatches !== candidates.length) {
-    out.total_visible_matches = totalVisibleMatches;
-  }
-}
-return out;
-})()"""
-    locate_js = (
-        locate_template
-        .replace("__QUERY_DEEP__", _JS_QUERY_DEEP)
-        .replace("__TEXT__", json.dumps(text))
-        .replace("__EXACT__", "true" if exact else "false")
-        .replace("__SCOPE__", scope_js)
-        .replace("__INDEX__", str(int(index)))
-    )
+    locate_js = _dom_expr("pageClickText", text, exact, index, selector, False)
     try:
         assert resolved_port is not None
         before_ids = _snapshot_tab_ids(resolved_port)
@@ -1915,7 +1803,7 @@ return out;
         created_tabs: list[dict[str, str]] = []
         with CDPSession(ws_url, timeout=10.0) as sess:
             info = _eval_in_session(sess, locate_js, await_promise=False)
-            if not isinstance(info, dict) or not info.get("found"):
+            if not isinstance(info, dict) or not info.get("ok"):
                 return {
                     "ok": False,
                     "cdp_available": True,
@@ -2039,151 +1927,13 @@ def select_option(
     if not ws_url:
         return {"ok": False, "cdp_available": True, "error": "Selected tab has no webSocketDebuggerUrl."}
 
-    prep_js = f"""(() => {{
-{_JS_QUERY_DEEP}
-{_JS_IS_VISIBLE}
-const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
-const sel = {json.dumps(selector) if selector else 'null'};
-const lblArg = {json.dumps(label) if label else 'null'};
-const optList = {json.dumps(option_list)};
-const isMulti = {'true' if is_multi else 'false'};
-const exact = {'true' if exact else 'false'};
-const idx = Math.max(0, {int(index)});
-const TRIGGER_SEL = 'select, .ant-select-selector, .ant-select, .el-select, .mtd-select, .ud__select, [role="combobox"], [aria-haspopup="listbox"], [class*="select-selector"], [class*="select-trigger"], [class*="select"]';
+    prep_js = _dom_expr("pagePrepareSelectTrigger", selector, label, index, option_list, is_multi, exact)
 
-let el = null, container = null;
-if (sel) {{
-  const found = __agyQueryAll(sel);
-  if (idx < found.length) {{
-    el = found[idx];
-    container = el.closest('.ant-select, .el-select, .mtd-select, .ud__select, .ant-form-item, .el-form-item, [class*="select"], [class*="form-item"]') || el.parentElement;
-  }}
-}} else if (lblArg) {{
-  const needle = norm(lblArg).toLowerCase();
-  const containers = __agyQueryAll('.ant-form-item, .el-form-item, .mtd-form-item, .ud__form-item, .atsx-form-item, [class*="form-item"], [class*="formItem"], [class*="FormItem"], [class*="field-wrapper"], fieldset, .form-group');
-  for (const cont of containers) {{
-    const le = cont.querySelector('label, .ant-form-item-label, .el-form-item__label, [class*="form-item-label"], [class*="label"], legend');
-    if (!le) continue;
-    const t = norm(le.innerText || le.textContent).replace(/^\\*\\s*|\\s*\\*$/g, '').toLowerCase();
-    if (t === needle || t.includes(needle)) {{
-      const trig = cont.querySelector(TRIGGER_SEL);
-      if (trig && __agyIsVisible(trig)) {{ el = trig; container = cont; break; }}
-    }}
-  }}
-  if (!el) {{
-    for (const le of __agyQueryAll('label')) {{
-      const t = norm(le.innerText || le.textContent).replace(/^\\*\\s*|\\s*\\*$/g, '').toLowerCase();
-      if (t === needle || t.includes(needle)) {{
-        const f = le.getAttribute('for');
-        if (f) {{ const tg = document.getElementById(f); if (tg) {{ el = tg; container = tg.closest('form, div'); break; }} }}
-        const nested = le.querySelector(TRIGGER_SEL);
-        if (nested) {{ el = nested; container = le; break; }}
-      }}
-    }}
-  }}
-}}
-if (!el) return {{ ok: false, error: sel ? `No select trigger matched selector '${{sel}}' (index=${{idx}}).` : `No select trigger found for label '${{lblArg}}'.` }};
+    def click_ref(sess, ref):
+        delivery = _eval_in_session(sess, _dom_expr("pageFinishRefClick", ref, True), await_promise=False)
+        return delivery if isinstance(delivery, dict) else {"ok": False, "error_code": "STALE_REF"}
 
-if ((el.tagName || '').toLowerCase() === 'select') {{
-  const opts = Array.from(el.options || []);
-  const multiEl = isMulti || !!el.multiple;
-  if (multiEl) for (const o of opts) o.selected = false;
-  const matched = [];
-  for (const t of optList) {{
-    const low = norm(t).toLowerCase();
-    let pick = opts.find(o => norm(o.textContent).toLowerCase() === low || String(o.value || '').toLowerCase() === low);
-    if (!pick && !exact) pick = opts.find(o => norm(o.textContent).toLowerCase().includes(low));
-    if (!pick) return {{ ok: false, error: `Option '${{t}}' not found in native <select>. Available: ${{opts.slice(0,12).map(o => norm(o.textContent)).join(', ')}}` }};
-    pick.selected = true;
-    matched.push(norm(pick.textContent));
-    if (!multiEl) {{
-      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
-      if (setter) setter.call(el, pick.value); else el.value = pick.value;
-    }}
-  }}
-  el.dispatchEvent(new Event('input', {{ bubbles: true, composed: true }}));
-  el.dispatchEvent(new Event('change', {{ bubbles: true, composed: true }}));
-  try {{ el.dispatchEvent(new FocusEvent('blur', {{ bubbles: false, composed: true }})); }} catch (_) {{}}
-  const selNow = Array.from(el.selectedOptions || []).map(o => norm(o.textContent));
-  return {{ ok: true, native_done: true, selected: matched, value_after: selNow.join(', '), tab_hidden: Boolean(document.hidden), tag: 'select' }};
-}}
-
-const clickTarget = el.querySelector('.ant-select-selector, [class*="select-selector"], [role="combobox"]') || el;
-try {{ clickTarget.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); }} catch (_) {{}}
-try {{ clickTarget.focus({{ preventScroll: true }}); }} catch (_) {{}}
-const r = clickTarget.getBoundingClientRect();
-const cx = r.left + r.width / 2;
-const cy = r.top + r.height / 2;
-const inViewport = r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx <= window.innerWidth && cy <= window.innerHeight;
-window.__wguiLastSelectTrigger = clickTarget;
-window.__wguiLastSelectContainer = clickTarget.closest('.ant-select, .el-select, .mtd-select, .ud__select, [class*="select"]') || container || clickTarget;
-const searchInp = (clickTarget.tagName && clickTarget.tagName.toLowerCase() === 'input' ? clickTarget : null) || window.__wguiLastSelectContainer.querySelector('input:not([readonly]):not([type="hidden"])');
-return {{
-  ok: true,
-  native_done: false,
-  tab_hidden: Boolean(document.hidden),
-  in_viewport: inViewport,
-  cx: cx,
-  cy: cy,
-  w: r.width,
-  h: r.height,
-  has_search_input: !!(searchInp && !searchInp.disabled),
-  tag: (clickTarget.tagName || '').toLowerCase(),
-}};
-}})()"""
-
-    def _find_opt_js(opt_text: str) -> str:
-        return f"""(() => {{
-{_JS_IS_VISIBLE}
-const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
-const needle = norm({json.dumps(opt_text)});
-const needleLow = needle.toLowerCase();
-const exact = {'true' if exact else 'false'};
-const OPT_SEL = '.ant-select-item-option, .ant-select-dropdown-menu-item, .ant-cascader-menu-item, .el-select-dropdown__item, .mtd-option, .ud__select__option, [role="option"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [class*="select-item"], [class*="select-option"], [class*="dropdown-item"], [class*="option-item"], li[class*="option"]';
-const all = [];
-function collect(root) {{
-  try {{ for (const el of root.querySelectorAll(OPT_SEL)) all.push(el); }} catch (_) {{}}
-  for (const el of root.querySelectorAll('*')) {{ if (el.shadowRoot) collect(el.shadowRoot); }}
-}}
-collect(document);
-const samples = [], matches = [], seen = new Set();
-for (const el of all) {{
-  if (seen.has(el) || !__agyIsVisible(el)) continue;
-  seen.add(el);
-  if (el.getAttribute('aria-disabled') === 'true' || String(el.className || '').includes('disabled')) continue;
-  const lbl = norm(el.innerText || el.textContent || el.getAttribute('title') || '');
-  if (!lbl || lbl.length > 200) continue;
-  if (samples.length < 12) samples.push(lbl);
-  const low = lbl.toLowerCase();
-  const isExact = low === needleLow;
-  if (exact && !isExact) continue;
-  if (!exact && !low.includes(needleLow)) continue;
-  const r = el.getBoundingClientRect();
-  matches.push({{ el, lbl, isExact, len: lbl.length, area: Math.max(1, r.width * r.height) }});
-}}
-if (!matches.length) return {{ found: false, tab_hidden: Boolean(document.hidden), visible_options: samples }};
-matches.sort((a, b) => (a.isExact !== b.isExact ? (a.isExact ? -1 : 1) : (a.len !== b.len ? a.len - b.len : a.area - b.area)));
-const ch = matches[0];
-try {{ ch.el.scrollIntoView({{ block: 'nearest', inline: 'center', behavior: 'instant' }}); }} catch (_) {{}}
-const r = ch.el.getBoundingClientRect();
-const cx = r.left + r.width / 2;
-const cy = r.top + r.height / 2;
-const inViewport = r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx <= window.innerWidth && cy <= window.innerHeight;
-window.__wguiLastSelectOption = ch.el;
-return {{ found: true, text: ch.lbl, exact_match: ch.isExact, tab_hidden: Boolean(document.hidden), in_viewport: inViewport, cx: cx, cy: cy, w: r.width, h: r.height }};
-}})()"""
-
-    read_back_js = r"""(() => {
-const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
-const cont = window.__wguiLastSelectContainer || window.__wguiLastSelectTrigger;
-if (!cont || !cont.isConnected) return '';
-const tags = Array.from(cont.querySelectorAll('.ant-select-selection-item, .el-select__tags-text, .mtd-select-tag, .ud__select__tag, [class*="selection-item"], [class*="select-value"], [class*="tag-content"]'))
-  .map(el => norm(el.innerText || el.textContent || el.getAttribute('title') || '')).filter(Boolean);
-if (tags.length) return Array.from(new Set(tags)).join(', ');
-const inp = cont.querySelector('input');
-if (inp && inp.value) return norm(inp.value);
-return norm(cont.innerText || cont.textContent || '').slice(0, 120);
-})()"""
+    read_back_js = _dom_expr("pageReadSelectValue")
 
     try:
         with CDPSession(ws_url, timeout=10.0) as sess:
@@ -2195,7 +1945,8 @@ return norm(cont.innerText || cont.textContent || '').slice(0, 120);
                     "bridge": "cdp",
                     "port": resolved_port,
                     "tab_id": tab["id"],
-                    "error": (prep.get("error") if isinstance(prep, dict) else "Failed to prepare select trigger."),
+                    **({"error_code": prep["error_code"]} if isinstance(prep, dict) and prep.get("error_code") else {}),
+                    "error": (prep.get("error") or "Select target unavailable." if isinstance(prep, dict) else "Failed to prepare select trigger."),
                 }
             tab_hidden = bool(prep.get("tab_hidden", False))
             if prep.get("native_done"):
@@ -2217,68 +1968,54 @@ return norm(cont.innerText || cont.textContent || '').slice(0, 120);
             trig_in_vp = bool(prep.get("in_viewport", pw > 0 and ph > 0))
             open_method = "dom_trigger_click"
             debugger_fallback_reason: str | None = None
-            if tab_hidden or (not trig_in_vp) or pw <= 0 or ph <= 0:
-                _eval_in_session(sess, _js_click_stored_slot("select_trigger"), await_promise=False)
-                debugger_fallback_reason = (
-                    "skipped_while_occluded"
-                    if tab_hidden
-                    else ("out_of_viewport" if not trig_in_vp else "invalid_coords")
-                )
+            if prep.get("already_open"):
+                open_method = "already_open"
+            elif tab_hidden or not trig_in_vp or prep.get("covered") or pw <= 0 or ph <= 0:
+                delivery = click_ref(sess, prep["ref"])
+                if not delivery.get("ok"):
+                    return delivery
+                if prep.get("covered") and not tab_hidden:
+                    open_method = "dom_trigger_retry"
+                    debugger_fallback_reason = "covered"
+                else:
+                    debugger_fallback_reason = "skipped_while_occluded" if tab_hidden else (
+                        "out_of_viewport" if not trig_in_vp else "invalid_coords")
             else:
                 ok_open, open_err, _nav = _dispatch_cdp_mouse_with_probe(
-                    sess, float(prep["cx"]), float(prep["cy"]), tab_hidden=tab_hidden, timeout_s=1.5
+                    sess, float(prep["cx"]), float(prep["cy"]), tab_hidden=tab_hidden, timeout_s=1.5,
+                    ref=prep.get("ref"),
                 )
+                if open_err == "ACTION_UNCERTAIN":
+                    return {"ok": False, "error_code": open_err, "do_not_retry": True}
+                if open_err == "STALE_REF":
+                    return {"ok": False, "error_code": open_err, "error": "Select trigger changed."}
                 if ok_open:
                     open_method = "cdp_input_mouse"
                 else:
                     debugger_fallback_reason = open_err or "dispatch_failed"
-                    _eval_in_session(sess, _js_click_stored_slot("select_trigger"), await_promise=False)
+                    delivery = click_ref(sess, prep["ref"])
+                    if not delivery.get("ok"):
+                        return delivery
                     open_method = "dom_trigger_fallback"
 
             picked: list[str] = []
             last_opt_method: str | None = None
-            dom_open_retried = False
-            for idx_opt, target_opt in enumerate(option_list):
+            for target_opt in option_list:
                 hit: dict[str, Any] | None = None
                 filtered_tried = False
-                poll_start = time.monotonic()
-                deadline = poll_start + 2.2
+                deadline = time.monotonic() + 2.2
+                find_js = _dom_expr("pageFindPortalOption", target_opt, exact, prep["ref"])
                 while time.monotonic() < deadline:
                     time.sleep(0.10)
-                    probe = _eval_in_session(sess, _find_opt_js(target_opt), await_promise=False)
+                    probe = _eval_in_session(sess, find_js, await_promise=False)
+                    if isinstance(probe, dict) and probe.get("error_code"):
+                        return {**probe, "selected_so_far": picked}
                     if isinstance(probe, dict) and probe.get("found"):
                         hit = probe
                         break
-                    vis_opts = probe.get("visible_options") if isinstance(probe, dict) else []
-                    if (
-                        idx_opt == 0
-                        and open_method == "cdp_input_mouse"
-                        and not dom_open_retried
-                        and (time.monotonic() - poll_start) >= 0.35
-                        and not vis_opts
-                    ):
-                        dom_open_retried = True
-                        try:
-                            _eval_in_session(sess, _js_click_stored_slot("select_trigger"), await_promise=False)
-                        except Exception:
-                            pass
-                        open_method = "dom_trigger_retry"
-                        time.sleep(0.12)
                     if not filtered_tried and prep.get("has_search_input") and (deadline - time.monotonic()) < 1.7:
                         filtered_tried = True
-                        filter_js = f"""(() => {{
-const cont = window.__wguiLastSelectContainer || window.__wguiLastSelectTrigger;
-if (!cont) return false;
-const inp = (cont.tagName && cont.tagName.toLowerCase() === 'input' ? cont : null) || cont.querySelector('input:not([readonly]):not([type="hidden"])');
-if (!inp || inp.disabled) return false;
-inp.focus();
-const prev = String(inp.value || '');
-const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-if (setter) setter.call(inp, {json.dumps(target_opt)}); else inp.value = {json.dumps(target_opt)};
-try {{ if (inp._valueTracker && typeof inp._valueTracker.setValue === 'function') inp._valueTracker.setValue(prev); }} catch (_) {{}}
-inp.dispatchEvent(new Event('input', {{ bubbles: true, composed: true }}));
-return true;
-}})()"""
+                        filter_js = _dom_expr("pageFilterSelectInput", target_opt, prep["ref"])
                         try:
                             _eval_in_session(sess, filter_js, await_promise=False)
                         except Exception:
@@ -2309,23 +2046,32 @@ return true;
                 hw, hh = float(hit.get("w") or 0), float(hit.get("h") or 0)
                 opt_in_vp = bool(hit.get("in_viewport", hw > 0 and hh > 0))
                 if opt_hidden or (not opt_in_vp) or hw <= 0 or hh <= 0:
-                    _eval_in_session(sess, _js_click_stored_slot("select_option"), await_promise=False)
+                    delivery = click_ref(sess, hit["ref"])
+                    if not delivery.get("ok"):
+                        return {**delivery, "selected_so_far": picked}
                     last_opt_method = "dom_option_click"
                 else:
                     ok_opt, opt_err, _nav = _dispatch_cdp_mouse_with_probe(
-                        sess, float(hit["cx"]), float(hit["cy"]), tab_hidden=opt_hidden, timeout_s=1.5
+                        sess, float(hit["cx"]), float(hit["cy"]), tab_hidden=opt_hidden, timeout_s=1.5,
+                        ref=hit.get("ref"),
                     )
+                    if opt_err == "ACTION_UNCERTAIN":
+                        return {"ok": False, "error_code": opt_err, "do_not_retry": True, "selected_so_far": picked}
+                    if opt_err == "STALE_REF":
+                        return {"ok": False, "error_code": opt_err, "error": "Option changed.", "selected_so_far": picked}
                     if ok_opt:
                         last_opt_method = "cdp_input_mouse"
                     else:
                         if not debugger_fallback_reason and opt_err:
                             debugger_fallback_reason = opt_err
-                        _eval_in_session(sess, _js_click_stored_slot("select_option"), await_promise=False)
+                        delivery = click_ref(sess, hit["ref"])
+                        if not delivery.get("ok"):
+                            return {**delivery, "selected_so_far": picked}
                         last_opt_method = "dom_option_fallback"
                 picked.append(str(hit.get("text") or target_opt))
                 time.sleep(0.10)
 
-            if is_multi:
+            if is_multi and not prep.get("already_open"):
                 esc_ok = False
                 if not tab_hidden:
                     try:
@@ -2343,8 +2089,8 @@ return true;
             val_after = ""
             try:
                 rb = _eval_in_session(sess, read_back_js, await_promise=False)
-                if isinstance(rb, str):
-                    val_after = rb
+                if isinstance(rb, dict):
+                    val_after = str(rb.get("value_after") or "")
             except Exception:
                 pass
         ok_out: dict[str, Any] = {
@@ -2392,671 +2138,7 @@ def set_date(
     if not values:
         return {"ok": False, "cdp_available": True, "error": "Provide non-empty date text (e.g. '2025-09' or '2025-09 ~ 2026-06') for action='set_date'."}
 
-    expr_template = r"""(async () => {
-__QUERY_DEEP__
-const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
-const waitTick = () => new Promise((resolve) => {
-  try {
-    const mc = new MessageChannel();
-    mc.port1.onmessage = () => resolve();
-    mc.port2.postMessage(0);
-  } catch (_) {
-    setTimeout(resolve, 0);
-  }
-});
-const waitRender = async (ms = 45) => {
-  if (document.hidden) {
-    await waitTick();
-    await waitTick();
-    return;
-  }
-  await new Promise((resolve) => { setTimeout(resolve, ms); });
-};
-function flushCalendarAnimations(rootEl) {
-  if (!rootEl || !rootEl.isConnected) return;
-  const targets = [rootEl];
-  try {
-    for (const child of rootEl.querySelectorAll('[class*="-enter"], [class*="-leave"], [class*="-appear"]')) targets.push(child);
-  } catch (_) {}
-  for (const el of targets) {
-    for (const evName of ['animationend', 'webkitAnimationEnd', 'transitionend']) {
-      try { el.dispatchEvent(new Event(evName, { bubbles: true })); } catch (_) {}
-    }
-  }
-}
-const sel = __SEL__;
-const lblArg = __LBL__;
-const values = __VALUES__;
-const idx = Math.max(0, __INDEX__);
-const pressEnter = __PRESS_ENTER__;
-
-const ENTER_ANIM_CLASS_RE = /(?:^|\s)[\w-]+-(?:enter|appear)(?:-active)?(?:\s|$)/;
-const LEAVE_ANIM_CLASS_RE = /(?:^|\s)[\w-]+-leave(?:-active|-to)?(?:\s|$)/;
-const HIDDEN_CAL_CLASS_RE = /\b(ant-calendar-picker-container-hidden|ant-picker-dropdown-hidden)\b/;
-
-function isVisible(el, allowEnterOpacityZero = false) {
-  if (!el || !el.isConnected) return false;
-  const r = el.getBoundingClientRect();
-  if (r.width <= 0 || r.height <= 0) return false;
-  let cur = el;
-  while (cur && cur.nodeType === 1) {
-    if (cur.hidden === true) return false;
-    const clsStr = typeof cur.className === 'string' ? cur.className : '';
-    if (HIDDEN_CAL_CLASS_RE.test(clsStr)) return false;
-    const cs = window.getComputedStyle(cur);
-    if (cs.display === 'none' || cs.visibility === 'hidden') return false;
-    if (parseFloat(cs.opacity || '1') <= 0) {
-      const isEntering = allowEnterOpacityZero || ENTER_ANIM_CLASS_RE.test(clsStr);
-      if (!isEntering) return false;
-    }
-    if (cur === document.body || cur === document.documentElement) break;
-    cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
-  }
-  return true;
-}
-
-function parseDateParts(raw) {
-  let s = norm(raw);
-  if (!s) return { kind: 'empty', canonical: '' };
-  s = s.replace(/年/g, '-').replace(/月/g, '-').replace(/日/g, '').replace(/[/.]/g, '-').replace(/-+$/g, '');
-  const mFull = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:\b|T|\s)/) || s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
-  if (mFull) {
-    const y = Number(mFull[1]), mo = Number(mFull[2]), d = Number(mFull[3]);
-    const pad2 = (n) => (n < 10 ? '0' + n : String(n));
-    return { kind: 'date', year: y, month: mo, day: d, canonical: `${y}-${pad2(mo)}-${pad2(d)}` };
-  }
-  const mYm = s.match(/^(\d{4})-(\d{1,2})$/);
-  if (mYm) {
-    const y = Number(mYm[1]), mo = Number(mYm[2]);
-    const pad2 = (n) => (n < 10 ? '0' + n : String(n));
-    return { kind: 'month', year: y, month: mo, canonical: `${y}-${pad2(mo)}` };
-  }
-  const mY = s.match(/^(\d{4})$/);
-  if (mY) return { kind: 'year', year: Number(mY[1]), canonical: mY[1] };
-  return { kind: 'raw', canonical: s.toLowerCase() };
-}
-
-function datesMatch(actual, expected) {
-  const a = parseDateParts(actual);
-  const e = parseDateParts(expected);
-  if (!a.canonical || !e.canonical) return false;
-  return a.canonical === e.canonical;
-}
-
-function readInputValues(inpList, expectedCount) {
-  const count = Math.max(1, Math.min(expectedCount, inpList.length));
-  const vals = [];
-  for (let i = 0; i < count; i++) vals.push(String(inpList[i].value || '').trim());
-  return vals;
-}
-
-function allValuesMatch(actualVals, expectedVals) {
-  if (!actualVals.length || !expectedVals.length) return false;
-  if (expectedVals.length > 1 && actualVals.length === 1) {
-    const parts = actualVals[0].split(/\s*(?:~|至|\bto\b)\s*/i).map(p => p.trim()).filter(Boolean);
-    if (parts.length >= expectedVals.length) return expectedVals.every((ev, i) => datesMatch(parts[i], ev));
-    return false;
-  }
-  if (actualVals.length < expectedVals.length) return false;
-  return expectedVals.every((ev, i) => datesMatch(actualVals[i], ev));
-}
-
-function getVisibleCalendarContainers(includeLeaving = false) {
-  return __agyQueryAll('.ant-calendar-picker-container, .ant-picker-dropdown, .el-picker-panel').filter((c) => {
-    const clsStr = typeof c.className === 'string' ? c.className : '';
-    if (!includeLeaving && LEAVE_ANIM_CLASS_RE.test(clsStr)) return false;
-    return isVisible(c, true);
-  });
-}
-
-function dispatchClick(el) {
-  if (!el) return;
-  try { el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' }); } catch (_) {}
-  const r = el.getBoundingClientRect();
-  const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-  const common = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 1 };
-  try { el.dispatchEvent(new PointerEvent('pointerdown', common)); } catch (_) {}
-  try { el.dispatchEvent(new MouseEvent('mousedown', common)); } catch (_) {}
-  try { el.dispatchEvent(new PointerEvent('pointerup', { ...common, buttons: 0 })); } catch (_) {}
-  try { el.dispatchEvent(new MouseEvent('mouseup', { ...common, buttons: 0 })); } catch (_) {}
-  try { el.click(); } catch (_) {}
-}
-
-const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-
-function setReactInputValue(inp, valStr, withEnter = false) {
-  const prev = String(inp.value || '');
-  try { inp.focus({ preventScroll: true }); } catch (_) { try { inp.focus(); } catch (_) {} }
-  if (setter) setter.call(inp, valStr); else inp.value = valStr;
-  try { if (inp._valueTracker && typeof inp._valueTracker.setValue === 'function') inp._valueTracker.setValue(prev); } catch (_) {}
-  try { inp.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, data: valStr, inputType: 'insertText' })); } catch (_) { inp.dispatchEvent(new Event('input', { bubbles: true, composed: true })); }
-  inp.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-  if (withEnter) {
-    inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, composed: true }));
-    inp.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, composed: true }));
-  }
-}
-
-function invokeReactOnChangeFallback(inp) {
-  try {
-    for (const k of Object.keys(inp)) {
-      if (k.startsWith('__reactEventHandlers') || k.startsWith('__reactProps')) {
-        const handlers = inp[k];
-        if (handlers && typeof handlers.onChange === 'function') {
-          handlers.onChange({
-            target: inp, currentTarget: inp, type: 'change',
-            persist: () => {}, preventDefault: () => {}, stopPropagation: () => {},
-          });
-          return true;
-        }
-      }
-    }
-  } catch (_) {}
-  return false;
-}
-
-function parseMonthNumber(str) {
-  const s = norm(str).toLowerCase();
-  const numM = s.match(/(\d{1,2})/);
-  if (numM) {
-    const n = Number(numM[1]);
-    if (n >= 1 && n <= 12) return n;
-  }
-  const cnMap = { '十二': 12, '十一': 11, '十': 10, '九': 9, '八': 8, '七': 7, '六': 6, '五': 5, '四': 4, '三': 3, '二': 2, '一': 1 };
-  for (const [k, v] of Object.entries(cnMap)) if (s.includes(k)) return v;
-  const enMap = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
-  for (const [k, v] of Object.entries(enMap)) if (s.includes(k)) return v;
-  return null;
-}
-
-function parseYearNumber(str) {
-  const m = norm(str).match(/(\d{4})/);
-  return m ? Number(m[1]) : null;
-}
-
-let inputs = [];
-if (sel) {
-  const found = __agyQueryAll(sel);
-  if (idx < found.length) {
-    const target = found[idx];
-    if ((target.tagName || '').toLowerCase() === 'input') {
-      inputs = [target];
-      if (values.length > 1) {
-        const wrap = target.closest('.ant-picker-range, .ant-calendar-picker, .el-date-editor--daterange, .el-date-editor--monthrange, [class*="range"]');
-        if (wrap) {
-          const multi = Array.from(wrap.querySelectorAll('input:not([type="hidden"])'));
-          if (multi.length >= 2) inputs = multi;
-        }
-      }
-    } else {
-      inputs = Array.from(target.querySelectorAll('input:not([type="hidden"])'));
-    }
-  }
-} else if (lblArg) {
-  const needle = norm(lblArg).toLowerCase();
-  const containers = __agyQueryAll('.ant-form-item, .el-form-item, .mtd-form-item, .ud__form-item, [class*="form-item"], [class*="formItem"], fieldset, .form-group');
-  for (const cont of containers) {
-    const le = cont.querySelector('label, .ant-form-item-label, .el-form-item__label, [class*="label"], legend');
-    if (!le) continue;
-    const t = norm(le.innerText || le.textContent).replace(/^\*\s*|\s*\*$/g, '').toLowerCase();
-    if (t === needle || t.includes(needle)) {
-      const fi = Array.from(cont.querySelectorAll('input:not([type="hidden"])')).filter(isVisible);
-      if (fi.length) { inputs = fi; break; }
-    }
-  }
-}
-if (!inputs.length) {
-  return {
-    ok: false,
-    set_date: false,
-    error: sel ? `No date input matched selector '${sel}' (index=${idx}).` : `No date input found for label '${lblArg}'.`,
-  };
-}
-
-const preExistingContainers = new Set(getVisibleCalendarContainers(false));
-const findNewlyOpenedContainer = () => {
-  const fresh = getVisibleCalendarContainers(false).filter(c => !preExistingContainers.has(c));
-  return fresh.length ? fresh[fresh.length - 1] : null;
-};
-
-async function closeOpenedPopups() {
-  const getAnyNew = () => getVisibleCalendarContainers(true).filter(c => !preExistingContainers.has(c));
-  let opened = getAnyNew();
-  if (!opened.length) return;
-  for (const c of opened) {
-    const clsStr = typeof c.className === 'string' ? c.className : '';
-    if (LEAVE_ANIM_CLASS_RE.test(clsStr)) flushCalendarAnimations(c);
-  }
-  await waitTick();
-  opened = getAnyNew();
-  if (!opened.length) return;
-
-  const blankEv = { bubbles: true, cancelable: true, composed: true, clientX: 1, clientY: 1, button: 0, buttons: 1 };
-  const outsideTargets = [];
-  if (document.body) outsideTargets.push(document.body);
-  try {
-    const topEl = document.elementFromPoint(1, 1);
-    if (topEl && topEl !== document.body && !opened.some(c => c.contains(topEl)) && !topEl.closest('button, a, input, select, textarea')) {
-      outsideTargets.push(topEl);
-    }
-  } catch (_) {}
-  for (const target of outsideTargets) {
-    try { target.dispatchEvent(new PointerEvent('pointerdown', blankEv)); } catch (_) {}
-    try { target.dispatchEvent(new MouseEvent('mousedown', blankEv)); } catch (_) {}
-    try { target.dispatchEvent(new PointerEvent('pointerup', { ...blankEv, buttons: 0 })); } catch (_) {}
-    try { target.dispatchEvent(new MouseEvent('mouseup', { ...blankEv, buttons: 0 })); } catch (_) {}
-    try { target.dispatchEvent(new MouseEvent('click', { ...blankEv, buttons: 0 })); } catch (_) {}
-  }
-
-  const escInit = { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, composed: true };
-  const escTargets = [document.activeElement, inputs[0], document, document.body];
-  for (const c of opened) {
-    const ci = c.querySelector('.ant-calendar-input, input');
-    if (ci) escTargets.unshift(ci);
-  }
-  for (const t of escTargets) {
-    if (!t) continue;
-    try { t.dispatchEvent(new KeyboardEvent('keydown', escInit)); } catch (_) {}
-    try { t.dispatchEvent(new KeyboardEvent('keyup', escInit)); } catch (_) {}
-  }
-  try { if (document.activeElement && typeof document.activeElement.blur === 'function') document.activeElement.blur(); } catch (_) {}
-  await waitTick();
-  for (const c of getAnyNew()) flushCalendarAnimations(c);
-  await waitRender(45);
-  for (const c of getAnyNew()) flushCalendarAnimations(c);
-  await waitTick();
-}
-
-async function navigateAntdV3MonthPanel(getPanelRoot, targetYear, targetMonth) {
-  const getMonthPanel = () => {
-    const panelRoot = getPanelRoot();
-    if (!panelRoot) return null;
-    return panelRoot.querySelector('.ant-calendar-month-panel') || panelRoot;
-  };
-  const getCurYear = () => {
-    const mp = getMonthPanel();
-    if (!mp) return null;
-    const yEl =
-      mp.querySelector('.ant-calendar-month-panel-year-select-content') ||
-      mp.querySelector('.ant-calendar-month-panel-year-select') ||
-      mp.querySelector('.ant-calendar-year-select');
-    return yEl ? parseYearNumber(yEl.innerText || yEl.textContent) : null;
-  };
-  let curYear = getCurYear();
-  const tryYearPanelJump = async () => {
-    const mp0 = getMonthPanel();
-    if (!mp0) return false;
-    const yearSelectBtn =
-      mp0.querySelector('.ant-calendar-month-panel-year-select') ||
-      mp0.querySelector('.ant-calendar-year-select');
-    if (!yearSelectBtn || !isVisible(yearSelectBtn)) return false;
-    dispatchClick(yearSelectBtn);
-    await waitRender(45);
-    for (let hop = 0; hop < 12; hop++) {
-      const panelRoot = getPanelRoot();
-      if (!panelRoot) return false;
-      const yp = panelRoot.querySelector('.ant-calendar-year-panel') || panelRoot;
-      let yearCells = Array.from(
-        yp.querySelectorAll('.ant-calendar-year-panel-cell:not(.ant-calendar-year-panel-last-decade-cell):not(.ant-calendar-year-panel-next-decade-cell) .ant-calendar-year-panel-year')
-      );
-      if (!yearCells.length) yearCells = Array.from(yp.querySelectorAll('.ant-calendar-year-panel-year'));
-      const hit = yearCells.find(el => parseYearNumber(el.innerText || el.textContent) === targetYear);
-      if (hit && isVisible(hit)) {
-        dispatchClick(hit);
-        await waitRender(55);
-        return true;
-      }
-      const decEl =
-        yp.querySelector('.ant-calendar-year-panel-decade-select-content') ||
-        yp.querySelector('.ant-calendar-year-panel-decade-select');
-      const decText = decEl ? norm(decEl.innerText || decEl.textContent) : '';
-      const decNums = decText.match(/\d{4}/g);
-      const startDec = decNums && decNums.length ? Number(decNums[0]) : curYear;
-      const btn = targetYear < startDec
-        ? yp.querySelector('.ant-calendar-year-panel-prev-decade-btn')
-        : yp.querySelector('.ant-calendar-year-panel-next-decade-btn');
-      if (!btn || !isVisible(btn)) break;
-      dispatchClick(btn);
-      await waitRender(35);
-    }
-    return false;
-  };
-  if (curYear !== null && curYear !== targetYear) {
-    if (Math.abs(targetYear - curYear) > 3) await tryYearPanelJump();
-    curYear = getCurYear();
-    for (let hop = 0; hop < 30 && curYear !== null && curYear !== targetYear; hop++) {
-      const mp = getMonthPanel();
-      if (!mp) break;
-      const btn = targetYear < curYear
-        ? (mp.querySelector('.ant-calendar-month-panel-prev-year-btn') || mp.querySelector('.ant-calendar-prev-year-btn'))
-        : (mp.querySelector('.ant-calendar-month-panel-next-year-btn') || mp.querySelector('.ant-calendar-next-year-btn'));
-      if (!btn || !isVisible(btn)) break;
-      dispatchClick(btn);
-      await waitRender(30);
-      const nextY = getCurYear();
-      if (nextY === curYear) break;
-      curYear = nextY;
-    }
-    curYear = getCurYear();
-    if (curYear !== null && curYear !== targetYear) await tryYearPanelJump();
-  }
-  const finalMp = getMonthPanel();
-  if (!finalMp) return false;
-  const monthCells = Array.from(finalMp.querySelectorAll('.ant-calendar-month-panel-month')).filter(isVisible);
-  let targetCell = null;
-  for (const c of monthCells) {
-    if (parseMonthNumber(c.innerText || c.textContent || c.getAttribute('title') || '') === targetMonth) {
-      targetCell = c;
-      break;
-    }
-  }
-  if (!targetCell && monthCells.length === 12 && targetMonth >= 1 && targetMonth <= 12) {
-    targetCell = monthCells[targetMonth - 1];
-  }
-  if (targetCell) {
-    const td = targetCell.closest('.ant-calendar-month-panel-cell');
-    if (td && td.classList.contains('ant-calendar-month-panel-cell-disabled')) return false;
-    dispatchClick(targetCell);
-    await waitRender(65);
-    return true;
-  }
-  return false;
-}
-
-async function navigateAntdV3DatePanelAndClickDay(getPanelRoot, targetYear, targetMonth, targetDay) {
-  const readYM = () => {
-    const panelRoot = getPanelRoot();
-    if (!panelRoot) return { year: null, month: null };
-    const yEl = panelRoot.querySelector('.ant-calendar-year-select');
-    const mEl = panelRoot.querySelector('.ant-calendar-month-select');
-    return {
-      year: yEl ? parseYearNumber(yEl.innerText || yEl.textContent) : null,
-      month: mEl ? parseMonthNumber(mEl.innerText || mEl.textContent) : null,
-    };
-  };
-  let ym = readYM();
-  for (let hop = 0; hop < 30 && ym.year !== null && ym.year !== targetYear; hop++) {
-    const panelRoot = getPanelRoot();
-    if (!panelRoot) break;
-    const btn = targetYear < ym.year
-      ? panelRoot.querySelector('.ant-calendar-prev-year-btn')
-      : panelRoot.querySelector('.ant-calendar-next-year-btn');
-    if (!btn || !isVisible(btn)) break;
-    dispatchClick(btn);
-    await waitRender(28);
-    const nextYm = readYM();
-    if (nextYm.year === ym.year) break;
-    ym = nextYm;
-  }
-  ym = readYM();
-  for (let hop = 0; hop < 14 && ym.month !== null && ym.month !== targetMonth; hop++) {
-    const panelRoot = getPanelRoot();
-    if (!panelRoot) break;
-    const btn = targetMonth < ym.month
-      ? panelRoot.querySelector('.ant-calendar-prev-month-btn')
-      : panelRoot.querySelector('.ant-calendar-next-month-btn');
-    if (!btn || !isVisible(btn)) break;
-    dispatchClick(btn);
-    await waitRender(28);
-    const nextYm = readYM();
-    if (nextYm.month === ym.month && nextYm.year === ym.year) break;
-    ym = nextYm;
-  }
-  const finalRoot = getPanelRoot();
-  if (!finalRoot) return false;
-  const cells = Array.from(
-    finalRoot.querySelectorAll('.ant-calendar-cell:not(.ant-calendar-last-month-cell):not(.ant-calendar-next-month-cell):not(.ant-calendar-disabled-cell) .ant-calendar-date')
-  ).filter(isVisible);
-  const dayStr = String(targetDay);
-  const hit = cells.find(el => norm(el.innerText || el.textContent) === dayStr);
-  if (hit) {
-    dispatchClick(hit);
-    await waitRender(65);
-    return true;
-  }
-  return false;
-}
-
-async function driveAntdV3Popup(popup, targetValues, targetInputs) {
-  const getLivePopup = () => findNewlyOpenedContainer() || (popup.isConnected ? popup : null);
-  const getLeftPanel = () => {
-    const p = getLivePopup();
-    return p ? (p.querySelector('.ant-calendar-range-left') || p) : null;
-  };
-  const getRightPanel = () => {
-    const p = getLivePopup();
-    return p ? (p.querySelector('.ant-calendar-range-right') || p) : null;
-  };
-
-  const isRange = Boolean(popup.querySelector('.ant-calendar-range, .ant-calendar-range-left')) || popup.classList.contains('ant-calendar-range');
-  if (isRange && targetValues.length >= 2) {
-    const pStart = parseDateParts(targetValues[0]);
-    const pEnd = parseDateParts(targetValues[1]);
-    if (pStart.kind === 'date' && pEnd.kind === 'date') {
-      await navigateAntdV3DatePanelAndClickDay(getLeftPanel, pStart.year, pStart.month, pStart.day);
-      await waitRender(90);
-      const leftPanel2 = getLeftPanel();
-      const lyEl = leftPanel2 && leftPanel2.querySelector('.ant-calendar-year-select');
-      const lmEl = leftPanel2 && leftPanel2.querySelector('.ant-calendar-month-select');
-      const lYear = lyEl ? parseYearNumber(lyEl.innerText || lyEl.textContent) : null;
-      const lMonth = lmEl ? parseMonthNumber(lmEl.innerText || lmEl.textContent) : null;
-      if (lYear === pEnd.year && lMonth === pEnd.month) {
-        await navigateAntdV3DatePanelAndClickDay(getLeftPanel, pEnd.year, pEnd.month, pEnd.day);
-      } else {
-        await navigateAntdV3DatePanelAndClickDay(getRightPanel, pEnd.year, pEnd.month, pEnd.day);
-      }
-      await waitRender(75);
-      const lpAfter = getLivePopup();
-      const okBtn = lpAfter && lpAfter.querySelector('.ant-calendar-ok-btn:not(.ant-calendar-ok-btn-disabled)');
-      if (okBtn && isVisible(okBtn)) { dispatchClick(okBtn); await waitRender(60); }
-      return 'antd_v3_range_picker';
-    }
-    if (pStart.kind === 'month' && pEnd.kind === 'month') {
-      const leftPanel = getLeftPanel();
-      if (leftPanel && leftPanel.querySelector('.ant-calendar-month-panel')) {
-        await navigateAntdV3MonthPanel(getLeftPanel, pStart.year, pStart.month);
-        await waitRender(90);
-        await navigateAntdV3MonthPanel(getRightPanel, pEnd.year, pEnd.month);
-        await waitRender(75);
-        return 'antd_v3_month_range_picker';
-      }
-    }
-  }
-
-  const firstParts = parseDateParts(targetValues[0]);
-  const isMonthPanel = Boolean(popup.querySelector('.ant-calendar-month, .ant-calendar-month-calendar, .ant-calendar-month-panel')) || popup.classList.contains('ant-calendar-month') || popup.classList.contains('ant-calendar-month-calendar');
-  if (isMonthPanel && (firstParts.kind === 'month' || firstParts.kind === 'date')) {
-    await navigateAntdV3MonthPanel(getLivePopup, firstParts.year, firstParts.month);
-    return 'antd_v3_month_picker';
-  }
-
-  if (firstParts.kind === 'date') {
-    const calInput = popup.querySelector('.ant-calendar-input');
-    if (calInput && isVisible(calInput)) {
-      const sample = String(targetInputs[0].value || targetInputs[0].getAttribute('placeholder') || calInput.getAttribute('placeholder') || '');
-      const sep = sample.includes('/') ? '/' : sample.includes('.') ? '.' : '-';
-      const formatted = firstParts.canonical.replace(/-/g, sep);
-      setReactInputValue(calInput, formatted, false);
-      await waitRender(45);
-      const getMatchingSelectedDay = () => {
-        const lp = getLivePopup();
-        if (!lp) return null;
-        const sd = lp.querySelector('.ant-calendar-selected-day .ant-calendar-date');
-        if (!sd || !isVisible(sd) || norm(sd.innerText || sd.textContent) !== String(firstParts.day)) return null;
-        const yEl = lp.querySelector('.ant-calendar-year-select');
-        const mEl = lp.querySelector('.ant-calendar-month-select');
-        const curY = yEl ? parseYearNumber(yEl.innerText || yEl.textContent) : null;
-        const curM = mEl ? parseMonthNumber(mEl.innerText || mEl.textContent) : null;
-        if (curY !== null && curY !== firstParts.year) return null;
-        if (curM !== null && curM !== firstParts.month) return null;
-        return sd;
-      };
-      let selDayEl = getMatchingSelectedDay();
-      if (!allValuesMatch(readInputValues(targetInputs, targetValues.length), targetValues) && !selDayEl) {
-        invokeReactOnChangeFallback(calInput);
-        await waitRender(45);
-        selDayEl = getMatchingSelectedDay();
-      }
-      if (!allValuesMatch(readInputValues(targetInputs, targetValues.length), targetValues)) {
-        if (selDayEl) {
-          dispatchClick(selDayEl);
-          await waitRender(60);
-        } else {
-          calInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, composed: true }));
-          calInput.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, composed: true }));
-          await waitRender(60);
-        }
-      }
-      const lpOk = getLivePopup();
-      const okBtn = lpOk && lpOk.querySelector('.ant-calendar-ok-btn:not(.ant-calendar-ok-btn-disabled)');
-      if (okBtn && isVisible(okBtn)) { dispatchClick(okBtn); await waitRender(55); }
-      if (allValuesMatch(readInputValues(targetInputs, targetValues.length), targetValues)) {
-        return 'antd_v3_date_input';
-      }
-    }
-    const livePopup = getLivePopup();
-    if (livePopup && isVisible(livePopup)) {
-      await navigateAntdV3DatePanelAndClickDay(getLivePopup, firstParts.year, firstParts.month, firstParts.day);
-      const lpOk2 = getLivePopup();
-      const okBtn = lpOk2 && lpOk2.querySelector('.ant-calendar-ok-btn:not(.ant-calendar-ok-btn-disabled)');
-      if (okBtn && isVisible(okBtn)) { dispatchClick(okBtn); await waitRender(55); }
-      return 'antd_v3_date_grid';
-    }
-  }
-  return 'antd_v3_unmatched';
-}
-
-const initialValues = readInputValues(inputs, values.length);
-if (allValuesMatch(initialValues, values)) {
-  return {
-    ok: true,
-    set_date: true,
-    method: 'already_matched',
-    values_after: initialValues,
-    value_after: initialValues.join(' ~ '),
-    tab_hidden: Boolean(document.hidden),
-  };
-}
-
-let methodUsed = 'direct_input';
-try {
-  const isAntdV3 = inputs.some(
-    el => el.classList.contains('ant-calendar-picker-input') || el.classList.contains('ant-calendar-range-picker-input') || Boolean(el.closest('.ant-calendar-picker'))
-  );
-  let directMatched = false;
-  if (!isAntdV3) {
-    for (let i = 0; i < Math.min(values.length, inputs.length); i++) {
-      const inp = inputs[i];
-      const v = String(values[i] ?? '').trim();
-      const wasRO = Boolean(inp.readOnly);
-      try { inp.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (_) {}
-      if (wasRO) inp.readOnly = false;
-      try { inp.focus({ preventScroll: true }); } catch (_) { try { inp.focus(); } catch (_) {} }
-      try { inp.click(); } catch (_) {}
-      setReactInputValue(inp, v, pressEnter);
-      try { inp.dispatchEvent(new FocusEvent('blur', { bubbles: false, composed: true })); } catch (_) {}
-      try { inp.dispatchEvent(new FocusEvent('focusout', { bubbles: true, composed: true })); } catch (_) {}
-      if (wasRO) inp.readOnly = true;
-    }
-    await waitRender(55);
-    directMatched = allValuesMatch(readInputValues(inputs, values.length), values);
-  }
-
-  if (!directMatched) {
-    const waitForPopup = async () => {
-      for (let t = 0; t < 4; t++) {
-        let p = findNewlyOpenedContainer();
-        if (p) {
-          flushCalendarAnimations(p);
-          await waitTick();
-          return findNewlyOpenedContainer() || p;
-        }
-        await waitTick();
-      }
-      const deadline = Date.now() + 450;
-      const maxPolls = document.hidden ? 2 : 10;
-      for (let i = 0; i < maxPolls && Date.now() < deadline; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        let p = findNewlyOpenedContainer();
-        if (p) {
-          flushCalendarAnimations(p);
-          await waitTick();
-          return findNewlyOpenedContainer() || p;
-        }
-      }
-      return null;
-    };
-
-    let popup = findNewlyOpenedContainer();
-    if (popup) {
-      flushCalendarAnimations(popup);
-      await waitTick();
-      popup = findNewlyOpenedContainer() || popup;
-    }
-    if (!popup) {
-      const trigger = inputs[0].closest('.ant-calendar-picker-input') || inputs[0].closest('.ant-calendar-picker') || inputs[0];
-      try { trigger.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (_) {}
-      dispatchClick(trigger);
-      popup = await waitForPopup();
-      if (!popup && trigger !== inputs[0]) {
-        dispatchClick(inputs[0]);
-        popup = await waitForPopup();
-      }
-    }
-    if (popup) {
-      methodUsed = await driveAntdV3Popup(popup, values, inputs);
-    } else if (isAntdV3) {
-      for (let i = 0; i < Math.min(values.length, inputs.length); i++) {
-        const inp = inputs[i];
-        const wasRO = Boolean(inp.readOnly);
-        if (wasRO) inp.readOnly = false;
-        setReactInputValue(inp, String(values[i] ?? '').trim(), pressEnter);
-        if (wasRO) inp.readOnly = true;
-      }
-      await waitRender(55);
-    }
-  }
-} finally {
-  await closeOpenedPopups();
-}
-
-await waitRender(45);
-const finalValues = readInputValues(inputs, values.length);
-const matched = allValuesMatch(finalValues, values);
-const expectedStr = values.length === 1 ? values[0] : values.join(' ~ ');
-const valueAfterStr = finalValues.join(' ~ ');
-
-if (!matched) {
-  return {
-    ok: false,
-    set_date: false,
-    error: 'value_unchanged',
-    expected: expectedStr,
-    expected_values: values,
-    value_after: valueAfterStr,
-    values_after: finalValues,
-    method: methodUsed,
-    tab_hidden: Boolean(document.hidden),
-  };
-}
-return {
-  ok: true,
-  set_date: true,
-  method: methodUsed,
-  values_after: finalValues,
-  value_after: valueAfterStr,
-  tab_hidden: Boolean(document.hidden),
-};
-})()"""
-    expr = (
-        expr_template
-        .replace("__QUERY_DEEP__", _JS_QUERY_DEEP)
-        .replace("__SEL__", json.dumps(selector) if selector else "null")
-        .replace("__LBL__", json.dumps(label) if label else "null")
-        .replace("__VALUES__", json.dumps(values))
-        .replace("__INDEX__", str(int(index)))
-        .replace("__PRESS_ENTER__", "true" if press_enter else "false")
-    )
+    expr = _dom_expr("pageSetDate", selector, label, values, index, press_enter)
     res = eval_js(expr, port=port, tab_id=tab_id, tab_url=tab_url, tab_title=tab_title, await_promise=True, timeout_ms=15000)
     if not res.get("ok"):
         return res
@@ -3081,6 +2163,266 @@ return {
     return res
 
 
+_FRAME_READS = frozenset({"extract_tables", "snapshot_page", "snapshot_form", "query_selector", "get_text", "wait_for"})
+
+
+def _frame_contexts(sess: CDPSession, deadline: float | None = None) -> dict[int, tuple[str | None, int]]:
+    """Enumerate default contexts in the page process and flattened OOPIF targets."""
+    end = deadline or time.monotonic() + 10.0
+
+    def budget() -> float:
+        left = end - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("Frame discovery timed out.")
+        return left
+
+    root = sess.send("Page.getFrameTree", timeout=budget())["frameTree"]["frame"]["id"]
+    queue: list[str | None] = [None]
+    seen = set()
+    while queue:
+        target = queue.pop(0)
+        if target in seen:
+            continue
+        seen.add(target)
+        sess.send("Target.setAutoAttach", {
+            "autoAttach": True, "waitForDebuggerOnStart": False, "flatten": True,
+            "filter": [{"type": "iframe", "exclude": False}, {"exclude": True}],
+        }, session_id=target, timeout=budget())
+        sess.send("Page.enable", session_id=target, timeout=budget())
+        sess.send("Runtime.enable", session_id=target, timeout=budget())
+        for event in sess.events:
+            if event.get("method") != "Target.attachedToTarget":
+                continue
+            sid = event["params"]["sessionId"]
+            if sid not in seen and sid not in queue:
+                queue.append(sid)
+        if len(seen) + len(queue) > 128:
+            raise RuntimeError("Frame count exceeds the safety bound (128).")
+    frames: dict[int, tuple[str | None, int]] = {}
+    for ev in sess.events:
+        if ev.get("method") == "Runtime.executionContextCreated":
+            ctx = ev["params"]["context"]
+            aux = ctx.get("auxData", {})
+            fid = aux.get("frameId")
+            if not fid or not aux.get("isDefault"):
+                continue
+            # Derive a stable decimal frame key, never use traversal position.
+            number = 0 if fid == root else int(hashlib.sha256(fid.encode()).hexdigest()[:10], 16) + 1
+            if number in frames and frames[number] != (ev.get("sessionId"), ctx["id"]):
+                raise RuntimeError("Frame context changed during enumeration; refresh snapshot_page.")
+            frames[number] = (ev.get("sessionId"), ctx["id"])
+            if len(frames) > 128:
+                raise RuntimeError("Frame count exceeds the safety bound (128).")
+    return frames
+
+
+def _prefix_frame(value: dict[str, Any], number: int) -> dict[str, Any]:
+    value["frame_id"] = number
+    if number:
+        for key in ("nodes", "fields", "buttons", "elements", "matches"):
+            for node in value.get(key, []):
+                if re.fullmatch(r"@e\d+", str(node.get("ref", ""))):
+                    node["ref"] = f"@f{number}:{node['ref'][1:]}"
+    return value
+
+
+def _evaluate_frames(sess: CDPSession, action: str, params: dict[str, Any],
+                     target: int | None, timeout: float, cancelled=None) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    if target == 0:
+        sess.send("Page.enable", timeout=timeout)
+        frames = {0: (None, None)}
+    else:
+        frames = _frame_contexts(sess, deadline)
+    if target is not None and target not in frames:
+        return {"ok": False, "error_code": "STALE_REF", "error": "No matching frame. Refresh snapshot_page."}
+    pending = {}
+    wait_id = os.urandom(12).hex() if action == "wait_for" else None
+    if wait_id:
+        params = dict(params, waitId=wait_id, observeFrames=target is None)
+    collect_id = os.urandom(12).hex() if action == "scroll_collect" else None
+    if collect_id:
+        params = dict(params, collectionId=collect_id)
+        if cancelled and (payload := cancelled()):
+            return payload
+    expression = _dom_expr("pageCommand", action, params)
+    # Issue all evaluations before awaiting responses. A slow iframe must not
+    # delay a positive wait in another frame or multiply the overall deadline.
+    for number, (session_id, context) in frames.items():
+        if target is not None and number != target:
+            continue
+        sess._req_id += 1
+        pending[sess._req_id] = number
+        msg: dict[str, Any] = {"id": sess._req_id, "method": "Runtime.evaluate", "params": {
+            "expression": expression, "awaitPromise": True, "returnByValue": True,
+            "userGesture": action not in _FRAME_READS and action not in ("_fingerprint", "scroll_collect"),
+        }}
+        if context is not None:
+            msg["params"]["contextId"] = context
+        if session_id:
+            msg["sessionId"] = session_id
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Frame dispatch timed out.")
+        sess._ws.send_text(json.dumps(msg))
+    results = []
+    gone_only = params.get("text_gone") and not any(params.get(k) for k in ("text", "selector", "url_contains"))
+    try:
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Frame evaluation timed out.")
+            if collect_id and cancelled:
+                if payload := cancelled():
+                    return payload
+                # Poll only between complete frames. A timed out recv in the
+                # middle of a WebSocket frame would corrupt the stream.
+                if not sess._ws._buf and not select.select([sess._ws._sock], [], [], min(remaining, .05))[0]:
+                    continue
+            reply = json.loads(sess._ws.recv_text(timeout=remaining))
+            if reply.get("method") == "Page.javascriptDialogOpening":
+                dialog = reply.get("params") or {}
+                raise BrowserDialogBlockedError(dialog.get("type"), dialog.get("message"))
+            if action == "wait_for" and reply.get("method") == "Target.detachedFromTarget":
+                return {"ok": False, "error_code": "PAGE_NAVIGATED", "error": "A frame was replaced."}
+            if reply.get("id") not in pending:
+                continue
+            number = pending.pop(reply["id"])
+            raw = reply.get("result") or {}
+            value = (raw.get("result") or {}).get("value")
+            if not isinstance(value, dict):
+                detail = (reply.get("error") or raw.get("exceptionDetails") or {})
+                reason = detail.get("message") or detail.get("text") or "Frame context unavailable"
+                value = {"ok": False, "error": reason, "error_code": "PAGE_NAVIGATED"
+                         if _is_nav_destroyed_error(reason) else "FRAME_UNAVAILABLE"}
+            _prefix_frame(value, number)
+            if target is not None:
+                return value
+            if action == "wait_for" and (value.get("error_code") == "PAGE_NAVIGATED" or
+                                         (value.get("matched") and not gone_only)):
+                return value
+            results.append(value)
+    finally:
+        if (wait_id or collect_id) and pending:
+            registry = "windows-gui.waiters" if wait_id else "windows-gui.collect.cancel"
+            cancel = f'globalThis[Symbol.for("{registry}")]?.get("{wait_id or collect_id}")?.()'
+            cleanup_end = time.monotonic() + .25
+            for number in pending.values():
+                if time.monotonic() >= cleanup_end:
+                    break
+                sid, ctx = frames[number]
+                try:
+                    cleanup = {"expression": cancel}
+                    if ctx is not None:
+                        cleanup["contextId"] = ctx
+                    sess.send("Runtime.evaluate", cleanup, timeout=.15, session_id=sid)
+                except (OSError, RuntimeError):
+                    pass
+    results.sort(key=lambda frame: frame["frame_id"])
+    if not results:
+        return {"ok": False, "error": "No scriptable frames."}
+    if action == "wait_for":
+        return (next((r for r in results if not r.get("ok")), None) or
+                next((r for r in results if not r.get("matched")), results[0]))
+    return {"ok": any(r.get("ok") for r in results), "frame_count": len(results), "frames": results}
+
+
+def page_command(action: str, params: dict[str, Any], *, port: int | None = None,
+                 tab_id: str | None = None, tab_title: str | None = None,
+                 tab_url: str | None = None, cancelled=None) -> dict[str, Any]:
+    """Shared command for semantic snapshots, references, waits and child frames."""
+    params = dict(params)
+    frame_id = params.pop("frame_id", None)
+    all_frames = params.pop("all_frames", False)
+    timeout = max(1, min(32, params.get("timeout_ms", 15000) / 1000 + 1))
+    match = re.fullmatch(r"@f(\d+):(e\d+)", str(params.get("selector", "")))
+    if match:
+        frame_id, all_frames = int(match[1]), False
+        params["selector"] = "@" + match[2]
+    if action == "click" and not all_frames:
+        return click_selector(params["selector"], params.get("index", 0), port=port, tab_id=tab_id,
+                              tab_title=tab_title, tab_url=tab_url, frame_id=frame_id)
+    if not frame_id and not all_frames and action not in ("extract_tables", "scroll_collect", "_fingerprint"):
+        res = eval_js(_dom_expr("pageCommand", action, params), port=port, tab_id=tab_id, tab_url=tab_url,
+                      tab_title=tab_title, await_promise=True, timeout_ms=int(timeout * 1000),
+                      _retry_read=action in _FRAME_READS)
+        if res.get("ok"):
+            result = res.pop("value", None)
+            if isinstance(result, dict):
+                res.update(result)
+            else:
+                res.update(ok=False, error="No page result.")
+        return res
+    if all_frames and action not in _FRAME_READS:
+        return {"ok": False, "error": "Cannot broadcast an action. Specify one frame reference."}
+    resolved, tab, error = _pick_tab(port=port, tab_id=tab_id, tab_url=tab_url, tab_title=tab_title)
+    if error is not None:
+        return error
+    assert tab and resolved
+    try:
+        # Keep protocol subscriptions off pooled eval sockets.
+        with CDPSession(tab["ws_url"], timeout=timeout) as sess:
+            result = _evaluate_frames(sess, action, params, None if all_frames else int(frame_id or 0),
+                                      timeout, cancelled)
+        return {"bridge": "cdp", "port": resolved, "tab_id": tab["id"], "cdp_available": True, **result}
+    except BrowserDialogBlockedError as exc:
+        return _dialog_blocked_payload(exc, resolved, tab["id"], action)
+    except (OSError, ValueError, RuntimeError, KeyError) as exc:
+        return {"ok": False, "bridge": "cdp", "error": str(exc), "tab_id": tab["id"],
+                "error_code": "PAGE_NAVIGATED" if _is_nav_destroyed_error(str(exc)) else "FRAME_UNAVAILABLE"}
+
+
+def with_action_diff(perform, *, frame_id=None, cancelled=None, **target) -> dict[str, Any]:
+    """Pin one tab across both probes. Never retry an action after a failed observation."""
+    port, tab, error = _pick_tab(**target)
+    if error:
+        return error
+    fixed = {"port": port, "tab_id": tab["id"]}
+    params = {"frame_id": frame_id, "timeout_ms": 1800}
+
+    def probe():
+        try:
+            result = page_command("_fingerprint", params, **fixed)
+            return result.get("fingerprint") if result.get("ok") else None
+        except (OSError, ValueError, RuntimeError):
+            return None
+
+    before = probe()
+    if cancelled and (payload := cancelled()):
+        return payload
+    result = perform(**fixed)
+    if not result.get("ok"):
+        return result
+    if before:
+        time.sleep(.12)
+        after = probe()
+        if after:
+            changed = [v for v in after.get("fallback", []) if v not in before.get("descriptions", [])]
+            errors = dict.fromkeys(after["errors"] + changed)
+            result["diff"] = {
+                "url_changed": before["url"] != after["url"],
+                "new_dialogs": len(set(after["dialogs"]) - set(before["dialogs"])),
+                "closed_dialogs": len(set(before["dialogs"]) - set(after["dialogs"])),
+                "validation_errors_added": [v for v in errors if v not in before["errors"]],
+                "toasts": [v for v in after["toasts"] if v not in before["toasts"]],
+            }
+            return result
+    result.update(diff=None, diff_error="Observation unavailable. Check the tab without repeating the action.")
+    return result
+
+
+def extract_tables(*, port=None, tab_id=None, tab_url=None, tab_title=None, **params):
+    return page_command("extract_tables", params, port=port, tab_id=tab_id, tab_url=tab_url, tab_title=tab_title)
+
+
+def scroll_collect(*, port=None, tab_id=None, tab_url=None, tab_title=None, **params):
+    return page_command("scroll_collect", params, port=port, tab_id=tab_id, tab_url=tab_url, tab_title=tab_title)
+
+
+def snapshot_page(port: int | None = None, tab_id: str | None = None, tab_url: str | None = None,
+                  tab_title: str | None = None, **options: Any) -> dict[str, Any]:
+    return page_command("snapshot_page", options, port=port, tab_id=tab_id, tab_url=tab_url, tab_title=tab_title)
+
+
 def snapshot_form(
     selector: str | None = None,
     limit: int = 80,
@@ -3089,140 +2431,8 @@ def snapshot_form(
     tab_url: str | None = None,
     tab_title: str | None = None,
 ) -> dict[str, Any]:
-    scope_js = json.dumps(selector) if selector else "null"
-    cap = max(1, min(150, int(limit or 80)))
-    expr = f"""(() => {{
-{_JS_QUERY_DEEP}
-{_JS_IS_VISIBLE}
-const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
-const cssEsc = (s) => (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(s) : String(s).replace(/([^\\w-])/g, '\\\\$1');
-function buildSel(el) {{
-  if (el.id) {{
-    const s = '#' + cssEsc(el.id);
-    try {{ if (document.querySelectorAll(s).length === 1) return s; }} catch (_) {{}}
-  }}
-  const tag = (el.tagName || '').toLowerCase();
-  const nm = el.getAttribute('name');
-  if (nm) {{
-    const s = `${{tag}}[name="${{nm.replace(/"/g, '\\\\"')}}"]`;
-    try {{ if (document.querySelectorAll(s).length === 1) return s; }} catch (_) {{}}
-  }}
-  const parts = [];
-  let cur = el, depth = 0;
-  while (cur && cur.nodeType === 1 && cur !== document.body && depth < 4) {{
-    if (cur.id) {{ parts.unshift('#' + cssEsc(cur.id)); break; }}
-    const t = cur.tagName.toLowerCase();
-    let nth = 1, sib = cur.previousElementSibling;
-    while (sib) {{ if (sib.tagName === cur.tagName) nth++; sib = sib.previousElementSibling; }}
-    parts.unshift(`${{t}}:nth-of-type(${{nth}})`);
-    cur = cur.parentElement; depth++;
-  }}
-  return parts.join(' > ') || tag;
-}}
-function findContainer(el) {{
-  return el.closest('.ant-form-item, .ud__form-item, .atsx-form-item, [class*="form-item"], [class*="formItem"], [class*="field-wrapper"], [class*="FormItem"], fieldset, .form-group');
-}}
-function extractLabel(el, container) {{
-  if (el.id) {{
-    try {{ const l = document.querySelector(`label[for="${{cssEsc(el.id)}}"]`); if (l) {{ const t = norm(l.innerText || l.textContent); if (t) return t.slice(0, 80); }} }} catch (_) {{}}
-  }}
-  const wl = el.closest('label');
-  if (wl) {{ const c = wl.cloneNode(true); c.querySelectorAll('input,textarea,select').forEach(n => n.remove()); const t = norm(c.textContent); if (t) return t.slice(0, 80); }}
-  const al = norm(el.getAttribute('aria-label') || '');
-  if (al) return al.slice(0, 80);
-  if (container) {{
-    const ln = container.querySelector('label, .ant-form-item-label, [class*="form-item-label"], [class*="label"], [class*="title"], legend');
-    if (ln && !ln.contains(el)) {{ const t = norm(ln.innerText || ln.textContent); if (t && t.length <= 80) return t; }}
-  }}
-  return norm(el.getAttribute('placeholder') || el.getAttribute('name') || el.id || '').slice(0, 80);
-}}
-function extractRequired(el, container, lbl) {{
-  if (el.required || el.getAttribute('aria-required') === 'true') return true;
-  if (lbl && (lbl.startsWith('*') || lbl.endsWith('*'))) return true;
-  if (container && container.querySelector('.ant-form-item-required, [class*="required"]')) return true;
-  return false;
-}}
-function extractError(el, container) {{
-  const eid = el.getAttribute('aria-errormessage');
-  if (eid) {{ const n = document.getElementById(eid); if (n && __agyIsVisible(n)) {{ const t = norm(n.innerText || n.textContent); if (t) return t.slice(0, 120); }} }}
-  if (container) {{
-    const en = container.querySelector('.ant-form-item-explain-error, [role="alert"], [class*="error-msg"], [class*="error-tip"], [class*="errorMessage"], [class*="invalid-feedback"], [class*="field-error"]');
-    if (en && __agyIsVisible(en)) {{ const t = norm(en.innerText || en.textContent); if (t) return t.slice(0, 120); }}
-  }}
-  return el.getAttribute('aria-invalid') === 'true' ? 'invalid' : '';
-}}
-const scopeSel = {scope_js};
-const root = scopeSel ? (__agyQueryAll(scopeSel)[0] || null) : document;
-if (!root) return {{ found: false }};
-const CONTROL_SEL = 'input:not([type="hidden"]):not([type="button"]):not([type="submit"]):not([type="reset"]), textarea, select, [contenteditable="true"], [role="combobox"], [role="textbox"], [role="checkbox"], [role="radio"], [role="switch"]';
-const BUTTON_SEL = 'button, input[type="submit"], input[type="button"], [role="button"]';
-const allC = [], allB = [];
-function collect(node) {{
-  try {{ for (const el of node.querySelectorAll(CONTROL_SEL)) allC.push(el); }} catch (_) {{}}
-  try {{ for (const el of node.querySelectorAll(BUTTON_SEL)) allB.push(el); }} catch (_) {{}}
-  for (const el of node.querySelectorAll('*')) {{ if (el.shadowRoot) collect(el.shadowRoot); }}
-}}
-collect(root);
-const fields = [], seen = new Set();
-for (const el of allC) {{
-  if (fields.length >= {cap}) break;
-  if (seen.has(el)) continue;
-  const tag = (el.tagName || '').toLowerCase();
-  const type = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : (tag === 'textarea' || tag === 'select' ? tag : (el.getAttribute('role') || 'contenteditable'));
-  const vis = __agyIsVisible(el);
-  if (!vis && type !== 'file') continue;
-  if (tag !== 'input' && tag !== 'textarea' && tag !== 'select' && el.querySelector('input, textarea, select')) continue;
-  seen.add(el);
-  const cont = findContainer(el);
-  const lbl = extractLabel(el, cont);
-  let val = '';
-  if (type === 'password') val = el.value ? '***' : '';
-  else if (type === 'checkbox' || type === 'radio' || type === 'switch') val = ((tag === 'input' ? el.checked : el.getAttribute('aria-checked') === 'true') ? (el.value && el.value !== 'on' ? String(el.value) : 'checked') : '');
-  else if (type === 'file') val = el.files && el.files.length ? Array.from(el.files).map(f => f.name).join(', ') : '';
-  else if (tag === 'select') {{ const o = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null; val = o ? norm(o.textContent) : String(el.value || ''); }}
-  else if (tag === 'input' || tag === 'textarea') val = String(el.value || '');
-  else val = norm(el.innerText || el.textContent || '');
-  const item = {{ index: fields.length, selector: buildSel(el), label: lbl.replace(/^\\*\\s*|\\s*\\*$/g, ''), required: extractRequired(el, cont, lbl), type, value: val.slice(0, 120), error: extractError(el, cont) }};
-  const ph = norm(el.getAttribute('placeholder') || '');
-  if (ph && ph !== item.label) item.placeholder = ph.slice(0, 80);
-  if (el.disabled || el.getAttribute('aria-disabled') === 'true') item.disabled = true;
-  if (type === 'file' && !vis) item.hidden_file_input = true;
-  if (tag === 'select' && el.options && el.options.length) item.options = Array.from(el.options).slice(0, 12).map(o => norm(o.textContent)).filter(Boolean);
-  fields.push(item);
-}}
-const buttons = [], seenB = new Set();
-for (const b of allB) {{
-  if (buttons.length >= 25) break;
-  if (seenB.has(b) || !__agyIsVisible(b)) continue;
-  seenB.add(b);
-  const txt = norm((b.tagName || '').toLowerCase() === 'input' ? (b.value || b.getAttribute('aria-label') || '') : (b.innerText || b.textContent || b.getAttribute('aria-label') || ''));
-  if (!txt) continue;
-  const bo = {{ selector: buildSel(b), text: txt.slice(0, 60) }};
-  if (b.disabled || b.getAttribute('aria-disabled') === 'true') bo.disabled = true;
-  buttons.push(bo);
-}}
-return {{ found: true, url: location.href, title: document.title || '', tab_hidden: Boolean(document.hidden), field_count: fields.length, fields, button_count: buttons.length, buttons }};
-}})()"""
-    res = eval_js(expr, port=port, tab_id=tab_id, tab_url=tab_url, tab_title=tab_title, await_promise=False)
-    if not res.get("ok"):
-        return res
-    val = res.pop("value") or {}
-    if not val.get("found"):
-        return {"ok": False, "cdp_available": True, "port": res.get("port"), "tab_id": res.get("tab_id"), "error": f"Scope selector {selector!r} not found."}
-    tab_hidden = bool(val.get("tab_hidden", res.get("tab_hidden", False)))
-    field_count = val.get("field_count", 0)
-    res.update(
-        url=val.get("url", ""),
-        title=val.get("title", ""),
-        tab_hidden=tab_hidden,
-        field_count=field_count,
-        fields=val.get("fields") or [],
-        button_count=val.get("button_count", 0),
-        buttons=val.get("buttons") or [],
-    )
-    if tab_hidden and field_count == 0:
-        res["hint"] = "tab_occluded_throttled"
-    return res
+    return _dom_read("pageSnapshotForm", selector, limit,
+                     port=port, tab_id=tab_id, tab_url=tab_url, tab_title=tab_title)
 
 
 def wait_for_probe(
@@ -3235,29 +2445,8 @@ def wait_for_probe(
     tab_url: str | None = None,
     tab_title: str | None = None,
 ) -> dict[str, Any]:
-    expr = f"""(() => {{
-{_JS_QUERY_DEEP}
-{_JS_IS_VISIBLE}
-const sel = {json.dumps(selector) if selector else 'null'};
-const txt = {json.dumps(text) if text else 'null'};
-const txtGone = {json.dumps(text_gone) if text_gone else 'null'};
-const urlSub = {json.dumps(url_contains) if url_contains else 'null'};
-const curUrl = location.href || '';
-const curTitle = document.title || '';
-let bodyText = null;
-const getBody = () => {{ if (bodyText === null) bodyText = String((document.body && (document.body.innerText || document.body.textContent)) || ''); return bodyText; }};
-const selector_matched = sel ? __agyQueryAll(sel).some(el => __agyIsVisible(el)) : true;
-const text_matched = txt ? getBody().includes(txt) : true;
-const text_gone_matched = txtGone ? !getBody().includes(txtGone) : true;
-const url_matched = urlSub ? curUrl.toLowerCase().includes(urlSub.toLowerCase()) : true;
-return {{ matched: !!(selector_matched && text_matched && text_gone_matched && url_matched), selector_matched, text_matched, text_gone_matched, url_matched, tab_hidden: Boolean(document.hidden), url: curUrl, title: curTitle }};
-}})()"""
-    res = eval_js(expr, port=port, tab_id=tab_id, tab_url=tab_url, tab_title=tab_title, await_promise=False, timeout_ms=3500)
-    if not res.get("ok"):
-        return res
-    val = res.pop("value") or {}
-    res.update(val)
-    return res
+    return _dom_read("pageWaitForProbe", selector, text, text_gone, url_contains, timeout_ms=3500,
+                     port=port, tab_id=tab_id, tab_url=tab_url, tab_title=tab_title)
 
 
 def get_text(
@@ -3269,60 +2458,8 @@ def get_text(
     tab_url: str | None = None,
     tab_title: str | None = None,
 ) -> dict[str, Any]:
-    sel_js = json.dumps(selector) if selector else "null"
-    expr = f"""(() => {{
-{_JS_QUERY_DEEP}
-const sel = {sel_js};
-const root = sel ? (__agyQueryAll(sel)[0] || null) : (document.body || document.documentElement);
-if (!root) return {{ found: false, text: '', links: [] }};
-const raw = (root.innerText || root.textContent || '').trim();
-const links = [];
-if ({'true' if include_links else 'false'}) {{
-  const seen = new Set();
-  for (const a of root.querySelectorAll('a[href]')) {{
-    const url = a.href || a.getAttribute('href') || '';
-    const txt = (a.innerText || a.textContent || '').trim().slice(0, 120);
-    const key = txt + '|' + url;
-    if (url && !seen.has(key)) {{
-      seen.add(key);
-      links.push({{ text: txt, url }});
-      if (links.length >= 200) break;
-    }}
-  }}
-}}
-return {{
-  found: true,
-  title: document.title || '',
-  url: location.href || '',
-  tab_hidden: Boolean(document.hidden),
-  total_chars: raw.length,
-  truncated: raw.length > {int(max_chars)},
-  text: raw.slice(0, {int(max_chars)}),
-  links,
-}};
-}})()"""
-    res = eval_js(expr, port=port, tab_id=tab_id, tab_url=tab_url, tab_title=tab_title, await_promise=False)
-    if not res.get("ok"):
-        return res
-    val = res.pop("value") or {}
-    if not val.get("found"):
-        return {"ok": False, "cdp_available": True, "port": res["port"], "tab_id": res["tab_id"], "error": f"Selector {selector!r} not found."}
-    tab_hidden = bool(val.get("tab_hidden", res.get("tab_hidden", False)))
-    total_chars = int(val.get("total_chars", 0) or 0)
-    res.update(
-        title=val.get("title", ""),
-        url=val.get("url", ""),
-        tab_hidden=tab_hidden,
-        char_count=len(val.get("text", "")),
-        total_chars=total_chars,
-        truncated=bool(val.get("truncated")),
-        text=val.get("text", ""),
-        link_count=len(val.get("links") or []),
-        links=val.get("links") or [],
-    )
-    if tab_hidden and total_chars < 40:
-        res["hint"] = "tab_occluded_throttled"
-    return res
+    return _dom_read("pageGetText", selector, include_links, max_chars,
+                     port=port, tab_id=tab_id, tab_url=tab_url, tab_title=tab_title)
 
 
 def network_entries(
@@ -3356,9 +2493,9 @@ const res = performance.getEntriesByType('resource').slice(-{max(1, min(200, int
   transfer_size: e.transferSize || 0,
   response_status: e.responseStatus || null,
 }}));
-return {{ navigation: nav, resources: res }};
+return {{ navigation: nav, resources: res, tab_hidden: Boolean(document.hidden) }};
 }})()"""
-    res = eval_js(expr, port=port, tab_id=tab_id, tab_url=tab_url, tab_title=tab_title, await_promise=False)
+    res = eval_js(expr, port=port, tab_id=tab_id, tab_url=tab_url, tab_title=tab_title, await_promise=False, _retry_read=True)
     if not res.get("ok"):
         return res
     val = res.pop("value") or {}
@@ -3554,16 +2691,22 @@ class _CdpWakeSession:
         self._ws = ws
         try:
             ws.connect()
+            if self._stop_event.is_set():
+                return
             try:
                 self._send_sync(ws, "Page.enable", timeout=1.2)
                 self.page_enabled = True
             except Exception:
                 pass
+            if self._stop_event.is_set():
+                return
             try:
                 self._send_sync(ws, "Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=1.0)
                 self.focus_emulated = True
             except Exception:
                 pass
+            if self._stop_event.is_set():
+                return
             self._send_sync(
                 ws,
                 "Page.startScreencast",
@@ -3650,9 +2793,13 @@ def wake_tab(
     tab_url: str | None = None,
     tab_title: str | None = None,
     timeout_ms: int = 15000,
+    *, _navigation: tuple[dict[str, Any], float] | None = None,
 ) -> dict[str, Any]:
     """Wake an occluded background Chromium tab via low-res Page.startScreencast + focus emulation."""
-    resolved_port, tab, err = _pick_tab(port=port, tab_id=tab_id, tab_url=tab_url, tab_title=tab_title)
+    if _navigation:
+        resolved_port, tab, err = port, _navigation[0], None
+    else:
+        resolved_port, tab, err = _pick_tab(port=port, tab_id=tab_id, tab_url=tab_url, tab_title=tab_title)
     if err is not None:
         return err
     assert tab is not None and resolved_port is not None
@@ -3685,14 +2832,29 @@ def wake_tab(
             _WAKE_SESSIONS[key] = sess
             started_new = True
     if started_new:
-        ok, start_err = sess.start(wait_timeout=4.0)
+        # start() can also join a failed worker for up to one second.
+        allowance = max(0.0, _navigation[1] - time.perf_counter() - 1.0) if _navigation else 4.0
+        ok, start_err = sess.start(wait_timeout=min(4.0, allowance))
         if not ok:
             with _WAKE_LOCK:
                 if _WAKE_SESSIONS.get(key) is sess:
                     _WAKE_SESSIONS.pop(key, None)
             return {"ok": False, "cdp_available": True, "bridge": "cdp", "port": resolved_port, "tab_id": tid, "error": start_err or "Failed to wake tab."}
         exp_ms = sess.expires_epoch_ms
-        time.sleep(0.2)
+        time.sleep(min(.2, max(0, _navigation[1] - time.perf_counter())) if _navigation else .2)
+
+    if _navigation:
+        # Reuse the wake channel instead of re-discovering the tab.
+        result = {"ok": True, "woken": True}
+        left = _navigation[1] - time.perf_counter()
+        if left > 0:
+            try:
+                state = sess.send_command("Runtime.evaluate", {"expression": "document.hidden",
+                                          "returnByValue": True}, timeout=min(1.5, left))
+                result["tab_hidden"] = state.get("result", {}).get("value")
+            except Exception:
+                pass
+        return result
 
     tab_hidden = False
     vis_state = "visible"

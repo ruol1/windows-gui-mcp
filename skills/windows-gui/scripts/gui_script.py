@@ -24,6 +24,7 @@ from __future__ import annotations
 import ast
 import collections
 import datetime
+import functools
 import inspect
 import io
 import itertools
@@ -275,8 +276,8 @@ class GuiResult(dict):
                 m_list = dict.get(data, "matches")
                 if isinstance(m_list, list) and m_list:
                     return m_list[0]
-            if name == "value" and dict.__contains__(data, "value"):
-                return dict.__getitem__(data, "value")
+            if name in ("value", "tree", "surfaces", "result", "applicable") and dict.__contains__(data, name):
+                return dict.__getitem__(data, name)
         if name == "window_id":
             raw_id = dict.get(self, "id")
             if isinstance(raw_id, str) and raw_id.startswith("w-"):
@@ -336,6 +337,26 @@ class GuiResult(dict):
 
 
 _ACTIVE_BOUNDS_RESOLVER: dict[int, Callable[[str], dict[str, Any] | None]] = {}
+_ACTIVE_CALL = threading.local()
+
+
+def note_input_progress(count):
+    """Keep only the completed character count for this action, never its text."""
+    run = getattr(_ACTIVE_CALL, "facade", None)
+    if run is not None:
+        run._input_count = count
+
+
+def check_input_deadline():
+    """Called by interruptible native input, outside the traced script frames."""
+    run = getattr(_ACTIVE_CALL, "facade", None)
+    if run is not None and time.monotonic() >= run._deadline:
+        exc = ScriptTimeoutError(run._timeout_s, (time.perf_counter() - run._t0) * 1000.0)
+        run._halt_payload = dict(ok=False, error_code="SCRIPT_TIMEOUT", message=str(exc),
+                                 do_not_retry=True, partial_input_possible=True)
+        if getattr(run, "_input_count", None) is not None:
+            run._halt_payload["issued_count"] = run._input_count
+        raise exc
 
 
 def wrap_result(obj: Any) -> Any:
@@ -892,7 +913,7 @@ _READONLY_SYSTEM_ACTIONS = frozenset({
     "list_notifications", "get_volume", "get_brightness", "list_processes", "list_monitors",
 })
 _READONLY_CDP_ACTIONS = frozenset({
-    "discover", "list_tabs", "query_selector", "get_text", "snapshot_form", "wait_for", "network_entries", "console_logs",
+    "discover", "list_tabs", "query_selector", "get_text", "snapshot_form", "snapshot_page", "extract_tables", "wait_for", "network_entries", "console_logs",
 })
 
 
@@ -915,6 +936,43 @@ def _unwrap_window_id(wid_or_obj: Any) -> str | None:
             if isinstance(v, str) and v.startswith("w-"):
                 return v
     return None
+
+
+_NO_DIALOG_TARGET = object()
+_NO_INPUT_TARGET = object()
+
+
+def check_paste_args(kwargs):
+    if any(kwargs.get(key, 0) is None for key in ("paste_x", "paste_y")):
+        raise ValueError("Omit unused paste coordinates instead of passing null.")
+
+
+def _checked_window_id(value):
+    if value is _NO_DIALOG_TARGET:
+        return None
+    wid = _unwrap_window_id(value)
+    if (not wid or not re.fullmatch(r"w-[1-9][0-9]{0,15}", wid)
+            or (isinstance(value, dict) and value.get("ok", True) is not True)):
+        raise ValueError("Pass a valid window_id or a successful window result.")
+    return wid
+
+
+def _bind_click_points(result, window_id):
+    """Keep the source of visual coordinates on the script's own result copies."""
+    if not window_id or not isinstance(result, dict):
+        return result
+    for data in (result, result.get("data")):
+        if not isinstance(data, dict):
+            continue
+        items = [data, data.get("match"), data.get("element")]
+        for name in ("matches", "elements", "ocr_elements", "uia_elements"):
+            if isinstance(data.get(name), list):
+                items.extend(data[name])
+        for item in items:
+            if isinstance(item, dict) and not _unwrap_ref(item) and any(
+                    k in item for k in ("screen_center", "screen_bounds", "clicked_xy", "bounds")):
+                item.setdefault("window_id", window_id)
+    return result
 
 
 def _extract_matches(res: Any) -> list[Any]:
@@ -940,6 +998,33 @@ def _extract_matches(res: Any) -> list[Any]:
     return []
 
 
+def _office_action(method):
+    """Forward a typed Office method, preserving which arguments the script supplied."""
+    signature = inspect.signature(method)
+    params = tuple(signature.parameters.values())[1:]  # skip self
+
+    @functools.wraps(method)
+    def invoke(self, *args, **kwargs):
+        options = kwargs.get("options")
+        for param in params[len(args):]:
+            if param.kind != inspect.Parameter.POSITIONAL_OR_KEYWORD or param.default is None:
+                continue
+            # Required fields and non-None defaults can also be supplied in options.
+            if isinstance(options, dict) and param.name in options:
+                kwargs.setdefault(param.name, options[param.name])
+            elif param.default is not inspect.Parameter.empty:
+                kwargs.setdefault(param.name, param.default)
+        try:
+            fields = signature.bind(self, *args, **kwargs).arguments
+        except TypeError as exc:
+            raise TypeError(f"{method.__qualname__}() {exc}") from exc
+        fields.pop("self")
+        fields.update(fields.pop("kwargs", {}))
+        return self.call(method.__name__, **fields)
+
+    return invoke
+
+
 class OfficeFacade:
     """
     Native Windows Office background COM facade mounted at `gui.office` inside `gui_script`.
@@ -954,19 +1039,31 @@ class OfficeFacade:
         self._gui = gui_facade
 
     def call(self, action: str, **kwargs) -> Any:
+        action = str(action).strip().lower()
         top_keys = ("file_path", "name", "sheet", "range", "values", "text", "slide_index", "save_as", "visible", "timeout_s")
         top: dict[str, Any] = {}
         opts: dict[str, Any] = {}
         raw_opts = kwargs.pop("options", None)
-        if isinstance(raw_opts, dict):
+        if raw_opts is not None:
+            if not isinstance(raw_opts, dict):
+                raise ValueError("Office options must be a dictionary.")
             opts.update(raw_opts)
-        for doc_k in ("workbook", "document", "presentation"):
-            if doc_k in kwargs and kwargs[doc_k] is not None and kwargs.get("name") is None:
-                kwargs["name"] = kwargs.pop(doc_k)
-            else:
-                kwargs.pop(doc_k, None)
+            if "visible" in opts:
+                kwargs.setdefault("visible", opts.pop("visible"))
+        doc_key = {"excel": "workbook", "word": "document", "ppt": "presentation"}.get(action.split("_")[0])
+        if doc_key and doc_key in kwargs:
+            doc_name = kwargs.pop(doc_key)
+            if doc_name is not None and not str(kwargs.get("name") or "").strip():
+                kwargs["name"] = doc_name
         for k, v in kwargs.items():
             if v is None:
+                # The optional read selector can also come from options.
+                if k == "slide_index" and action == "ppt_read":
+                    continue
+                # Do not interpret a null write selector as an unbounded operation.
+                if k in ("visible", "range", "slide_index", "target", "shape_name", "shape_index",
+                         "find_text", "replace_text", "match_case", "replace_all", "position"):
+                    opts[k] = None
                 continue
             if k in top_keys:
                 top[k] = v
@@ -986,6 +1083,7 @@ class OfficeFacade:
     def excel_list(self) -> Any:
         return self.call("excel_list")
 
+    @_office_action
     def excel_read(
         self,
         range: str | None = None,
@@ -999,22 +1097,9 @@ class OfficeFacade:
         start_row: int | None = None,
         visible_only: bool | None = None,
         **kwargs,
-    ) -> Any:
-        return self.call(
-            "excel_read",
-            range=range,
-            sheet=sheet,
-            workbook=workbook,
-            file_path=file_path,
-            include_formulas=include_formulas,
-            max_rows=max_rows,
-            max_cols=max_cols,
-            value_mode=value_mode,
-            start_row=start_row,
-            visible_only=visible_only,
-            **kwargs,
-        )
+    ) -> Any: ...
 
+    @_office_action
     def excel_write(
         self,
         values: Any,
@@ -1026,20 +1111,9 @@ class OfficeFacade:
         autofit: bool = False,
         save_as: str | None = None,
         **kwargs,
-    ) -> Any:
-        return self.call(
-            "excel_write",
-            values=values,
-            range=range,
-            sheet=sheet,
-            workbook=workbook,
-            file_path=file_path,
-            create_sheet=create_sheet,
-            autofit=autofit,
-            save_as=save_as,
-            **kwargs,
-        )
+    ) -> Any: ...
 
+    @_office_action
     def excel_format(
         self,
         range: str,
@@ -1055,23 +1129,7 @@ class OfficeFacade:
         autofit: bool = False,
         save_as: str | None = None,
         **kwargs,
-    ) -> Any:
-        return self.call(
-            "excel_format",
-            range=range,
-            sheet=sheet,
-            workbook=workbook,
-            file_path=file_path,
-            bold=bold,
-            italic=italic,
-            font_size=font_size,
-            font_color=font_color,
-            bg_color=bg_color,
-            number_format=number_format,
-            autofit=autofit,
-            save_as=save_as,
-            **kwargs,
-        )
+    ) -> Any: ...
 
     def excel_save(
         self,
@@ -1086,6 +1144,7 @@ class OfficeFacade:
     def word_list(self) -> Any:
         return self.call("word_list")
 
+    @_office_action
     def word_read(
         self,
         document: str | None = None,
@@ -1095,41 +1154,22 @@ class OfficeFacade:
         max_chars: int = 30000,
         start_paragraph: int | None = None,
         **kwargs,
-    ) -> Any:
-        return self.call(
-            "word_read",
-            document=document,
-            file_path=file_path,
-            include_tables=include_tables,
-            max_paragraphs=max_paragraphs,
-            max_chars=max_chars,
-            start_paragraph=start_paragraph,
-            **kwargs,
-        )
+    ) -> Any: ...
 
+    @_office_action
     def word_replace(
         self,
         find_text: str,
-        replace_text: str = "",
+        replace_text: str | None = None,
         document: str | None = None,
         file_path: str | None = None,
         match_case: bool = False,
         replace_all: bool = True,
         save_as: str | None = None,
         **kwargs,
-    ) -> Any:
-        return self.call(
-            "word_replace",
-            find_text=find_text,
-            replace_text=replace_text,
-            document=document,
-            file_path=file_path,
-            match_case=match_case,
-            replace_all=replace_all,
-            save_as=save_as,
-            **kwargs,
-        )
+    ) -> Any: ...
 
+    @_office_action
     def word_insert(
         self,
         text: str | None = None,
@@ -1142,20 +1182,7 @@ class OfficeFacade:
         file_path: str | None = None,
         save_as: str | None = None,
         **kwargs,
-    ) -> Any:
-        return self.call(
-            "word_insert",
-            text=text,
-            table_data=table_data,
-            position=position,
-            anchor_text=anchor_text,
-            style=style,
-            bold_header=bold_header,
-            document=document,
-            file_path=file_path,
-            save_as=save_as,
-            **kwargs,
-        )
+    ) -> Any: ...
 
     def word_save(
         self,
@@ -1170,6 +1197,7 @@ class OfficeFacade:
     def ppt_list(self) -> Any:
         return self.call("ppt_list")
 
+    @_office_action
     def ppt_read(
         self,
         slide_index: int | None = None,
@@ -1178,17 +1206,9 @@ class OfficeFacade:
         start_slide: int | None = None,
         max_slides: int | None = None,
         **kwargs,
-    ) -> Any:
-        return self.call(
-            "ppt_read",
-            slide_index=slide_index,
-            presentation=presentation,
-            file_path=file_path,
-            start_slide=start_slide,
-            max_slides=max_slides,
-            **kwargs,
-        )
+    ) -> Any: ...
 
+    @_office_action
     def ppt_write(
         self,
         text: str | None = None,
@@ -1202,22 +1222,9 @@ class OfficeFacade:
         file_path: str | None = None,
         save_as: str | None = None,
         **kwargs,
-    ) -> Any:
-        return self.call(
-            "ppt_write",
-            text=text,
-            slide_index=slide_index,
-            target=target,
-            shape_index=shape_index,
-            shape_name=shape_name,
-            find_text=find_text,
-            replace_text=replace_text,
-            presentation=presentation,
-            file_path=file_path,
-            save_as=save_as,
-            **kwargs,
-        )
+    ) -> Any: ...
 
+    @_office_action
     def ppt_add_slide(
         self,
         title: str | None = None,
@@ -1229,19 +1236,7 @@ class OfficeFacade:
         file_path: str | None = None,
         save_as: str | None = None,
         **kwargs,
-    ) -> Any:
-        return self.call(
-            "ppt_add_slide",
-            title=title,
-            body=body,
-            notes=notes,
-            layout=layout,
-            position=position,
-            presentation=presentation,
-            file_path=file_path,
-            save_as=save_as,
-            **kwargs,
-        )
+    ) -> Any: ...
 
     def ppt_save(
         self,
@@ -1296,6 +1291,9 @@ class GuiFacade:
         self.attached_images: list[Any] = []
         self.last_window_id: str | None = None
         self.last_app: str | None = None
+        self._halt_payload: dict[str, Any] | None = None
+        self._input_count = None
+        self._dialog_target = _NO_DIALOG_TARGET
         self._t0 = time.perf_counter()
 
     @property
@@ -1314,9 +1312,12 @@ class GuiFacade:
         window_id: str | None = None,
         app: str | None = None,
     ) -> None:
+        if self._halt_payload is not None:
+            raise ScriptCancelledError(self._halt_payload)
         self._on_check_cancelled()
         if time.monotonic() >= self._deadline:
             raise ScriptTimeoutError(self._timeout_s, (time.perf_counter() - self._t0) * 1000.0)
+        self._input_count = None
         if self.action_count >= self._max_actions:
             raise ScriptActionLimitError(self._max_actions, name)
         self.action_count += 1
@@ -1333,17 +1334,29 @@ class GuiFacade:
         except Exception:
             pass
 
-    def _post_call(self, res: Any) -> Any:
+    def _post_call(self, res: Any, *, input_sent=False) -> Any:
+        if isinstance(res, dict) and (res.get("user_interrupted") or res.get("do_not_retry")):
+            # A finally block can suppress an exception. Keep the stop condition
+            # on the facade for this run, including any partial-write evidence.
+            self._halt_payload = dict(res)
+            if not res.get("user_interrupted"):
+                self._halt_payload.setdefault("error_code", "ACTION_UNCERTAIN")
+                self._halt_payload.setdefault("message", "Action not confirmed. Inspect the target before continuing.")
+                try:
+                    self._on_check_cancelled()
+                except ScriptCancelledError as exc:
+                    self._halt_payload.update(exc.payload)
+            raise ScriptCancelledError(self._halt_payload)
         self._on_check_cancelled()
         if isinstance(res, dict):
-            if res.get("user_interrupted"):
-                raise ScriptCancelledError(res)
             if res.get("desktop_busy"):
                 raise ScriptDesktopBusyError(res)
             wid = res.get("window_id") or res.get("activated_window_id")
             if isinstance(wid, str) and wid.startswith("w-"):
                 self.last_window_id = wid
-        if time.monotonic() >= self._deadline:
+        if input_sent:
+            check_input_deadline()
+        elif time.monotonic() >= self._deadline:
             raise ScriptTimeoutError(self._timeout_s, (time.perf_counter() - self._t0) * 1000.0)
         return wrap_result(res)
 
@@ -1357,6 +1370,12 @@ class GuiFacade:
         _app: str | None = None,
         **kwargs,
     ) -> Any:
+        # Persistent scripts may save e.g. p = gui.press. Route bound methods
+        # through the live run so deadlines, action counts and leases agree.
+        active = getattr(_ACTIVE_CALL, "facade", None)
+        if active is not None and active is not self:
+            return active._invoke(binding_key, action_label, _mutating=_mutating,
+                                  _window_id=_window_id, _app=_app, **kwargs)
         fn = self._bindings.get(binding_key)
         if fn is None:
             raise RuntimeError(f"GUI capability '{binding_key}' is not available in this runtime.")
@@ -1364,10 +1383,20 @@ class GuiFacade:
         try:
             res = fn(**kwargs)
         except gui_overlay.UserCancelledError as exc:
+            self._halt_payload = dict(exc.payload)
             raise ScriptCancelledError(exc.payload) from None
         except gui_overlay.DesktopBusyError as exc:
             raise ScriptDesktopBusyError(exc.payload) from None
-        return self._post_call(res)
+        if binding_key == "smart_input" and isinstance(res, dict) and "issued_count" in res:
+            self._input_count = res["issued_count"]
+        input_sent = (binding_key in ("press", "mouse_click", "click", "smart_input")
+                      or (binding_key == "inspect_point" and kwargs.get("move_to"))
+                      or (binding_key in ("ocr_find", "find_image") and kwargs.get("click"))
+                      or (binding_key == "clipboard" and kwargs.get("paste_window_id") is not None))
+        result = self._post_call(res, input_sent=input_sent)
+        if binding_key in ("wait", "wait_impl", "find", "find_image", "ocr_find") and not kwargs.get("screen"):
+            _bind_click_points(result, _window_id)
+        return result
 
     # --- Live HUD Task / Status Echo ---
     def set_task(self, text: str) -> Any:
@@ -1398,7 +1427,14 @@ class GuiFacade:
         self._on_sleep(float(seconds))
 
     def wait(self, ms: int | None = None, timeout_ms: int = 10000, **kwargs) -> Any:
-        wid = _unwrap_window_id(kwargs.pop("window_id", None))
+        target = kwargs.pop("window_id", _NO_DIALOG_TARGET)
+        dialog = kwargs.get("dialog_appear")
+        if dialog:
+            self._dialog_target = None  # A failed wait must not silently select an unrelated picker.
+        if target is None and (ms is not None or any(
+                kwargs.get(k) for k in ("ocr_appear", "ocr_gone", "visual_changed", "visual_stable"))):
+            target = _NO_DIALOG_TARGET
+        wid = _checked_window_id(target)
         rem_s = self._remaining_s()
         if rem_s <= 0:
             raise ScriptTimeoutError(self._timeout_s, (time.perf_counter() - self._t0) * 1000.0)
@@ -1411,7 +1447,7 @@ class GuiFacade:
                 self._on_sleep(ms_int / 1000.0)
                 return wrap_result({"ok": True, "waited_ms": ms_int})
         eff_timeout = max(100, min(30000, int(timeout_ms), max(100, rem_ms)))
-        return self._invoke(
+        result = self._invoke(
             "wait",
             "wait",
             _mutating=False,
@@ -1421,6 +1457,9 @@ class GuiFacade:
             window_id=wid,
             **kwargs,
         )
+        if dialog and isinstance(result, dict) and result.get("ok"):
+            self._dialog_target = _unwrap_window_id(result)
+        return result
 
     # --- Windows & Overview ---
     def list_windows(
@@ -1471,10 +1510,20 @@ class GuiFacade:
     # --- Perception: UIA, OCR, Text, Screenshot, Annotate, Image, Point ---
     def snapshot(self, window_id: Any = None, **kwargs) -> Any:
         wid = _unwrap_window_id(window_id)
+        if kwargs.get("root") is not None:
+            root = _unwrap_ref(kwargs["root"])
+            if not root:
+                raise ValueError("root must be an observed ref or element.")
+            kwargs["root"] = root
         return self._invoke("snapshot", "snapshot", _mutating=False, _window_id=wid, window_id=wid, **kwargs)
 
     def find(self, window_id: Any = None, **kwargs) -> Any:
         wid = _unwrap_window_id(window_id)
+        if kwargs.get("root") is not None:
+            root = _unwrap_ref(kwargs["root"])
+            if not root:
+                raise ValueError("root must be an observed ref or element.")
+            kwargs["root"] = root
         if "timeout_ms" in kwargs and kwargs["timeout_ms"] is not None:
             kwargs["timeout_ms"] = max(1000, min(60000, int(kwargs["timeout_ms"])))
         return self._invoke("find", "find", _mutating=False, _window_id=wid, window_id=wid, **kwargs)
@@ -1492,12 +1541,17 @@ class GuiFacade:
             return wrap_result(res)
         return None
 
-    def get(self, ref: Any, property: str = "text", window_id: Any = None) -> Any:
+    def get(self, ref: Any = None, property: str = "text", window_id: Any = None,
+            action: str = "get", app: str | None = None) -> Any:
         r_str = _unwrap_ref(ref)
-        if not r_str:
+        if not r_str and action != "list-surfaces":
             raise ValueError("gui.get requires a valid ref string or element dict.")
         wid = _unwrap_window_id(window_id)
-        return self._invoke("get", "get", _mutating=False, _window_id=wid, ref=r_str, property=property, window_id=wid)
+        options = {"action": action} if action != "get" else {}
+        if app is not None:
+            options["app"] = app
+        return self._invoke("get", "get", _mutating=False, _window_id=wid, ref=r_str,
+                            property=property, window_id=wid, **options)
 
     def extract_text(self, window_id: Any = None, scroll_pages: int = 1, **kwargs) -> Any:
         wid = _unwrap_window_id(window_id)
@@ -1513,7 +1567,7 @@ class GuiFacade:
             **kwargs,
         )
 
-    def ocr_find(self, query: str, window_id: Any = None, click: bool = False, **kwargs) -> Any:
+    def ocr_find(self, query: str, window_id: Any = _NO_INPUT_TARGET, click: bool = False, **kwargs) -> Any:
         if (
             isinstance(query, str)
             and query.startswith("w-")
@@ -1521,7 +1575,13 @@ class GuiFacade:
             and not window_id.startswith("w-")
         ):
             query, window_id = window_id, query
-        wid = _unwrap_window_id(window_id)
+        if type(click) is not bool or type(kwargs.get("screen", False)) is not bool:
+            raise ValueError("Use boolean screen and click.")
+        wid = None
+        if window_id is not _NO_INPUT_TARGET and (click or window_id is not None):
+            wid = _checked_window_id(window_id)
+            if click and kwargs.get("screen"):
+                raise ValueError("Choose a window or screen for OCR clicks.")
         return self._invoke(
             "ocr_find",
             "ocr_click" if click else "ocr_find",
@@ -1551,7 +1611,7 @@ class GuiFacade:
     def ocr_click(
         self,
         query: str,
-        window_id: Any = None,
+        window_id: Any = _NO_INPUT_TARGET,
         *,
         lang: str = "both",
         index: int = 0,
@@ -1573,8 +1633,12 @@ class GuiFacade:
             and not window_id.startswith("w-")
         ):
             query, window_id = window_id, query
-        wid = _unwrap_window_id(window_id)
-        idx = int(index or 0)
+        if type(screen) is not bool or (screen and window_id is not _NO_INPUT_TARGET):
+            raise ValueError("Choose a window or screen for OCR clicks.")
+        wid = None if window_id is _NO_INPUT_TARGET else _checked_window_id(window_id)
+        if any(type(n) is not int for n in (index, monitor_index, offset_x, offset_y)):
+            raise ValueError("Use integer OCR indices and offsets.")
+        idx = index
         eff_idx = max(0, idx)
         if int(timeout_ms or 0) > 0:
             if eff_idx > 0 and "wait_impl" in self._bindings:
@@ -1644,12 +1708,14 @@ class GuiFacade:
                 "error": f"No OCR match at index {idx} for {query!r} (found {len(matches)}).",
             })
         chosen = matches[idx]
+        if wid:
+            chosen = dict(chosen, window_id=wid)
         cx = int(chosen["screen_center"][0]) + int(offset_x or 0)
         cy = int(chosen["screen_center"][1]) + int(offset_y or 0)
         c_res = self.mouse_click(
             cx,
             cy,
-            window_id=None if screen else wid,
+            window_id=window_id,
             button=button,
             count=count,
             modifiers=modifiers,
@@ -1662,10 +1728,17 @@ class GuiFacade:
             "match": chosen,
             "clicked_xy": [cx, cy],
             "click_result": c_res,
+            **({"window_id": wid} if wid else {}),
         })
 
-    def find_image(self, template_path: str, window_id: Any = None, click: bool = False, **kwargs) -> Any:
-        wid = _unwrap_window_id(window_id)
+    def find_image(self, template_path: str, window_id: Any = _NO_INPUT_TARGET, click: bool = False, **kwargs) -> Any:
+        wid = None
+        if window_id is not _NO_INPUT_TARGET and (click or window_id is not None):
+            wid = _checked_window_id(window_id)
+        if type(click) is not bool or type(kwargs.get("screen", False)) is not bool:
+            raise ValueError("Use boolean screen and click.")
+        if click and wid and kwargs.get("screen"):
+            raise ValueError("Choose a window or screen for image clicks.")
         return self._invoke(
             "find_image",
             "find_image_click" if click else "find_image",
@@ -1677,7 +1750,27 @@ class GuiFacade:
             **kwargs,
         )
 
+    def hover_reveal(self, window_id: Any = None, *, ref=None, attach: bool = True, **kwargs) -> Any:
+        """Reveal one row by live name, query, ref, or anchor_xy. Attach its detail when changed."""
+        wid = _unwrap_window_id(window_id)
+        fn = self._bindings.get("hover_reveal")
+        if fn is None:
+            raise RuntimeError("hover_reveal is not available.")
+        self._pre_call("hover_reveal", mutating=True, window_id=wid)
+        try:
+            meta, content = fn(window_id=wid, ref=_unwrap_ref(ref), **kwargs)
+        except gui_overlay.UserCancelledError as exc:
+            raise ScriptCancelledError(exc.payload) from None
+        except gui_overlay.DesktopBusyError as exc:
+            raise ScriptDesktopBusyError(exc.payload) from None
+        if attach and content is not None and len(self.attached_images) < MAX_ATTACHED_IMAGES:
+            meta = dict(meta, image_index=len(self.attached_images))
+            self.attached_images.append(content)
+        return self._post_call(meta)
+
     def inspect_point(self, x: int | None = None, y: int | None = None, move_to: bool = False, **kwargs) -> Any:
+        if any(v is not None and type(v) not in (int, float) for v in (x, y)):
+            raise ValueError("Point coordinates must be numbers.")
         return self._invoke(
             "inspect_point",
             "inspect_point",
@@ -1724,13 +1817,13 @@ class GuiFacade:
                 meta = dict(meta)
                 meta["image_index"] = len(self.attached_images)
             self.attached_images.append(img_content)
-        return self._post_call(meta)
+        return _bind_click_points(self._post_call(meta), None if kwargs.get("screen") else wid)
 
     # --- Actions: UIA, Mouse, Keyboard, Input, Scroll, Drag ---
     def click(
         self,
         ref: Any = None,
-        window_id: Any = None,
+        window_id: Any = _NO_INPUT_TARGET,
         *,
         x: int | float | None = None,
         y: int | float | None = None,
@@ -1751,6 +1844,8 @@ class GuiFacade:
             and isinstance(window_id, (int, float))
             and not isinstance(window_id, bool)
         ):
+            if any(v is not None for v in (x, y, name, role, native_id)):
+                raise ValueError("Specify one click target.")
             return self.mouse_click(
                 int(round(ref)),
                 int(round(window_id)),
@@ -1759,17 +1854,26 @@ class GuiFacade:
                 modifiers=modifiers,
                 ensure_active=ensure_active,
             )
-        if x is not None and y is not None and ref is None and not any(v is not None for v in (name, role, native_id)):
+        if x is not None or y is not None:
+            if ref is not None or any(v is not None for v in (name, role, native_id)):
+                raise ValueError("Choose coordinates or a control, not both.")
             return self.mouse_click(
-                int(round(x)),
-                int(round(y)),
+                x, y,
                 window_id=window_id,
                 button=button,
                 count=count,
                 modifiers=modifiers,
                 ensure_active=ensure_active,
             )
-        wid = _unwrap_window_id(window_id)
+        if isinstance(ref, dict):
+            if ref.get("ok", True) is not True:
+                raise ValueError("Cannot click a failed result.")
+            if "window_id" in ref:
+                target = _checked_window_id(ref["window_id"])
+                if window_id is not _NO_INPUT_TARGET and _checked_window_id(window_id) != target:
+                    raise ValueError("The result belongs to another window.")
+                window_id = target
+        wid = None if window_id is _NO_INPUT_TARGET else _checked_window_id(window_id)
         r_str = _unwrap_ref(ref)
         if not r_str and any(v is not None for v in (name, role, native_id)):
             f_res = self.find(
@@ -1796,7 +1900,7 @@ class GuiFacade:
                 return self.mouse_click(
                     cx,
                     cy,
-                    window_id=wid,
+                    window_id=window_id,
                     button=button,
                     count=count,
                     modifiers=modifiers,
@@ -1818,6 +1922,11 @@ class GuiFacade:
     def interact(self, action: str, ref: Any = None, window_id: Any = None, **kwargs) -> Any:
         r_str = _unwrap_ref(ref) if ref is not None else None
         wid = _unwrap_window_id(window_id)
+        if action == "clear":
+            if not r_str or not r_str.strip() or (isinstance(ref, dict) and ref.get("ok", True) is not True):
+                raise ValueError("Clear requires a successful control result or ref.")
+            if window_id is not None:
+                wid = _checked_window_id(window_id)
         return self._invoke(
             "interact",
             f"interact_{action}",
@@ -1833,14 +1942,16 @@ class GuiFacade:
         self,
         x: int,
         y: int,
-        window_id: Any = None,
+        window_id: Any = _NO_INPUT_TARGET,
         button: str = "left",
         count: int = 1,
         modifiers: list[str] | None = None,
         action: str = "click",
         ensure_active: bool = True,
     ) -> Any:
-        wid = _unwrap_window_id(window_id)
+        if type(x) not in (int, float) or type(y) not in (int, float):
+            raise ValueError("Mouse coordinates must be numbers.")
+        wid = None if window_id is _NO_INPUT_TARGET else _checked_window_id(window_id)
         return self._invoke(
             "mouse_click",
             f"mouse_{action}",
@@ -1860,14 +1971,14 @@ class GuiFacade:
     def press(
         self,
         key: str,
-        window_id: Any = None,
+        window_id: Any = _NO_INPUT_TARGET,
         force: bool = False,
         action: str = "press",
         repeat: int = 1,
         hold_ms: int = 0,
         ensure_active: bool = True,
     ) -> Any:
-        wid = _unwrap_window_id(window_id)
+        wid = None if window_id is _NO_INPUT_TARGET else _checked_window_id(window_id)
         return self._invoke(
             "press",
             "press",
@@ -1885,10 +1996,10 @@ class GuiFacade:
 
     def input(
         self,
-        text: Any = None,
-        window_id: Any = None,
-        ref: Any = None,
-        *,
+        text: Any = _NO_INPUT_TARGET,
+        *targets: Any,
+        window_id: Any = _NO_INPUT_TARGET,
+        ref: Any = _NO_INPUT_TARGET,
         name: str | None = None,
         role: str | None = None,
         native_id: str | None = None,
@@ -1901,28 +2012,51 @@ class GuiFacade:
         #   1) gui.input(elem_dict, "hello") -> ref=elem_dict, text="hello"
         #   2) gui.input("w-12345", "hello") or gui.input("w-12345", value="hello") -> window_id="w-12345"
         #   3) gui.input("hello", window_id=wid, name="搜索框") -> auto-locate ref first!
-        eff_text = text
-        eff_wid = window_id
-        eff_ref = ref
+        if len(targets) > 2 or (targets and window_id is not _NO_INPUT_TARGET) or (
+                len(targets) == 2 and ref is not _NO_INPUT_TARGET):
+            raise ValueError("Choose one window and one input ref.")
+        if len(targets) == 2:
+            ref = targets[1]
+        if text is None:
+            raise ValueError("Input text or element is missing.")
+        eff_text = None if text is _NO_INPUT_TARGET else text
+        eff_wid = targets[0] if targets else (None if window_id is _NO_INPUT_TARGET else window_id)
+        eff_ref = None if ref is _NO_INPUT_TARGET else ref
         if isinstance(eff_text, dict) and _unwrap_ref(eff_text):
+            if eff_ref is not None:
+                raise ValueError("Choose one input ref.")
             eff_ref = eff_text
-            eff_text = value if value is not None else (eff_wid if isinstance(eff_wid, str) and not eff_wid.startswith("w-") else None)
-            if eff_text == eff_wid:
-                eff_wid = None
+            eff_text = value
+            if targets and value is None and isinstance(eff_wid, str) and not eff_wid.startswith("w-"):
+                eff_text, eff_wid = eff_wid, None
         elif isinstance(eff_text, str) and eff_text.startswith("w-") and eff_ref is None:
             if value is not None:
+                if eff_wid is not None:
+                    raise ValueError("Choose one window for input.")
                 eff_wid = eff_text
                 eff_text = value
-            elif isinstance(eff_wid, str) and not eff_wid.startswith("w-"):
+            elif targets and isinstance(eff_wid, str) and not eff_wid.startswith("w-"):
                 eff_wid, eff_text = eff_text, eff_wid
+        elif eff_text is not None and value is not None:
+            raise ValueError("Choose one input payload, text or value.")
         if eff_text is None and value is not None:
             eff_text = value
         if not isinstance(eff_text, str):
             raise ValueError("gui.input requires a string `text` argument.")
 
         wid = _unwrap_window_id(eff_wid)
-        r_str = _unwrap_ref(eff_ref) if eff_ref is not None else None
-        if not r_str and any(v is not None for v in (name, role, native_id)):
+        if eff_wid is not None and (not wid or not wid.strip() or
+                (isinstance(eff_wid, dict) and eff_wid.get("ok", True) is not True)):
+            raise ValueError("gui.input requires a valid window.")
+        by_name = any(v is not None for v in (name, role, native_id))
+        by_point = kwargs.get("x") is not None or kwargs.get("y") is not None
+        if sum((by_name, by_point, eff_ref is not None)) > 1:
+            raise ValueError("Choose one input target.")
+        if by_name:
+            if type(match_index) is not int or match_index < 0:
+                raise ValueError("match_index must be a nonnegative integer.")
+            if any(v is not None and (not isinstance(v, str) or not v.strip()) for v in (name, role, native_id)):
+                raise ValueError("Input locators must be nonempty strings.")
             f_res = self.find(
                 window_id=wid,
                 name=name,
@@ -1930,12 +2064,17 @@ class GuiFacade:
                 native_id=native_id,
                 exact=exact,
                 first=False,
-                limit=max(1, int(match_index or 0) + 1),
+                limit=match_index + 1,
             )
             matches = _extract_matches(f_res)
-            idx = int(match_index or 0)
-            if isinstance(f_res, dict) and f_res.get("ok") and 0 <= idx < len(matches):
-                r_str = _unwrap_ref(matches[idx])
+            if not isinstance(f_res, dict) or f_res.get("ok") is not True or match_index >= len(matches):
+                raise ValueError("Input control not found. Refresh the target.")
+            eff_ref = matches[match_index]
+        r_str = _unwrap_ref(eff_ref)
+        # An explicit ref can be the None returned by find_one. Never type at the caret on a miss.
+        if by_name or eff_ref is not None or (ref is None and not by_point):
+            if not r_str or not r_str.strip() or (isinstance(eff_ref, dict) and eff_ref.get("ok", True) is not True):
+                raise ValueError("Input requires an observed control ref.")
         return self._invoke(
             "smart_input",
             "input",
@@ -1955,27 +2094,36 @@ class GuiFacade:
         *args,
         direction: str | None = None,
         amount: int | None = None,
-        window_id: Any = None,
-        ref: Any = None,
+        window_id: Any = _NO_INPUT_TARGET,
+        ref: Any = _NO_INPUT_TARGET,
         **kwargs,
     ) -> Any:
         # Support both `gui.scroll("down", 5, window_id=wid)` AND `gui.scroll(wid, "down", 5)` / `gui.scroll(wid, direction="down")`
         pos = list(args)
-        if pos and window_id is None:
+        if pos and window_id is _NO_INPUT_TARGET:
             cand_wid = _unwrap_window_id(pos[0])
             if cand_wid and cand_wid.startswith("w-"):
-                window_id = cand_wid
+                window_id = _checked_window_id(pos[0])
                 pos.pop(0)
         if pos and direction is None:
             direction = str(pos.pop(0))
         if pos and amount is None:
-            amount = int(pos.pop(0))
-        if pos and window_id is None:
+            amount = pos.pop(0)
+        if pos and window_id is _NO_INPUT_TARGET:
             window_id = pos.pop(0)
-        eff_dir = str(direction or "down")
-        eff_amt = int(amount if amount is not None else 3)
-        wid = _unwrap_window_id(window_id)
-        r_str = _unwrap_ref(ref) if ref is not None else None
+        if pos:
+            raise ValueError("Unexpected scroll argument. Pass a control as ref=.")
+        if "x" in kwargs or "y" in kwargs:
+            if type(kwargs.get("x")) is not int or type(kwargs.get("y")) is not int:
+                raise ValueError("Pass both integer coordinates x and y.")
+        eff_dir = "down" if direction is None else str(direction)
+        eff_amt = 3 if amount is None else amount
+        wid = _checked_window_id(window_id) if window_id is not _NO_INPUT_TARGET else None
+        r_str = None
+        if ref is not _NO_INPUT_TARGET:
+            r_str = _unwrap_ref(ref)
+            if not r_str or not r_str.strip() or (isinstance(ref, dict) and ref.get("ok", True) is not True):
+                raise ValueError("Scroll requires a successful control result or ref.")
         return self._invoke(
             "scroll",
             "scroll",
@@ -1995,26 +2143,43 @@ class GuiFacade:
         to_x: int | None = None,
         to_y: int | None = None,
         *,
-        from_ref: Any = None,
-        to_ref: Any = None,
-        window_id: Any = None,
+        from_ref: Any = _NO_INPUT_TARGET,
+        to_ref: Any = _NO_INPUT_TARGET,
+        window_id: Any = _NO_INPUT_TARGET,
         duration_ms: int = 320,
         path: list[list[int]] | None = None,
         button: str = "left",
         modifiers: list[str] | None = None,
     ) -> Any:
-        wid = _unwrap_window_id(window_id)
+        def control(value):
+            if value is _NO_INPUT_TARGET:
+                return None
+            if isinstance(value, dict) and "ref_id" in value and "ref" in value and value["ref_id"] != value["ref"]:
+                raise ValueError("Conflicting drag control references.")
+            ref = _unwrap_ref(value)
+            if not ref or not ref.strip() or (isinstance(value, dict) and value.get("ok", True) is not True):
+                raise ValueError("Drag requires a successful control result or ref.")
+            return ref
+
+        def coord(value):
+            if value is None:
+                return None
+            if type(value) not in (int, float):
+                raise ValueError("Use numeric drag coordinates.")
+            return int(round(value))
+
+        wid = None if window_id is _NO_INPUT_TARGET else _checked_window_id(window_id)
         return self._invoke(
             "drag",
             "drag",
             _mutating=True,
             _window_id=wid,
-            from_x=None if from_x is None else int(round(from_x)),
-            from_y=None if from_y is None else int(round(from_y)),
-            to_x=None if to_x is None else int(round(to_x)),
-            to_y=None if to_y is None else int(round(to_y)),
-            from_ref=_unwrap_ref(from_ref) if from_ref is not None else None,
-            to_ref=_unwrap_ref(to_ref) if to_ref is not None else None,
+            from_x=coord(from_x),
+            from_y=coord(from_y),
+            to_x=coord(to_x),
+            to_y=coord(to_y),
+            from_ref=control(from_ref),
+            to_ref=control(to_ref),
             window_id=wid,
             duration_ms=duration_ms,
             path=path,
@@ -2024,6 +2189,7 @@ class GuiFacade:
 
     # --- Clipboard, System, CDP ---
     def clipboard(self, action: str = "get", **kwargs) -> Any:
+        check_paste_args(kwargs)
         is_mut = str(action).strip().lower() not in _READONLY_CLIPBOARD_ACTIONS
         return self._invoke("clipboard", f"clipboard_{action}", _mutating=is_mut, action=action, **kwargs)
 
@@ -2042,11 +2208,11 @@ class GuiFacade:
         file_path: str | None = None,
         *,
         file_paths: list[str] | str | None = None,
-        window_id: Any = None,
+        window_id: Any = _NO_DIALOG_TARGET,
         timeout_ms: int = 5000,
         confirm: bool = True,
     ) -> Any:
-        wid = _unwrap_window_id(window_id)
+        wid = _checked_window_id(self._dialog_target if window_id is _NO_DIALOG_TARGET else window_id)
         return self._invoke(
             "handle_file_dialog",
             "handle_file_dialog",
@@ -2065,6 +2231,9 @@ class GuiFacade:
         act_low = str(action).strip().lower()
         params = dict(kwargs)
 
+        if isinstance(params.get("ref"), dict):
+            params["ref"] = _unwrap_ref(params["ref"])
+
         # Forgiving parameter aliases so scripts don't waste a round-trip on intuitive arg names
         for alias in ("js", "script", "code"):
             if alias in params:
@@ -2078,6 +2247,10 @@ class GuiFacade:
             if alias in params:
                 val = params.pop(alias)
                 params.setdefault("selector", val)
+        if act_low in ("scroll_collect", "extract_tables"):
+            for alias in ("max_rows", "maxItems"):
+                if alias in params:
+                    params.setdefault("max_items", params.pop(alias))
         if act_low == "select_option":
             for alias in ("option", "options", "value", "values"):
                 if alias in params:
@@ -2350,6 +2523,8 @@ def execute_script(
         tid = threading.get_ident()
         prev_resolver = _ACTIVE_BOUNDS_RESOLVER.get(tid)
         _ACTIVE_BOUNDS_RESOLVER[tid] = _lazy_resolve_bounds
+        previous = getattr(_ACTIVE_CALL, "facade", None)
+        _ACTIVE_CALL.facade = facade
         prev_trace = sys.gettrace()
         sys.settrace(_trace_fn)
         try:
@@ -2426,6 +2601,7 @@ def execute_script(
             error_msg = prefix + raw_err + sig_hint
         finally:
             sys.settrace(prev_trace)
+            _ACTIVE_CALL.facade = previous
             if prev_resolver is None:
                 _ACTIVE_BOUNDS_RESOLVER.pop(tid, None)
             else:
@@ -2437,6 +2613,11 @@ def execute_script(
                     _SESSION_META[sid]["last_used"] = time.monotonic()
                     _SESSION_META[sid]["runs"] = int(_SESSION_META[sid].get("runs", 0)) + 1
 
+        if facade._halt_payload is not None:
+            ok, ret_val = False, None
+            cancelled_payload = facade._halt_payload
+            error_code = cancelled_payload.get("error_code") or "USER_CANCELLED"
+            error_msg = cancelled_payload.get("message") or "Automation stopped."
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         out: dict[str, Any] = {
             "ok": ok,

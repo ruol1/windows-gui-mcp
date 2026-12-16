@@ -4,7 +4,7 @@ and multi-monitor utilities.
 
 Designed for zero mandatory third-party dependencies beyond Pillow (PIL):
   - Fast Win32 GDI BitBlt screen/region capture (~15-30ms, multi-monitor safe).
-  - C-speed PIL ImageChops + histogram visual change / stability metrics (<3ms).
+  - PIL ImageChops + RGB grid visual change / stability metrics.
   - Multi-stage coarse-to-fine Normalized Cross-Correlation (NCC) icon/template matching
     (auto-accelerates with OpenCV/NumPy if present; blazing-fast pure-PIL fallback otherwise).
   - Win32 GetCursorInfo (cursor shape), GetGUIThreadInfo (caret bounds), pixel RGB/HEX,
@@ -14,13 +14,16 @@ Designed for zero mandatory third-party dependencies beyond Pillow (PIL):
 from __future__ import annotations
 
 import ctypes
+import functools
+import wgc_capture
+import io
 from ctypes import wintypes
 import math
 from pathlib import Path
 import time
 from typing import Any
 
-from PIL import Image, ImageChops, ImageFilter
+from PIL import Image, ImageChops, ImageFilter, ImageStat
 
 try:
     import numpy as _np  # type: ignore
@@ -193,6 +196,29 @@ gdi32.GetDIBits.restype = ctypes.c_int
 # ---------------------------------------------------------------------------
 # Multi-Monitor Geometry
 # ---------------------------------------------------------------------------
+try:
+    _get_dpi_for_monitor = ctypes.WinDLL("shcore").GetDpiForMonitor
+    _get_dpi_for_monitor.argtypes = [wintypes.HMONITOR, ctypes.c_int,
+                                     ctypes.POINTER(wintypes.UINT), ctypes.POINTER(wintypes.UINT)]
+    _get_dpi_for_monitor.restype = ctypes.c_long
+except (OSError, AttributeError):
+    _get_dpi_for_monitor = None
+
+
+def _monitor_dpi(hmon: int | None) -> int:
+    if hmon and _get_dpi_for_monitor:
+        x, y = wintypes.UINT(), wintypes.UINT()
+        try:
+            if _get_dpi_for_monitor(hmon, 0, ctypes.byref(x), ctypes.byref(y)) == 0 and x.value:
+                return int(x.value)  # MDT_EFFECTIVE_DPI
+        except OSError:
+            pass
+    try:
+        return int(user32.GetDpiForSystem() or 96)
+    except (OSError, AttributeError):
+        return 96
+
+
 def list_monitors() -> list[dict[str, Any]]:
     """Enumerate all physical display monitors (primary first, then left-to-right)."""
     found: list[dict[str, Any]] = []
@@ -207,6 +233,7 @@ def list_monitors() -> list[dict[str, Any]]:
                 {
                     "id": f"monitor-{int(hmon)}",
                     "device": info.szDevice,
+                    "dpi": _monitor_dpi(hmon),
                     "is_primary": bool(info.dwFlags & MONITORINFOF_PRIMARY),
                     "bounds": [int(r.left), int(r.top), int(r.right - r.left), int(r.bottom - r.top)],
                     "work_area": [int(w.left), int(w.top), int(w.right - w.left), int(w.bottom - w.top)],
@@ -227,12 +254,15 @@ def list_monitors() -> list[dict[str, Any]]:
             {
                 "index": 0,
                 "id": "monitor-primary",
+                "dpi": _monitor_dpi(None),
                 "device": "DISPLAY",
                 "is_primary": True,
                 "bounds": [int(vx), int(vy), int(vw), int(vh)],
                 "work_area": [int(vx), int(vy), int(vw), int(vh)],
             }
         )
+    for monitor in found:
+        monitor["scale"] = monitor["dpi"] / 96.0
     return found
 
 
@@ -255,16 +285,20 @@ def virtual_desktop_bounds() -> list[int]:
 # ---------------------------------------------------------------------------
 # Fast Win32 GDI BitBlt Screen/Region Capture (~15-30ms)
 # ---------------------------------------------------------------------------
-def capture_region_pil(x: int, y: int, width: int, height: int) -> Image.Image:
-    """Capture an exact physical screen rectangle [x, y, width, height] via Win32 GDI BitBlt."""
-    w = max(1, int(width))
-    h = max(1, int(height))
+def encode_jpeg(image: Image.Image, quality: int = 85) -> bytes:
+    """Encode a returned MCP image without a filesystem round trip."""
+    with io.BytesIO() as stream:
+        source = image if image.mode in ("RGB", "L") else image.convert("RGB")
+        source.save(stream, format="JPEG", quality=quality)
+        return stream.getvalue()
+
+
+def _capture_gdi(w, h, draw) -> Image.Image:
     hdc_screen = user32.GetDC(None)
     if not hdc_screen:
         raise ctypes.WinError(ctypes.get_last_error())
     hdc_mem = None
     hbmp = None
-    old_obj = None
     try:
         hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
         if not hdc_mem:
@@ -273,12 +307,12 @@ def capture_region_pil(x: int, y: int, width: int, height: int) -> Image.Image:
         if not hbmp:
             raise ctypes.WinError(ctypes.get_last_error())
         old_obj = gdi32.SelectObject(hdc_mem, hbmp)
-        ok = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, int(x), int(y), SRCCOPY | CAPTUREBLT)
-        if not ok:
-            # Fallback without CAPTUREBLT if desktop composition rejects it
-            ok = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, int(x), int(y), SRCCOPY)
-            if not ok:
-                raise ctypes.WinError(ctypes.get_last_error())
+        if not old_obj:
+            raise ctypes.WinError(ctypes.get_last_error())
+        draw(hdc_screen, hdc_mem)
+        # GetDIBits requires the bitmap to be deselected from the memory DC.
+        if not gdi32.SelectObject(hdc_mem, old_obj):
+            raise ctypes.WinError(ctypes.get_last_error())
 
         bmi = _BITMAPINFO()
         bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
@@ -290,17 +324,31 @@ def capture_region_pil(x: int, y: int, width: int, height: int) -> Image.Image:
 
         buf = ctypes.create_string_buffer(w * h * 4)
         lines = gdi32.GetDIBits(hdc_mem, hbmp, 0, h, buf, ctypes.byref(bmi), DIB_RGB_COLORS)
-        if not lines:
-            raise RuntimeError("GDI GetDIBits returned 0 scanlines.")
+        if lines != h:
+            raise RuntimeError(f"GDI GetDIBits copied {lines} of {h} scanlines.")
         return Image.frombuffer("RGB", (w, h), buf, "raw", "BGRX", 0, 1).copy()
     finally:
-        if old_obj and hdc_mem:
-            gdi32.SelectObject(hdc_mem, old_obj)
-        if hbmp:
-            gdi32.DeleteObject(hbmp)
         if hdc_mem:
             gdi32.DeleteDC(hdc_mem)
+        if hbmp:
+            gdi32.DeleteObject(hbmp)
         user32.ReleaseDC(None, hdc_screen)
+
+
+def capture_region_pil(x: int, y: int, width: int, height: int) -> Image.Image:
+    """Capture an exact physical screen rectangle [x, y, width, height] via Win32 GDI BitBlt."""
+    w = max(1, int(width))
+    h = max(1, int(height))
+
+    def draw(hdc_screen, hdc_mem):
+        ok = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, int(x), int(y), SRCCOPY | CAPTUREBLT)
+        if not ok:
+            # Fallback without CAPTUREBLT if desktop composition rejects it
+            ok = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, int(x), int(y), SRCCOPY)
+            if not ok:
+                raise ctypes.WinError(ctypes.get_last_error())
+
+    return _capture_gdi(w, h, draw)
 
 
 PW_RENDERFULLCONTENT = 0x00000002
@@ -320,7 +368,70 @@ def _dwm_extended_frame_rect(hwnd: int) -> tuple[int, int, int, int] | None:
     return None
 
 
+def _prefer_wgc(hwnd: int) -> bool:
+    """A background GPU host may paint a stale, nonblank PrintWindow frame."""
+    if wgc_capture.hdr_white(hwnd) is not None:
+        return True
+    if user32.GetForegroundWindow() == hwnd:
+        return False
+    name = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(wintypes.HWND(hwnd), name, 256)
+    return name.value.startswith(("Chrome_WidgetWin", "ApplicationFrameWindow",
+                                  "Windows.UI.", "WinUIDesktop", "HwndWrapper", "MozillaWindowClass",
+                                  "UnityWndClass", "UnrealWindow", "SDL_"))
+
+
+def _capture_wgc(hwnd: int) -> Image.Image | None:
+    bounds = _dwm_extended_frame_rect(hwnd)
+    result = wgc_capture.capture(hwnd)
+    if not result.get("available"):
+        return None
+    im = result["image"]
+    # GraphicsCaptureItem normally excludes the invisible resize borders. On
+    # older builds compare both rectangles. Never stretch or guess after a move.
+    rc = wintypes.RECT()
+    if not user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rc)):
+        return None
+    if bounds != _dwm_extended_frame_rect(hwnd):
+        return None
+    raw = (rc.left, rc.top, rc.right, rc.bottom)
+    x, y, right, bottom = bounds or raw
+    if im.size != (right - x, bottom - y):
+        if (im.size != (rc.right - rc.left, rc.bottom - rc.top)
+                or x < rc.left or y < rc.top or right > rc.right or bottom > rc.bottom):
+            return None
+        im = im.crop((x - rc.left, y - rc.top, right - rc.left, bottom - rc.top))
+    im.info["screen_bounds"] = [x, y, im.width, im.height]
+    im.info["capture_engine"] = "wgc_hdr" if result.get("hdr") else "wgc"
+    return im
+
+
 def capture_window_pil(hwnd: int, *, crop_dwm: bool = True) -> Image.Image:
+    """Read a window without activating it. Raw border-inclusive requests stay on GDI."""
+    preferred = crop_dwm and _prefer_wgc(hwnd)
+    wgc = None
+    if preferred:
+        wgc = _capture_wgc(hwnd)
+        if wgc is not None and not is_blank_window_frame(wgc):
+            return wgc
+    try:
+        im = _print_window_pil(hwnd, crop_dwm=crop_dwm)
+    except (OSError, RuntimeError):
+        if crop_dwm and not preferred:
+            wgc = _capture_wgc(hwnd)
+        if crop_dwm and wgc is not None:
+            return wgc
+        raise
+    if crop_dwm and is_blank_window_frame(im):
+        if not preferred:
+            wgc = _capture_wgc(hwnd)
+        if wgc is not None:
+            return wgc
+    im.info["capture_engine"] = "win32_printwindow_dwm" if crop_dwm else "win32_printwindow"
+    return im
+
+
+def _print_window_pil(hwnd: int, *, crop_dwm: bool = True) -> Image.Image:
     """
     Capture a single window via Win32 PrintWindow(PW_RENDERFULLCONTENT) to include DWM/GPU surfaces even in background.
     When `crop_dwm=True` (default), trims invisible Win10/11 DWM shadow/resize borders using DWMWA_EXTENDED_FRAME_BOUNDS
@@ -332,61 +443,29 @@ def capture_window_pil(hwnd: int, *, crop_dwm: bool = True) -> Image.Image:
     ext = _dwm_extended_frame_rect(int(hwnd)) if crop_dwm else None
     w = max(1, int(rect.right - rect.left))
     h = max(1, int(rect.bottom - rect.top))
-    hdc_screen = user32.GetDC(None)
-    if not hdc_screen:
-        raise ctypes.WinError(ctypes.get_last_error())
-    hdc_mem = None
-    hbmp = None
-    old_obj = None
-    try:
-        hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
-        if not hdc_mem:
-            raise ctypes.WinError(ctypes.get_last_error())
-        hbmp = gdi32.CreateCompatibleBitmap(hdc_screen, w, h)
-        if not hbmp:
-            raise ctypes.WinError(ctypes.get_last_error())
-        old_obj = gdi32.SelectObject(hdc_mem, hbmp)
+
+    def draw(_screen, hdc_mem):
         ok = user32.PrintWindow(wintypes.HWND(int(hwnd)), hdc_mem, PW_RENDERFULLCONTENT)
         if not ok:
             ok = user32.PrintWindow(wintypes.HWND(int(hwnd)), hdc_mem, 0)
             if not ok:
                 raise ctypes.WinError(ctypes.get_last_error())
 
-        bmi = _BITMAPINFO()
-        bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
-        bmi.bmiHeader.biWidth = w
-        bmi.bmiHeader.biHeight = -h
-        bmi.bmiHeader.biPlanes = 1
-        bmi.bmiHeader.biBitCount = 32
-        bmi.bmiHeader.biCompression = BI_RGB
-
-        buf = ctypes.create_string_buffer(w * h * 4)
-        lines = gdi32.GetDIBits(hdc_mem, hbmp, 0, h, buf, ctypes.byref(bmi), DIB_RGB_COLORS)
-        if not lines:
-            raise RuntimeError("PrintWindow GetDIBits returned 0 scanlines.")
-        im = Image.frombuffer("RGB", (w, h), buf, "raw", "BGRX", 0, 1).copy()
-        sx, sy, sw, sh = int(rect.left), int(rect.top), int(w), int(h)
-        if crop_dwm and ext is not None:
-            er_l, er_t, er_r, er_b = ext
-            il = max(0, er_l - int(rect.left))
-            it = max(0, er_t - int(rect.top))
-            ir = max(0, int(rect.right) - er_r)
-            ib = max(0, int(rect.bottom) - er_b)
-            cw = w - il - ir
-            ch = h - it - ib
-            if (il or it or ir or ib) and cw >= 32 and ch >= 32:
-                im = im.crop((il, it, w - ir, h - ib))
-                sx, sy, sw, sh = int(rect.left + il), int(rect.top + it), int(cw), int(ch)
-        im.info["screen_bounds"] = [sx, sy, sw, sh]
-        return im
-    finally:
-        if old_obj and hdc_mem:
-            gdi32.SelectObject(hdc_mem, old_obj)
-        if hbmp:
-            gdi32.DeleteObject(hbmp)
-        if hdc_mem:
-            gdi32.DeleteDC(hdc_mem)
-        user32.ReleaseDC(None, hdc_screen)
+    im = _capture_gdi(w, h, draw)
+    sx, sy, sw, sh = int(rect.left), int(rect.top), int(w), int(h)
+    if crop_dwm and ext is not None:
+        er_l, er_t, er_r, er_b = ext
+        il = max(0, er_l - int(rect.left))
+        it = max(0, er_t - int(rect.top))
+        ir = max(0, int(rect.right) - er_r)
+        ib = max(0, int(rect.bottom) - er_b)
+        cw = w - il - ir
+        ch = h - it - ib
+        if (il or it or ir or ib) and cw >= 32 and ch >= 32:
+            im = im.crop((il, it, w - ir, h - ib))
+            sx, sy, sw, sh = int(rect.left + il), int(rect.top + it), int(cw), int(ch)
+    im.info["screen_bounds"] = [sx, sy, sw, sh]
+    return im
 
 
 def is_blank_window_frame(im: Image.Image) -> bool:
@@ -396,8 +475,13 @@ def is_blank_window_frame(im: Image.Image) -> bool:
     (max(24, w // 40)) so a painted titlebar or scrollbar over a solid blank GPU surface is accurately flagged.
     """
     w, h = im.size
+    if im.info.get("capture_engine") in ("wgc", "wgc_hdr"):
+        # A real capture may be mostly empty except for a tiny indicator.
+        # Exclude the frame, but retain sparse RGB changes inside the client.
+        sample = im.crop((8, 64, w - 8, h - 8)) if min(w, h) >= 160 else im
+        return all(hi - lo <= 2 for lo, hi in sample.getextrema())
     if w < 160 or h < 160:
-        return False
+        return all(hi - lo <= 2 for lo, hi in im.convert("RGB").getextrema())
     top = min(64, max(40, h // 10))
     margin = 16
     right_margin = max(24, w // 40)
@@ -416,34 +500,189 @@ def is_blank_window_frame(im: Image.Image) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Fast C-Speed Visual Diff Metrics (<3ms)
+# RGB visual diff metrics
 # ---------------------------------------------------------------------------
-def image_diff_metrics(img_a: Image.Image, img_b: Image.Image, pixel_delta: int = 12) -> dict[str, float]:
-    """
-    Compare two PIL RGB images in native C via PIL ImageChops + histogram.
-    Returns:
-      - mad: mean absolute luminance difference (0.0 .. 255.0)
-      - changed_ratio: fraction of pixels whose luminance changed by > pixel_delta (0.0 .. 1.0)
-    """
-    a = img_a.convert("L")
-    b = img_b.convert("L")
+def image_diff_metrics(img_a: Image.Image, img_b: Image.Image, pixel_delta: int = 12) -> dict[str, Any]:
+    """RGB mean, exact changed-pixel bounds (xywh) and an 8 by 8 spatial summary."""
+    a = img_a if img_a.mode == "RGB" else img_a.convert("RGB")
+    b = img_b if img_b.mode == "RGB" else img_b.convert("RGB")
     if a.size != b.size:
         b = b.resize(a.size, Image.Resampling.BILINEAR)
-    # Downsample large frames to <= 480px width for sub-3ms diffing
-    if a.width > 480:
-        nh = max(1, int(round(a.height * (480.0 / a.width))))
-        a = a.resize((480, nh), Image.Resampling.BILINEAR)
-        b = b.resize((480, nh), Image.Resampling.BILINEAR)
     diff = ImageChops.difference(a, b)
+    rect = diff.getbbox()
+    empty = {"mad": 0.0, "changed_ratio": 0.0, "max_cell_ratio": 0.0, "max_cell_mad": 0.0,
+             "changed_pixels": 0, "diff_bbox": None, "jitter": False, "local_change": False}
+    if rect is None:
+        return empty
+    w, h = a.size
+    n = max(1, w * h)
+    x0, y0, x1, y1 = rect
+    if rect != (0, 0, w, h):
+        diff = diff.crop(rect)
     hist = diff.histogram()
-    total = max(1, sum(hist))
-    mad = sum(i * c for i, c in enumerate(hist)) / float(total)
-    cutoff = max(1, min(255, int(pixel_delta) + 1))
-    changed_ratio = sum(hist[cutoff:]) / float(total)
-    return {
-        "mad": round(mad, 3),
-        "changed_ratio": round(changed_ratio, 5),
-    }
+    mad = sum((i % 256) * count for i, count in enumerate(hist)) / (3 * n)
+    peak = _peak_rgb(diff)
+    mask = peak.point([255 if i > pixel_delta else 0 for i in range(256)])
+    bbox = mask.getbbox()
+    if not bbox:
+        return {**empty, "mad": round(mad, 5)}
+    left, top, right, bottom = bbox
+    bw, bh = right - left, bottom - top
+    changed, cells = 0, 0
+    indicator = False
+    max_ratio = max_mad = 0.0
+    # Aggregate only intersecting cells. Use native histograms before rounding:
+    # a tiny spinner on a 4K display can disappear in an 8-bit thumbnail.
+    for row in range(8):
+        y, y2 = h * row // 8, h * (row + 1) // 8
+        if y2 <= y0 + top or y >= y0 + bottom or y2 == y:
+            continue
+        for col in range(8):
+            x, x2 = w * col // 8, w * (col + 1) // 8
+            if x2 <= x0 + left or x >= x0 + right or x2 == x:
+                continue
+            clip = max(0, x - x0), max(0, y - y0), min(x1, x2) - x0, min(y1, y2) - y0
+            counts = peak.crop(clip).histogram()
+            count = sum(counts[max(0, int(pixel_delta) + 1):])
+            if count:
+                area = (x2 - x) * (y2 - y)
+                cells += 1
+                changed += count
+                if not indicator and sum(counts[max(36, int(pixel_delta) + 1):]) >= 20:
+                    local_box = mask.crop(clip).getbbox()
+                    if local_box:
+                        l, t, r, b = local_box
+                        indicator = min(r - l, b - t) >= 3
+                max_ratio = max(max_ratio, count / area)
+                max_mad = max(max_mad, sum(i * k for i, k in enumerate(counts)) / area)
+    # Thin spinners can lie exactly on four cell boundaries. Consider
+    # neighboring changed columns together, independent of a distant caret.
+    if not indicator and changed >= 24:
+        strong = peak.point([0] * 36 + [255] * 220)
+        for start, stop in _runs(strong.getprojection()[0], 3):
+            if stop - start < 3:
+                continue
+            part = strong.crop((start, 0, stop, strong.height))
+            if part.histogram()[255] >= 24:
+                _, upper, _, lower = part.getbbox()
+                if lower - upper >= 3:
+                    indicator = True
+                    break
+    amplitude = peak.getextrema()[1]
+    compact = max(bw, bh) <= 64
+    jitter = compact and changed < n * .1 and (
+        min(bw, bh) <= 2 or ((cells <= 4 or max(bw, bh) <= 20) and changed < 384 and amplitude < 36))
+    local = not jitter and changed >= 24 and (indicator or max_ratio >= 0.005 or (compact and amplitude >= 36))
+    return {"mad": round(mad, 5), "changed_ratio": round(changed / n, 8),
+            "max_cell_ratio": round(max_ratio, 8), "max_cell_mad": round(max_mad, 5),
+            "changed_pixels": changed, "diff_bbox": [x0 + left, y0 + top, bw, bh],
+            "jitter": jitter, "local_change": local}
+
+
+def visual_change(metrics: dict, threshold: float) -> bool:
+    """Respect stricter caller thresholds, and suppress isolated caret flicker."""
+    if threshold != 0.005:
+        return metrics["changed_ratio"] >= threshold
+    return not metrics.get("jitter") and (metrics["changed_ratio"] >= threshold
+                                         or bool(metrics.get("local_change")))
+
+
+def _runs(occupied, gap):
+    """Inclusive start, exclusive end of adjacent nonempty columns."""
+    start = end = None
+    for col, present in enumerate(occupied):
+        if present:
+            if start is None:
+                start = col
+            elif col - end > gap:
+                yield start, end
+                start = col
+            end = col + 1
+    if start is not None:
+        yield start, end
+
+
+def _peak_rgb(image):
+    red, green, blue = image.split()
+    return ImageChops.lighter(ImageChops.lighter(red, green), blue)
+
+
+def _local_edges(image):
+    return _peak_rgb(ImageChops.difference(image.filter(ImageFilter.MaxFilter(3)),
+                                           image.filter(ImageFilter.MinFilter(3))))
+
+
+def hover_diff_bbox(before, after, x, y, *, regions=None):
+    """Locate newly painted controls, excluding row tint, old text and isolated carets."""
+    peak = _peak_rgb(ImageChops.difference(before, after))
+    w, h = peak.size
+    # A sidebar can occupy less than half the band. Identify the horizontal
+    # extent of its tint and remove it separately on each scanline.
+    mask = Image.new("L", (w, h))
+    tint = Image.new("L", (w, h))
+    for row in range(h):
+        scan = peak.crop((0, row, w, row + 1))
+        counts = scan.histogram()
+        background = max(range(4, 256), key=counts.__getitem__)
+        row_mask = scan.point([0] * 13 + [255] * 243)
+        if counts[background] >= min(w, 48):
+            support = scan.point([255 if abs(i - background) <= 2 else 0 for i in range(256)])
+            tint.paste(support, (0, row))
+            # The newly drawn ink may be exactly the OLD background (a white
+            # glyph on a newly blue row). Compare against the new local fill.
+            painted = after.crop((0, row, w, row + 1))
+            for l, r in _runs(support.tobytes(), 40):
+                if r - l < min(w, 48):
+                    continue
+                area = painted.crop((l, 0, r, 1))
+                colors = area.getcolors(maxcolors=r - l)
+                count, shade = max(colors)
+                if count >= (r - l) // 3:
+                    residual = _peak_rgb(ImageChops.difference(area, Image.new("RGB", area.size, shade)))
+                    row_mask.paste(residual.point([0] * 13 + [255] * 243), (l, 0))
+        mask.paste(row_mask, (0, row))
+    mask.paste(0, (max(0, x - 12), max(0, y - 12), min(w, x + 13), min(h, y + 13)))
+    scope = (0, w)
+    density = tint.resize((w, 1), Image.Resampling.BOX).tobytes()
+    for left, right in _runs((v >= 32 for v in density), 40):
+        if right - left >= 48 and left - 12 <= x < right + 12:
+            scope = max(0, left - 16), min(w, right + 16)
+            break
+    columns, _ = mask.getprojection()
+    valid = []
+    for start, stop in _runs(columns, 3):
+        if stop <= scope[0] or start >= scope[1]:
+            continue
+        segment = mask.crop((start, 0, stop, h))
+        l, top, r, bottom = segment.getbbox()
+        if (r - l <= 2 and bottom - top > 6) or segment.histogram()[255] < 4:
+            continue
+        # A label gaining brightness has the same edges. Require new
+        # contrast on previously flat pixels before returning a control.
+        box = max(0, start - 2), max(0, top - 2), min(w, stop + 2), min(h, bottom + 2)
+        old = _local_edges(before.crop(box)).point([0] * 6 + [255] * 250).filter(ImageFilter.MaxFilter(3))
+        new = _local_edges(after.crop(box)).point([0] * 13 + [255] * 243)
+        # Subpixel antialiasing can move a few threshold crossings even
+        # when only text color changed. Require support from multiple edges.
+        if ImageChops.subtract(new, old).histogram()[255] >= max(2, new.histogram()[255] * .1):
+            valid.append((start + l, top, start + r, bottom))
+    if not valid:
+        return None
+    if regions is not None:
+        regions.extend((l, t, r - l, b - t) for l, t, r, b in valid)
+    x0, y0 = min(r[0] for r in valid), min(r[1] for r in valid)
+    return [x0, y0, max(r[2] for r in valid) - x0, max(r[3] for r in valid) - y0]
+
+
+def monitor_at_point(x: int, y: int) -> list[int]:
+    for monitor in list_monitors():
+        # A virtual bounding box may contain gaps between real displays.
+        if monitor.get("id") == "monitor-primary":
+            raise ValueError("Physical monitor layout unavailable.")
+        left, top, w, h = monitor["bounds"]
+        if left <= x < left + w and top <= y < top + h:
+            return [left, top, w, h]
+    raise ValueError("The physical point is outside all visible monitors.")
 
 
 # ---------------------------------------------------------------------------
@@ -496,6 +735,18 @@ def get_cursor_info() -> dict[str, Any]:
         "y": int(ci.ptScreenPos.y),
         "handle": h,
     }
+
+
+def menu_owner(thread_id: int) -> int | None:
+    """Return an HWND, 0 for no menu, or None for an indeterminate transition."""
+    info = _GUITHREADINFO()
+    info.cbSize = ctypes.sizeof(info)
+    if not thread_id or not user32.GetGUIThreadInfo(thread_id, ctypes.byref(info)):
+        return None
+    # GUI_INMENUMODE | GUI_SYSTEMMENUMODE | GUI_POPUPMENUMODE
+    if info.flags & (0x4 | 0x8 | 0x10):
+        return info.hwndMenuOwner or None
+    return None if info.hwndMenuOwner else 0
 
 
 def get_active_caret_bounds() -> dict[str, Any] | None:
@@ -552,26 +803,43 @@ def _window_at_point(x: int, y: int) -> dict[str, Any] | None:
     }
 
 
+def check_sample_radius(radius: int) -> None:
+    if type(radius) is not int or not 0 <= radius <= 10:
+        raise ValueError("sample_radius must be an integer between 0 and 10.")
+
+
 def inspect_point(
     x: int | None = None,
     y: int | None = None,
     sample_radius: int = 0,
     include_caret: bool = True,
+    *,
+    require_hover: bool = False,
 ) -> dict[str, Any]:
     """
     Inspect pixel color (RGB/HEX/luminance), cursor shape, active caret bounds, and window
     at physical screen coordinate (x, y) (defaults to current mouse cursor position).
     """
-    if not 0 <= sample_radius <= 10:
-        raise ValueError("sample_radius must be between 0 and 10.")
+    check_sample_radius(sample_radius)
     cursor = get_cursor_info()
+    if (x is None or y is None) and not cursor.get("ok"):
+        raise ValueError("Cursor position unavailable. Supply x and y.")
     px = int(cursor["x"]) if x is None else int(x)
     py = int(cursor["y"]) if y is None else int(y)
 
-    size = sample_radius * 2 + 1
-    patch = capture_region_pil(px - sample_radius, py - sample_radius, size, size)
+    def check_hover(info):
+        if not info.get("ok") or (info["x"], info["y"]) != (px, py):
+            raise ValueError("Pointer is not at the requested point.")
+
+    if require_hover:
+        check_hover(cursor)
+
+    mx, my, mw, mh = monitor_at_point(px, py)
+    x0, y0 = max(mx, px - sample_radius), max(my, py - sample_radius)
+    x1, y1 = min(mx + mw, px + sample_radius + 1), min(my + mh, py + sample_radius + 1)
+    patch = capture_region_pil(x0, y0, x1 - x0, y1 - y0)
     raw = patch.tobytes()
-    n_px = max(1, size * size)
+    n_px = patch.width * patch.height
     r = int(round(sum(raw[0::3]) / n_px))
     g = int(round(sum(raw[1::3]) / n_px))
     b = int(round(sum(raw[2::3]) / n_px))
@@ -589,6 +857,8 @@ def inspect_point(
     }
     if include_caret:
         out["caret"] = get_active_caret_bounds()
+    if require_hover:
+        check_hover(get_cursor_info())
     return out
 
 
@@ -620,6 +890,13 @@ def _nms_matches(candidates: list[dict[str, Any]], max_results: int, iou_thresh:
     return kept
 
 
+def _center_channels(samples, ch):
+    pixels = len(samples) // ch
+    means = [sum(samples[i::ch]) / pixels for i in range(ch)]
+    centered = [value - means[i % ch] for i, value in enumerate(samples)]
+    return centered, math.sqrt(sum(v * v for v in centered))
+
+
 def _exact_patch_ncc(
     hay_bytes: bytes,
     hay_w: int,
@@ -628,7 +905,6 @@ def _exact_patch_ncc(
     y: int,
     tpl_vals: list[float],
     tpl_offsets: list[tuple[int, int]],
-    tpl_mean: float,
     tpl_norm: float,
 ) -> float:
     """Compute exact Zero-Mean Normalized Cross-Correlation (TM_CCOEFF_NORMED) at (x, y)."""
@@ -646,17 +922,230 @@ def _exact_patch_ncc(
             append(hay_bytes[idx])
             append(hay_bytes[idx + 1])
             append(hay_bytes[idx + 2])
-    n = len(vals)
-    h_mean = sum(vals) / float(n)
-    dot = 0.0
-    h_ss = 0.0
-    for hv, tv in zip(vals, tpl_vals):
-        hd = hv - h_mean
-        dot += hd * tv
-        h_ss += hd * hd
-    if h_ss <= 1e-6:
+    centered, norm = _center_channels(vals, ch)
+    if norm <= 1e-6:
         return 0.0
-    return dot / (math.sqrt(h_ss) * tpl_norm)
+    return sum(hv * tv for hv, tv in zip(centered, tpl_vals)) / (norm * tpl_norm)
+
+
+@functools.lru_cache(maxsize=16)
+def _template_pyramid(path: Path, mtime_ns: int, size: int):
+    """Cache decoded pixels and a bounded set of scaled/coarse pyramid levels."""
+    with Image.open(path) as source:
+        rgba = source.convert("RGBA")
+        base = rgba.convert("RGB")
+        alpha = rgba.getchannel("A")
+        low, high = alpha.getextrema()
+        if low == high and low >= 128:
+            alpha = None
+
+    @functools.lru_cache(maxsize=6)
+    def level(width, height):
+        if (width, height) == base.size:
+            tpl, mask = base, alpha
+        else:
+            # Premultiply before resizing so transparent RGB does not leak into thin strokes.
+            tpl = (rgba.resize((width, height), Image.Resampling.LANCZOS).convert("RGB") if alpha
+                   else base.resize((width, height), Image.Resampling.LANCZOS))
+            mask = alpha.resize((width, height), Image.Resampling.NEAREST) if alpha else None
+        return tpl, mask, _coarse_level(tpl, mask)
+
+    return base.size, level
+
+
+def _coarse_level(tpl, mask):
+    gray = tpl.convert("L")
+    w, h = gray.size
+    pyr = 4 if min(w, h) >= 64 else 2 if min(w, h) >= 24 else 1
+    dims = w // pyr, h // pyr
+    if pyr == 1:
+        return 1, gray, mask.tobytes() if mask else None
+    if mask is None:
+        return pyr, gray.resize(dims, Image.Resampling.BILINEAR).filter(ImageFilter.BoxBlur(1)), None
+    # Keep transparent borders from bleeding into the coarse anchor samples.
+    eroded = mask.filter(ImageFilter.MinFilter(3)).resize(dims, Image.Resampling.NEAREST)
+    if sum(eroded.histogram()[128:]) < 8:
+        return 1, gray, mask.tobytes()
+    binary = mask.point([0] * 128 + [255] * 128)
+    hist = gray.histogram(binary)
+    mean = round(sum(i * n for i, n in enumerate(hist)) / max(1, sum(hist)))
+    clean = Image.composite(gray, Image.new("L", gray.size, mean), binary)
+    return pyr, clean.resize(dims, Image.Resampling.BILINEAR), eroded.tobytes()
+
+
+def _match_silhouette(matcher, hay, template, mask, grayscale, threshold, limit):
+    """For single ink on transparency, the alpha shape carries the contrast.
+
+    Flat RGB has zero spatial variance. Include the transparent neighborhood
+    in the correlation so an unrelated solid patch cannot match a '+' stroke.
+    """
+    if mask is None:
+        return None
+    low, high = mask.getextrema()
+    cut = (low + high + 1) // 2
+    shape = mask.point([0] * cut + [255] * (256 - cut))
+    if not shape.getbbox() or not shape.histogram()[0]:
+        return None
+    channels = (template.convert("L"),) if grayscale else template.convert("RGB").split()
+    colors = []
+    for band in channels:
+        hist = band.histogram(shape)
+        values = [i for i, n in enumerate(hist) if n]
+        if values[-1] - values[0] > 3:
+            return None
+        colors.append(max(values, key=hist.__getitem__))
+    source = hay.convert("L" if grayscale else "RGB")
+    fill = colors[0] if grayscale else tuple(colors)
+    delta = ImageChops.difference(source, Image.new(source.mode, source.size, fill))
+    if not grayscale:
+        red, green, blue = delta.split()
+        delta = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+    similarity = ImageChops.invert(delta)
+    if grayscale or max(colors) - min(colors) < 16:
+        return matcher(similarity, mask, threshold, limit, True, None)
+
+    # NCC alone can score the same outline in a different color as 1.0.
+    # Permit about 30 degrees hue drift, independent of brightness.
+    hue = Image.new("RGB", (1, 1), fill).convert("HSV").getpixel((0, 0))[0]
+    hue_ok = [255 if min(abs(i - hue), 255 - abs(i - hue)) <= 21 else 0 for i in range(256)]
+    if not any(mask.histogram()[1:255]):
+        h, s, v = source.convert("HSV").split()
+        # An almost black pixel can have high relative saturation but no usable hue.
+        chroma = ImageChops.multiply(s, v).point([0] * 6 + [255] * 250)
+        keep = ImageChops.darker(h.point(hue_ok), chroma)
+        return matcher(ImageChops.darker(similarity, keep), shape, threshold, limit, True, None)
+
+    # A blended pixel is a*ink+(1-a)*background. Solve for the ink using
+    # two opacity bands; neither band needs to be entirely transparent.
+    outside = ImageChops.invert(shape)
+    a = ImageStat.Stat(mask, shape).mean[0] / 255
+    b = ImageStat.Stat(mask, outside).mean[0] / 255
+    w, h = mask.size
+
+    def accept(x, y):
+        tile = source.crop((x, y, x + w, y + h))
+        light = ImageStat.Stat(tile, outside).mean
+        solid = ImageStat.Stat(tile, shape).mean
+        ink = tuple(max(0, min(255, round((f * (1-b) - g * (1-a)) / (a-b)))) for f, g in zip(solid, light))
+        actual = Image.new("RGB", (1, 1), ink).convert("HSV").getpixel((0, 0))[0]
+        return max(ink) - min(ink) >= 6 and hue_ok[actual]
+
+    return matcher(similarity, mask, threshold, limit, True, None, accept=accept)
+
+
+def _match_single_scale_numpy(hay_im, tpl_im, threshold, max_results, grayscale, alpha_mask, *, accept=None):
+    """Tiled zero-mean NCC. FFT for large searches, strided views for small ROIs."""
+    np = _np
+    ink_hits = _match_silhouette(_match_single_scale_numpy, hay_im, tpl_im, alpha_mask, grayscale, threshold, max_results)
+    if ink_hits is not None:
+        return ink_hits
+    tw, th = tpl_im.size
+    cols, rows = hay_im.width - tw + 1, hay_im.height - th + 1
+    if min(tw, th) < 2 or min(cols, rows) <= 0:
+        return []
+    mode = "L" if grayscale else "RGB"
+    channels = 1 if grayscale else 3
+    hay = np.asarray(hay_im.convert(mode)).reshape(hay_im.height, hay_im.width, channels)
+    tpl = np.asarray(tpl_im.convert(mode), dtype=np.float64).reshape(th, tw, channels)
+    mask = np.ones((th, tw)) if alpha_mask is None else (np.asarray(alpha_mask) >= 128).astype(np.float64)
+    count = mask.sum()
+    if count < 4:
+        return []
+    means = (tpl * mask[:, :, None]).sum(axis=(0, 1)) / count
+    centered = (tpl - means) * mask[:, :, None]
+    norm = np.linalg.norm(centered.ravel())
+    if norm < 1e-6:
+        return []
+    # A tile needs only the valid correlation. Circular wrap affects the unused
+    # edges, so we can pad each axis to the input length, not input + template.
+    hits = []
+    scores = np.empty((rows, cols), dtype=np.float32)
+    small = rows * cols * th * tw * channels <= 16_000_000
+    for y in range(0, rows, 512):
+        for x in range(0, cols, 512):
+            ny, nx = min(512, rows - y), min(512, cols - x)
+            block = hay[y:y + ny + th - 1, x:x + nx + tw - 1].astype(np.float64)
+            dims = block.shape[:2]
+
+            def correlate(plane, kernel):
+                if small and hasattr(np.lib.stride_tricks, "sliding_window_view"):
+                    view = np.lib.stride_tricks.sliding_window_view(plane, (th, tw))
+                    return np.einsum("ijkl,kl->ij", view, kernel, optimize=False)
+                freq = np.fft.rfft2(plane)
+                freq *= np.fft.rfft2(kernel, s=dims, axes=(0, 1)).conj()
+                return np.fft.irfft2(freq, s=dims, axes=(0, 1))[:ny, :nx]
+
+            def total(plane):
+                if alpha_mask is not None:
+                    return correlate(plane, mask)
+                integral = np.pad(plane.cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+                return (integral[th:, tw:] - integral[:-th, tw:]
+                        - integral[th:, :-tw] + integral[:-th, :-tw])
+
+            dot = sum(correlate(block[:, :, i], centered[:, :, i]) for i in range(channels))
+            # RGB offsets are not spatial information. Constant colored
+            # patches must have zero variance even when R, G and B differ.
+            ss = total((block * block).sum(2))
+            for i in range(channels):
+                ss -= total(block[:, :, i]) ** 2 / count
+            score = np.divide(dot, norm * np.sqrt(np.maximum(0, ss)),
+                              out=np.zeros_like(dot), where=ss > 1e-5)
+            scores[y:y + ny, x:x + nx] = np.where(score >= threshold - 1e-9, score, 0)
+    # Suppress peaks globally. One tile's best hit may eliminate multiple
+    # neighbors in the next tile, making its lower-ranked hits necessary.
+    ranked = None
+    if accept:
+        peaks = np.flatnonzero(scores)
+        ranked = iter(peaks[np.argsort(-scores.ravel()[peaks], kind="stable")])
+    while len(hits) < max_results:
+        pos = next(ranked, None) if ranked is not None else scores.argmax()
+        if pos is None:
+            break
+        y, x = divmod(int(pos), cols)
+        peak = float(scores[y, x])
+        if accept and (not peak or not accept(x, y)):
+            continue
+        if not peak:
+            break
+        hits.append({"score": round(min(1.0, peak), 4), "pixel_bounds": [x, y, tw, th]})
+        y0, y1 = max(0, y - th + 1), min(rows, y + th)
+        x0, x1 = max(0, x - tw + 1), min(cols, x + tw)
+        dy, dx = np.ogrid[y0:y1, x0:x1]
+        intersection = (tw - np.abs(dx - x)) * (th - np.abs(dy - y))
+        scores[y0:y1, x0:x1][intersection > .35 * (2 * th * tw - intersection)] = 0
+    return hits
+
+
+def _flat_matches(hay, size, color, threshold, max_results):
+    """NCC has no spatial variance here. Rank constant patches by worst channel error."""
+    tw, th = size
+    hw, hh = hay.size
+    if tw > hw or th > hh or min(size) < 2:
+        return []
+    if isinstance(color, int):
+        error = ImageChops.difference(hay.convert("L"), Image.new("L", hay.size, color))
+    else:
+        r, g, b = ImageChops.difference(hay.convert("RGB"), Image.new("RGB", hay.size, color)).split()
+        error = ImageChops.lighter(ImageChops.lighter(r, g), b)
+    # Sliding maximum in O(log w + log h) native passes. Wrapping pixels
+    # occur only outside the valid top-left anchor range cropped below.
+    for x, y, length in ((1, 0, tw), (0, 1, th)):
+        covered = 1
+        while covered < length:
+            step = min(covered, length - covered)
+            error = ImageChops.lighter(error, ImageChops.offset(error, -x * step, -y * step))
+            covered += step
+    error = error.crop((0, 0, hw - tw + 1, hh - th + 1))
+    hits = []
+    while len(hits) < max_results:
+        best = error.getextrema()[0]
+        score = 1 - best / 255
+        if score < threshold:
+            break
+        y, x = divmod(error.tobytes().index(best), error.width)
+        hits.append(dict(score=round(score, 4), pixel_bounds=[x, y, tw, th]))
+        error.paste(255, (x - tw // 2, y - th // 2, x + tw // 2 + 1, y + th // 2 + 1))
+    return hits
 
 
 def _match_single_scale_pil(
@@ -666,13 +1155,18 @@ def _match_single_scale_pil(
     max_results: int,
     grayscale: bool,
     alpha_mask: Image.Image | None,
+    coarse=None,
+    *, accept=None,
 ) -> list[dict[str, Any]]:
     """
     Fast pure-PIL 3-stage coarse-to-fine Normalized Cross-Correlation (NCC) matcher.
-    1) Coarse pyramid scan with high-contrast anchor pixels & early-abort SAD
+    1) Coarse pyramid scan with high-contrast anchor pixels & normalized SAD
     2) Local neighborhood refinement at 1x resolution
     3) Exact full-template Zero-Mean NCC + local hill-climb + NMS
     """
+    ink_hits = _match_silhouette(_match_single_scale_pil, hay_im, tpl_im, alpha_mask, grayscale, threshold, max_results)
+    if ink_hits is not None:
+        return ink_hits
     hw, hh = hay_im.size
     tw, th = tpl_im.size
     if tw > hw or th > hh or tw < 2 or th < 2:
@@ -682,6 +1176,8 @@ def _match_single_scale_pil(
     ch = 1 if grayscale else 3
     hay_l = hay_im.convert("L")
     tpl_l = tpl_im.convert("L")
+    if alpha_mask is None and not grayscale and all(lo == hi for lo, hi in tpl_im.getextrema()):
+        return _flat_matches(hay_im, tpl_im.size, tpl_im.getpixel((0, 0)), threshold, max_results)
 
     # Build valid pixel coordinates (respecting alpha mask if PNG template has transparency)
     mask_bytes = alpha_mask.tobytes() if alpha_mask is not None else None
@@ -712,58 +1208,32 @@ def _match_single_scale_pil(
         for dx, dy in eval_coords:
             idx = (dy * tw + dx) * 3
             raw_tv.extend((tpl_exact_bytes[idx], tpl_exact_bytes[idx + 1], tpl_exact_bytes[idx + 2]))
-    t_mean = sum(raw_tv) / float(len(raw_tv))
-    t_centered = [v - t_mean for v in raw_tv]
-    t_norm = math.sqrt(sum(v * v for v in t_centered))
+    t_centered, t_norm = _center_channels(raw_tv, ch)
     if t_norm <= 1e-6:
         return []
 
-    # Stage 1: Phase-invariant coarse grayscale pyramid scan
-    min_dim = min(tw, th)
-    if min_dim >= 64:
-        pyr = 4
-    elif min_dim >= 24:
-        pyr = 2
+    pyr, c_tpl, c_mask = coarse or _coarse_level(tpl_im, alpha_mask)
+    if c_mask is not None:
+        opaque = Image.frombytes("L", c_tpl.size, c_mask).point([0] * 128 + [255] * 128)
+        lo, hi = ImageStat.Stat(c_tpl, opaque).extrema[0]
     else:
-        pyr = 1
-
-    if pyr > 1 and alpha_mask is not None:
-        # Prevent transparent (0,0,0) pixels from bleeding into opaque icon edges during downsampling
-        # and restrict coarse anchors to interior opaque pixels immune to haystack background color.
-        t_bytes_orig = tpl_l.tobytes()
-        opaque_vals = [t_bytes_orig[i] for i, mv in enumerate(mask_bytes) if mv >= 128]
-        fill_l = int(round(sum(opaque_vals) / float(len(opaque_vals)))) if opaque_vals else 128
-        tpl_l_clean = Image.frombytes(
-            "L", (tw, th), bytes(t_bytes_orig[i] if mask_bytes[i] >= 128 else fill_l for i in range(len(t_bytes_orig)))
-        )
-        eroded = alpha_mask.filter(ImageFilter.MinFilter(3))
-        ctw = max(2, tw // pyr)
-        cth = max(2, th // pyr)
-        eroded_c = eroded.resize((ctw, cth), Image.Resampling.NEAREST).tobytes()
-        if sum(1 for v in eroded_c if v >= 128) >= 8:
-            chw = max(2, hw // pyr)
-            chh = max(2, hh // pyr)
-            c_hay = hay_l.resize((chw, chh), Image.Resampling.BILINEAR)
-            c_tpl = tpl_l_clean.resize((ctw, cth), Image.Resampling.BILINEAR)
-            c_mask = eroded_c
-        else:
-            pyr = 1
-            chw, chh, ctw, cth = hw, hh, tw, th
-            c_hay, c_tpl = hay_l, tpl_l
-            c_mask = mask_bytes
-    elif pyr > 1:
-        chw = max(2, hw // pyr)
-        chh = max(2, hh // pyr)
-        ctw = max(2, tw // pyr)
-        cth = max(2, th // pyr)
-        c_hay = hay_l.resize((chw, chh), Image.Resampling.BILINEAR).filter(ImageFilter.BoxBlur(1))
-        c_tpl = tpl_l.resize((ctw, cth), Image.Resampling.BILINEAR).filter(ImageFilter.BoxBlur(1))
-        c_mask = None
-    else:
-        chw, chh, ctw, cth = hw, hh, tw, th
-        c_hay, c_tpl = hay_l, tpl_l
-        c_mask = mask_bytes
-
+        lo, hi = c_tpl.getextrema()
+    if not grayscale and hi - lo < 4:
+        # Red and green indicators may have exactly the same luma.
+        ext = (ImageStat.Stat(tpl_im, alpha_mask.point([0] * 128 + [255] * 128)).extrema
+               if alpha_mask else tpl_im.getextrema())
+        channel = max(range(3), key=lambda i: ext[i][1] - ext[i][0])
+        if ext[channel][1] - ext[channel][0] > hi - lo:
+            hay_l = hay_im.convert("RGB").getchannel(channel)
+            tpl_l = tpl_im.getchannel(channel)
+            pyr, c_tpl, c_mask = 1, tpl_l, mask_bytes
+    ctw, cth = c_tpl.size
+    chw, chh = hw // pyr, hh // pyr
+    c_hay = hay_l
+    if pyr > 1:
+        c_hay = hay_l.resize((chw, chh), Image.Resampling.BILINEAR)
+        if c_mask is None:
+            c_hay = c_hay.filter(ImageFilter.BoxBlur(1))
     ch_bytes = c_hay.tobytes()
     ct_bytes = c_tpl.tobytes()
 
@@ -816,36 +1286,31 @@ def _match_single_scale_pil(
     anc_l1 = sum(abs(v) for v in anc_rel) or 1.0
     max_coarse_err = anc_l1 * max(0.55, (1.0 - threshold) * 4.5 + 0.45)
 
-    scan_step = 2 if (chw * chh > 350_000 and ctw >= 12 and cth >= 12) else 1
+    # Normalize candidate contrast as well as brightness. A hover tint or
+    # dimmed theme may reduce contrast by >50% without changing the icon.
+    scan_step = 2 if pyr > 1 and chw * chh > 350_000 and min(ctw, cth) >= 12 else 1
     max_cx = chw - ctw
     max_cy = chh - cth
     coarse_hits: list[tuple[float, int, int]] = []
-
-    a0_off, a1_off = anc_offs[0], anc_offs[1]
-    a2_off, a3_off = anc_offs[2], anc_offs[3]
-    d01 = anc_vals[0] - anc_vals[1]
-    d23 = anc_vals[2] - anc_vals[3]
-    pair_tol = max(10, int(abs(d01) * 0.48)) if abs(d01) >= 16 else 255
-    pair_tol2 = max(10, int(abs(d23) * 0.48)) if abs(d23) >= 16 else 255
-
+    a0_off, a1_off, a2_off, a3_off = anc_offs[:4]
+    min_pair = 1 if anc_vals[0] > anc_vals[1] else -8
+    min_pair2 = 1 if anc_vals[2] > anc_vals[3] else -8
     for cy in range(0, max_cy + 1, scan_step):
         row_base = cy * chw
         for cx in range(0, max_cx + 1, scan_step):
             base = row_base + cx
-            if abs((ch_bytes[base + a0_off] - ch_bytes[base + a1_off]) - d01) > pair_tol:
+            if ch_bytes[base + a0_off] - ch_bytes[base + a1_off] < min_pair:
                 continue
-            if abs((ch_bytes[base + a2_off] - ch_bytes[base + a3_off]) - d23) > pair_tol2:
+            if ch_bytes[base + a2_off] - ch_bytes[base + a3_off] < min_pair2:
                 continue
-            s_sum = 0
-            for off in anc_offs:
-                s_sum += ch_bytes[base + off]
-            s_mean = s_sum / float(k_anc)
-            err = 0.0
-            for off, rel_v in zip(anc_offs, anc_rel):
-                err += abs((ch_bytes[base + off] - s_mean) - rel_v)
-                if err > max_coarse_err:
-                    break
-            else:
+            samples = [ch_bytes[base + off] for off in anc_offs]
+            s_mean = sum(samples) / k_anc
+            s_l1 = sum(abs(v - s_mean) for v in samples)
+            if not s_l1:
+                continue
+            gain = anc_l1 / s_l1
+            err = sum(abs((v - s_mean) * gain - rel) for v, rel in zip(samples, anc_rel))
+            if err <= max_coarse_err:
                 coarse_hits.append((err, cx, cy))
 
     if not coarse_hits:
@@ -854,13 +1319,19 @@ def _match_single_scale_pil(
     coarse_hits.sort(key=lambda t: t[0])
     min_sep_x = max(2, ctw // 6)
     min_sep_y = max(2, cth // 6)
-    seeds: list[tuple[int, int]] = []
-    for _, cx, cy in coarse_hits:
-        if any(abs(cx - sx) < min_sep_x and abs(cy - sy) < min_sep_y for sx, sy in seeds):
-            continue
-        seeds.append((cx, cy))
-        if len(seeds) >= 60:
-            break
+    def seeds():
+        # Local bins keep repeated same-shape icons from causing quadratic work.
+        bins = {}
+        for _, cx, cy in coarse_hits:
+            bx, by = cx // min_sep_x, cy // min_sep_y
+            if any(abs(cx - sx) < min_sep_x and abs(cy - sy) < min_sep_y
+                   for i in (bx - 1, bx, bx + 1) for j in (by - 1, by, by + 1)
+                   for sx, sy in bins.get((i, j), ())):
+                continue
+            bins[(bx, by)] = [(cx, cy)]
+            yield cx, cy
+            if len(bins) >= 60 and not accept:
+                break
 
     # Stage 2 & 3: 1-pixel exhaustive refinement around each coarse seed using spatially-uniform + high-contrast subset
     max_x = hw - tw
@@ -902,14 +1373,12 @@ def _match_single_scale_pil(
         for dx, dy in sub_coords:
             idx = (dy * tw + dx) * 3
             sub_raw.extend((tpl_exact_bytes[idx], tpl_exact_bytes[idx + 1], tpl_exact_bytes[idx + 2]))
-    sub_mean = sum(sub_raw) / float(len(sub_raw))
-    sub_centered = [v - sub_mean for v in sub_raw]
-    sub_norm = math.sqrt(sum(v * v for v in sub_centered))
+    sub_centered, sub_norm = _center_channels(sub_raw, ch)
 
     refined: list[dict[str, Any]] = []
     visited_exact: set[tuple[int, int]] = set()
 
-    for scx, scy in seeds:
+    for scx, scy in seeds():
         fx0 = max(0, min(max_x, scx * pyr))
         fy0 = max(0, min(max_y, scy * pyr))
         best_sub = -1.0
@@ -918,7 +1387,7 @@ def _match_single_scale_pil(
         x_lo, x_hi = max(0, fx0 - radius), min(max_x, fx0 + radius)
         for fy in range(y_lo, y_hi + 1):
             for fx in range(x_lo, x_hi + 1):
-                sc = _exact_patch_ncc(hay_exact_bytes, hw, ch, fx, fy, sub_centered, sub_coords, sub_mean, sub_norm)
+                sc = _exact_patch_ncc(hay_exact_bytes, hw, ch, fx, fy, sub_centered, sub_coords, sub_norm)
                 if sc > best_sub:
                     best_sub = sc
                     best_pt = (fx, fy)
@@ -940,12 +1409,14 @@ def _match_single_scale_pil(
                 if (nx, ny) in visited_exact:
                     continue
                 visited_exact.add((nx, ny))
-                sc = _exact_patch_ncc(hay_exact_bytes, hw, ch, nx, ny, t_centered, eval_coords, t_mean, t_norm)
+                sc = _exact_patch_ncc(hay_exact_bytes, hw, ch, nx, ny, t_centered, eval_coords, t_norm)
                 if sc > best_exact:
                     best_exact = sc
                     best_exact_pt = (nx, ny)
-        if best_exact >= threshold:
+        if best_exact >= threshold - 1e-9:
             ex, ey = best_exact_pt
+            if accept and not accept(ex, ey):
+                continue
             refined.append(
                 {
                     "score": round(float(best_exact), 4),
@@ -963,7 +1434,11 @@ def _match_single_scale_cv2(
     max_results: int,
     grayscale: bool,
     alpha_mask: Image.Image | None,
+    *, accept=None,
 ) -> list[dict[str, Any]]:
+    ink_hits = _match_silhouette(_match_single_scale_cv2, hay_im, tpl_im, alpha_mask, grayscale, threshold, max_results)
+    if ink_hits is not None:
+        return ink_hits
     tw, th = tpl_im.size
     hw, hh = hay_im.size
     if tw > hw or th > hh or tw < 2 or th < 2:
@@ -982,7 +1457,7 @@ def _match_single_scale_cv2(
     cands = [
         {"score": round(float(res[y, x]), 4), "pixel_bounds": [int(x), int(y), int(tw), int(th)]}
         for y, x in zip(ys.tolist(), xs.tolist())
-        if math.isfinite(float(res[y, x]))
+        if math.isfinite(float(res[y, x])) and (not accept or accept(int(x), int(y)))
     ]
     return _nms_matches(cands, max_results=max_results)
 
@@ -1012,43 +1487,43 @@ def find_template_in_image(
     if not 1 <= max_results <= 50:
         raise ValueError("max_results must be between 1 and 50.")
 
-    raw_tpl = Image.open(tpl_p)
-    has_alpha = raw_tpl.mode in ("RGBA", "LA") or (raw_tpl.mode == "P" and "transparency" in raw_tpl.info)
-    base_alpha = None
-    if has_alpha:
-        rgba = raw_tpl.convert("RGBA")
-        alpha_band = rgba.split()[3]
-        # Only use alpha mask if image actually contains transparent pixels
-        ext = alpha_band.getextrema()
-        if ext and ext[0] < 128:
-            base_alpha = alpha_band
-        base_tpl = rgba.convert("RGB")
-    else:
-        base_tpl = raw_tpl.convert("RGB")
-
+    path = tpl_p.resolve()
+    stat = path.stat()
+    base_size, level = _template_pyramid(path, stat.st_mtime_ns, stat.st_size)
     scale_list = [float(s) for s in (scales or [1.0]) if 0.25 <= float(s) <= 3.0]
     if not scale_list:
         scale_list = [1.0]
 
-    use_cv2 = (_cv2 is not None and _np is not None)
-    engine = "opencv_ncc" if use_cv2 else "pil_pyramid_ncc"
+    engine = "pil_pyramid_ncc"
+    if _np is not None:
+        # Single-precision OpenCV scores for exact matches can be just below 1.
+        engine = "opencv_ncc" if _cv2 is not None and threshold < .99999 else "numpy_ncc"
     all_hits: list[dict[str, Any]] = []
 
-    for sc in scale_list:
-        if abs(sc - 1.0) < 1e-3:
-            tpl_s = base_tpl
-            alpha_s = base_alpha
+    for sc in dict.fromkeys(scale_list):
+        dims = base_size if abs(sc - 1.0) < 1e-3 else tuple(max(2, round(n * sc)) for n in base_size)
+        if dims[0] > haystack_im.width or dims[1] > haystack_im.height:
+            continue
+        tpl_s, alpha_s, coarse = level(*dims)
+        args = (haystack_im, tpl_s, threshold, max_results, grayscale, alpha_s)
+        if alpha_s is not None and not alpha_s.getbbox():
+            continue
+        flat_color = None
+        if alpha_s is None:
+            if grayscale:
+                low, high = tpl_s.convert("L").getextrema()
+                if low == high:
+                    flat_color = low
+            elif all(lo == hi for lo, hi in tpl_s.getextrema()):
+                flat_color = tpl_s.getpixel((0, 0))
+        if flat_color is not None:
+            hits = _flat_matches(haystack_im, dims, flat_color, threshold, max_results)
+        elif engine == "opencv_ncc":
+            hits = _match_single_scale_cv2(*args)
+        elif engine == "numpy_ncc":
+            hits = _match_single_scale_numpy(*args)
         else:
-            nw = max(2, int(round(base_tpl.width * sc)))
-            nh = max(2, int(round(base_tpl.height * sc)))
-            tpl_s = base_tpl.resize((nw, nh), Image.Resampling.LANCZOS)
-            alpha_s = base_alpha.resize((nw, nh), Image.Resampling.NEAREST) if base_alpha is not None else None
-
-        hits = (
-            _match_single_scale_cv2(haystack_im, tpl_s, threshold, max_results, grayscale, alpha_s)
-            if use_cv2
-            else _match_single_scale_pil(haystack_im, tpl_s, threshold, max_results, grayscale, alpha_s)
-        )
+            hits = _match_single_scale_pil(*args, coarse=coarse)
         for h in hits:
             h["scale"] = round(sc, 3)
             all_hits.append(h)
@@ -1076,7 +1551,7 @@ def find_template_in_image(
         "engine": engine,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         "template_path": str(tpl_p.resolve()),
-        "template_size": [base_tpl.width, base_tpl.height],
+        "template_size": list(base_size),
         "haystack_size": [haystack_im.width, haystack_im.height],
         "threshold": threshold,
         "match_count": len(enriched),
