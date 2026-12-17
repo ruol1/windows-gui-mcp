@@ -43,6 +43,7 @@ from typing import Any, Callable
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 import desktop_scope
+import task_scope
 import vision_tools
 import win32_input
 
@@ -310,6 +311,15 @@ class UserCancelledError(RuntimeError):
         super().__init__(str(payload.get("message") or "Cancelled by user."))
 
 
+class TargetChangedError(RuntimeError):
+    """Do not continue an input sequence at a different destination."""
+    def __init__(self):
+        reason = "Input target changed. Check completed steps and specify the intended window."
+        self.payload = {"ok": False, "error_code": "TARGET_CHANGED", "error": reason, "message": reason,
+                        "do_not_retry": True, "retryable": False, "delivery": "not_sent"}
+        super().__init__(reason)
+
+
 class DesktopBusyError(RuntimeError):
     """Raised when another session currently holds the exclusive desktop control lease."""
 
@@ -322,7 +332,9 @@ def normalize_session_id(session_id: str | None) -> str:
     s = str(session_id or "").strip()
     if not s:
         return "default"
-    return s[:64]
+    if len(s) > 64:
+        return task_scope.session_key("local", s)
+    return s
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -1000,6 +1012,8 @@ class SafetyOverlayManager:
     def __init__(self):
         self._lock = threading.RLock()
         self._lease_cond = threading.Condition(self._lock)
+        self.tasks = task_scope.Book()
+        self.execution_mode = _env_str("WINDOWS_GUI_EXECUTION_MODE", "background", ("background", "foreground"))
         self._cancel_event = _CancelEvent()
         self._ready_event = threading.Event()
 
@@ -1037,6 +1051,7 @@ class SafetyOverlayManager:
 
         # Execution / pause / multi-session Desktop Lease & per-session dual-slot focus-restore state
         self._active_ops: int = 0
+        self._reservations: dict[task_scope.Owner, int] = {}
         self._active_mutating_ops: int = 0
         self._current_action: str = ""
         self._preview_label: str = ""
@@ -1057,9 +1072,15 @@ class SafetyOverlayManager:
         self._focus_restore_callback: Callable[[int], bool] | None = None
         self._last_activity_ts: float = 0.0
         self._arm_ts: float = 0.0
+        self._foreground_sid: str | None = None
+        self._mouse_override_after = float("inf")
+        self._foreground_epoch = 0
+        self._returning = False
+        self._cancel_watchers = 0
         self._paused: bool = False
         self._pause_reason: str | None = None
         self._paused_at_mono: float = 0.0
+        self._pause_token = object()
         self._paused_at_wall: float = 0.0
         self._pause_expires_at: float = 0.0  # >0 = auto-resetting Esc/mouse window; 0 = persistent manual pause
         self._pause_banner_until: float = 0.0
@@ -1098,6 +1119,9 @@ class SafetyOverlayManager:
         self._hooks_armed: bool = False
         self._gap_listener_armed: bool = False
         self._hud_visible: bool = False
+        self._painted = None
+        self._step_ticket = None
+        self._toast_ticket = None
         self._border_visible: bool = False
         self.thinking_delay_s: float = max(0.3, min(10.0, float(os.getenv("WINDOWS_GUI_THINKING_DELAY_S", "1.5") or 1.5)))
         self.border_idle_fade_s: float = max(1.0, min(60.0, float(os.getenv("WINDOWS_GUI_BORDER_IDLE_FADE_S", "9.0") or 9.0)))
@@ -1109,6 +1133,7 @@ class SafetyOverlayManager:
         self._capture_excluded: bool = False
         self._class_registered: bool = False
         self._class_name: str = f"AgyWinGuiOverlay_{os.getpid()}_{id(self):x}"
+        self._successor = None
         self._shutdown_requested: bool = False
 
         self._load_preferences()
@@ -1132,6 +1157,7 @@ class SafetyOverlayManager:
             "smooth_cursor": "WINDOWS_GUI_SMOOTH_CURSOR",
             "restore_focus": "WINDOWS_GUI_RESTORE_FOCUS",
             "cancel_mode": "WINDOWS_GUI_CANCEL_MODE",
+            "execution_mode": "WINDOWS_GUI_EXECUTION_MODE",
             "mouse_override": "WINDOWS_GUI_MOUSE_OVERRIDE",
             "mouse_override_px": "WINDOWS_GUI_MOUSE_OVERRIDE_PX",
             "idle_hide_ms": "WINDOWS_GUI_IDLE_HIDE_MS",
@@ -1152,6 +1178,8 @@ class SafetyOverlayManager:
                         setattr(self, key, bool(val))
                     elif key == "cancel_mode" and str(val).strip().lower() in ("esc", "double_esc", "off"):
                         self.cancel_mode = str(val).strip().lower()
+                    elif key == "execution_mode" and val in ("background", "foreground"):
+                        self.execution_mode = val
                     elif key == "mouse_override_px":
                         self.mouse_override_px = max(60, min(1000, int(val)))
                     elif key == "idle_hide_ms":
@@ -1180,6 +1208,7 @@ class SafetyOverlayManager:
                 "smooth_cursor": self.smooth_cursor,
                 "restore_focus": self.restore_focus,
                 "cancel_mode": self.cancel_mode,
+                "execution_mode": self.execution_mode,
                 "mouse_override": self.mouse_override,
                 "mouse_override_px": self.mouse_override_px,
                 "idle_hide_ms": self.idle_hide_ms,
@@ -1289,11 +1318,14 @@ class SafetyOverlayManager:
         rec["session_last_touch"] = 0.0
         rec["big_task_active"] = False
         rec["task_suspended"] = False
+        rec.pop("suspended_owner", None)
         rec["origin_hwnd"] = 0
         rec["initial_origin"] = None
         rec["current_origin"] = None
         rec["task_hwnds"].clear()
         rec["task_pids"].clear()
+        rec.pop("last_activated", None)
+        rec.pop("user_reselected", None)
         rec["suppress_restore"] = False
         rec["app_caption"] = ""
         rec["status_text"] = ""
@@ -1324,25 +1356,28 @@ class SafetyOverlayManager:
 
     def _stash_handoff_origin_locked(self, rec: dict[str, Any], now: float) -> bool:
         """Preserve the user's pre-automation origin window across a direct lease handoff (zero flicker)."""
-        if not self.restore_focus or rec["suppress_restore"] or rec["focus_restored"]:
+        if not self.restore_focus or rec["suppress_restore"] or rec["focus_restored"] or rec.get("user_reselected"):
             return False
         prof = rec["current_origin"] or rec["initial_origin"]
         if not isinstance(prof, dict) and rec["origin_hwnd"]:
             prof = {"hwnd": int(rec["origin_hwnd"]), "pid": 0, "proc_create_time": 0, "source": "initial"}
         if isinstance(prof, dict) and int(prof.get("hwnd") or 0) > 0:
-            self._handoff_origin_profile = dict(prof)
+            self._handoff_origin_profile = dict(prof, _source_activation=rec.get("last_activated"))
             self._handoff_origin_expires = now + 10.0
             rec["focus_restored"] = True
             return True
         return False
 
-    def _consume_handoff_origin_locked(self, now: float) -> dict[str, Any] | None:
+    def _consume_handoff_origin_locked(self, now: float, rec) -> dict[str, Any] | None:
         prof = self._handoff_origin_profile
         exp = self._handoff_origin_expires
         self._handoff_origin_profile = None
         self._handoff_origin_expires = 0.0
         if isinstance(prof, dict) and now <= exp and int(prof.get("hwnd") or 0) > 0:
-            return dict(prof)
+            expected = prof.pop("_source_activation", None)
+            if expected and all(expected) and tuple(expected) == self._foreground_identity():
+                rec["last_activated"] = tuple(expected)
+                return dict(prof)
         return None
 
     def _lease_status_locked(self, now: float | None = None) -> dict[str, Any]:
@@ -1404,9 +1439,18 @@ class SafetyOverlayManager:
             return True
         return win32_input.release_session_inputs(sid)
 
+    def _handoff_input_error(self, sid):
+        if (self.tasks.current(sid) and win32_input.has_held_inputs(sid)
+                and not win32_input.admission_current(sid)):
+            return {"ok": False, "error_code": "INPUT_CHANGED", "do_not_retry": True,
+                    "error": "Another request now holds input. Check it before handing off."}
+
     def _prepare_handoff_locked(self, sid):
+        self.tasks.check()
         if self._lease_holder == sid and self._lease_active_ops:
             return self._build_busy_payload_locked(sid, waited_ms=0)
+        if problem := self._handoff_input_error(sid):
+            return problem
         if not self._release_inputs_locked(sid):
             return self._release_error()
         return None
@@ -1416,10 +1460,37 @@ class SafetyOverlayManager:
         return {"ok": False, "error_code": "ACTION_UNCERTAIN", "do_not_retry": True,
                 "error": "Input release was not confirmed."}
 
+    def _reserved_locked(self, sid):
+        return bool(self._reservations and self.tasks.lookup(sid) in self._reservations)
+
+    @contextmanager
+    def preserve_session(self, owner):
+        """A request admitted during an explicit reservation is not idle time."""
+        sid = owner.session
+        with self._lock:
+            rec = self._sessions.get(sid)
+            preserve = bool(rec and rec["big_task_active"] and rec["session_active"]
+                            and self._lease_holder == sid and not rec["task_suspended"])
+            if preserve:
+                # Expire *before* pinning. A late request cannot resurrect a dead task.
+                self._expire_stale_lease_locked(time.monotonic())
+                self.tasks.check(owner)
+                self._reservations[owner] = self._reservations.get(owner, 0) + 1
+        try:
+            yield
+        finally:
+            if preserve:
+                with self._lock:
+                    self._reservations[owner] -= 1
+                    if not self._reservations[owner]:
+                        del self._reservations[owner]
+                    if self._lease_holder == sid and self.tasks.lookup(sid) == owner:
+                        rec["session_last_touch"] = self._lease_last_touch_mono = time.monotonic()
+
     def _expire_stale_lease_locked(self, now: float) -> bool:
         """Reclaim expired or yieldable desktop leases cleanly (never while holder has active_ops > 0)."""
         holder = self._lease_holder
-        if holder is None or self._lease_active_ops > 0:
+        if holder is None or self._lease_active_ops > 0 or self._reserved_locked(holder):
             return False
         rec = self._sessions.get(holder)
         if rec is None or rec["task_suspended"]:
@@ -1442,9 +1513,9 @@ class SafetyOverlayManager:
                 rec["session_active"] = False
                 rec["session_last_touch"] = 0.0
                 rec["last_activity_ts"] = 0.0
-                if self._lease_waiters:
-                    self._clear_session_archive_locked(rec)
-                    self._save_focus_snapshot_locked()
+                self.tasks.end(self.tasks.lookup(holder), background=True)
+                self._clear_session_archive_locked(rec)
+                self._save_focus_snapshot_locked()
                 self._lease_holder = None
                 self._lease_acquired_mono = 0.0
                 self._lease_last_touch_mono = 0.0
@@ -1469,14 +1540,14 @@ class SafetyOverlayManager:
         return False
 
     @contextmanager
-    def cancellation_scope(self):
+    def cancellation_scope(self, admitted=None):
         """Nested calls share a one-shot signal. Resume creates a fresh signal for new requests."""
         if hasattr(_request, "cancel"):
             yield
             return
         with self._lock:
             self._clear_expired_pause_locked()
-            _request.cancel = self._cancel_event
+            _request.cancel = admitted if admitted is not None else self._cancel_event
         try:
             yield
         finally:
@@ -1484,6 +1555,52 @@ class SafetyOverlayManager:
 
     def _signal(self) -> _CancelEvent:
         return getattr(_request, "cancel", self._cancel_event)
+
+    def _leave_foreground_locked(self):
+        self._foreground_epoch += 1
+        self._foreground_sid = None
+        self._mouse_override_after = float("inf")
+        self._phys_mouse_samples.clear()
+
+    def begin_foreground(self, sid):
+        with self._lock:
+            if self._lease_holder != sid or self._paused:
+                return
+            observation = getattr(_request, "observation", None)
+            if observation is not None:
+                observation.setdefault("started", time.monotonic())
+                if "ticket" not in observation:
+                    observation["ticket"] = threading.Event()
+                self._step_ticket = observation["ticket"]
+            elif self._foreground_sid != sid or self._step_ticket is None:
+                self._step_ticket = threading.Event()
+            if self._foreground_sid != sid:
+                self._foreground_sid = sid
+                self._foreground_epoch += 1
+                self._mouse_override_after = time.monotonic() + 1.600
+                self._phys_mouse_samples.clear()
+
+    def yield_temporary(self, sid, restore):
+        """Finish an implicit burst without ending a named task or releasing held input."""
+        with self._lock:
+            rec = self._sessions.get(sid)
+            if (self._lease_holder != sid or self._lease_active_ops or not rec
+                    or rec["big_task_active"] or rec["task_suspended"] or win32_input.has_held_inputs(sid)):
+                return None
+            self.tasks.check()
+            if restore is False:
+                rec["suppress_restore"] = True
+            hint, cur, initial, tick = self._maybe_finish_idle_burst_locked(
+                time.monotonic(), paused=self._paused, sid=sid, restore=restore)
+        if hint:
+            target, reason = self._select_return_target(cur, initial, anti_collision_since_tick=tick)
+            if not target:
+                return False, reason
+            if not self._return_still_valid(cur or initial):
+                return False, "foreground_changed"
+            ok = self._dispatch_focus_restore(target, sync=True, profiles=(cur, initial))
+            return ok, reason if ok else "restore_failed"
+        return False, "not_requested_or_no_origin"
 
     def _acquire_lease_locked(
         self,
@@ -1495,7 +1612,13 @@ class SafetyOverlayManager:
         """Acquire exclusive desktop write lease for `sid` (FIFO polite wait, wakes in <1ms on Esc)."""
         now = time.monotonic()
         self.check_cancelled()
+        self.tasks.check()
+        if self._returning:
+            raise DesktopBusyError(self._build_busy_payload_locked(sid, waited_ms=0))
         self._expire_stale_lease_locked(now)
+        self.tasks.check()
+        if self._lease_holder is None:
+            self._leave_foreground_locked()
 
         if self._lease_holder == sid:
             self._lease_last_touch_mono = now
@@ -1522,6 +1645,7 @@ class SafetyOverlayManager:
                 self._stash_handoff_origin_locked(holder_rec, now)
                 self._clear_session_archive_locked(holder_rec)
                 self._save_focus_snapshot_locked()
+            self._leave_foreground_locked()
             self._lease_holder = sid
             self._lease_acquired_mono = now
             self._lease_last_touch_mono = now
@@ -1546,9 +1670,12 @@ class SafetyOverlayManager:
             while True:
                 now = time.monotonic()
                 self.check_cancelled()
+                self.tasks.check()
                 self._expire_stale_lease_locked(now)
-                if self._lease_holder is None and self._lease_waiters and self._lease_waiters[0]["seq"] == waiter["seq"]:
+                self.tasks.check()
+                if not self._returning and self._lease_holder is None and self._lease_waiters and self._lease_waiters[0]["seq"] == waiter["seq"]:
                     self._lease_waiters.pop(0)
+                    self._leave_foreground_locked()
                     self._lease_holder = sid
                     self._lease_acquired_mono = now
                     self._lease_last_touch_mono = now
@@ -1570,17 +1697,24 @@ class SafetyOverlayManager:
         with self._lock:
             now = time.monotonic()
             sid = self._resolve_target_session_id_locked(session_id)
+            self.tasks.check()
             prev_holder = self._lease_holder
+            if not force and (problem := self._handoff_input_error(sid)):
+                return problem
             if self._lease_holder is None and not self._release_inputs_locked(sid):
                 return self._release_error()
             if self._lease_holder is not None and (force or self._lease_holder == sid):
                 if force or self._lease_active_ops == 0:
+                    if not force and self.tasks.try_handoff(sid, retain=False) is None:
+                        return {"ok": False, "error_code": "TASK_BUSY", "released": False,
+                                "error": "Another request is still using this lease."}
                     if not self._release_inputs_locked(self._lease_holder):
                         return self._release_error()
                     rec = self._sessions.get(self._lease_holder)
                     if rec is not None and not rec["task_suspended"]:
                         rec["session_active"] = False
                         rec["session_last_touch"] = 0.0
+                        self.tasks.detach(self._lease_holder)
                         if self._lease_waiters:
                             self._stash_handoff_origin_locked(rec, now)
                             self._clear_session_archive_locked(rec)
@@ -1602,6 +1736,7 @@ class SafetyOverlayManager:
         if len(cleaned) > 32:
             cleaned = cleaned[:31] + "…"
         with self._lock:
+            self.tasks.check()
             sid = self._resolve_target_session_id_locked(session_id)
             rec = self._get_session_locked(sid, create=bool(cleaned))
             if rec is not None:
@@ -1618,6 +1753,7 @@ class SafetyOverlayManager:
         if len(cleaned) > 28:
             cleaned = cleaned[:27] + "…"
         with self._lock:
+            self.tasks.check()
             sid = self._resolve_target_session_id_locked(session_id)
             rec = self._get_session_locked(sid, create=bool(cleaned))
             if rec is not None:
@@ -1678,6 +1814,8 @@ class SafetyOverlayManager:
         changed = False
         with self._lock:
             sid = self._resolve_target_session_id_locked(session_id)
+            if not self.tasks.valid_call(sid):
+                return
             rec = self._get_session_locked(sid, create=True)
             assert rec is not None
             if lbl != rec["app_caption"]:
@@ -1693,6 +1831,8 @@ class SafetyOverlayManager:
             if self.is_cancelled():
                 return
             sid = self._resolve_target_session_id_locked(session_id)
+            if not self.tasks.valid_call(sid):
+                return
             rec = self._get_session_locked(sid, create=True)
             assert rec is not None
             rec["suppress_restore"] = True
@@ -1752,6 +1892,8 @@ class SafetyOverlayManager:
 
         with self._lock:
             sid = self._resolve_target_session_id_locked(session_id)
+            if not self.tasks.valid_call(sid):
+                return
             rec = self._get_session_locked(sid, create=True)
             assert rec is not None
             rec["task_pids"].update(pids_to_add)
@@ -2079,6 +2221,7 @@ class SafetyOverlayManager:
                 if rec["session_active"]:
                     rec["session_last_touch"] = now
                 if rec["big_task_active"] and rec["task_suspended"]:
+                    rec["suspended_owner"] = self.tasks.begin(sid, retain=True)
                     any_suspended = True
                 self._sessions[sid] = rec
 
@@ -2139,6 +2282,9 @@ class SafetyOverlayManager:
                         continue
                     elapsed = now - float(rec["last_task_touch_mono"] or now)
                     if elapsed >= self.orphan_listener_timeout_s:
+                        # A name may have been reused since the handoff. A
+                        # recovered on-disk archive has no live owner to end.
+                        self.tasks.end(rec.get("suspended_owner"))
                         self._clear_session_archive_locked(rec)
                         cleaned = True
                 if cleaned:
@@ -2149,6 +2295,7 @@ class SafetyOverlayManager:
             self._schedule_orphan_listener_timer()
         if cleaned:
             self._notify_ui()
+            self.tasks.collect()
 
     def _track_gap_input_locked(self, rec, profile, last_tick):
         # Even a click in a handoff window consumes its input timestamp. A
@@ -2157,6 +2304,11 @@ class SafetyOverlayManager:
             rec["last_gap_user_input_tick"] = last_tick
         if rec["handoff_mode"] == "user_assist" and self._is_task_window_locked(profile, rec=rec):
             return False
+        # A verified choice during a suspended gap becomes the new return
+        # target. Do not count that same event as a later conflicting input.
+        if last_tick:
+            rec["op_start_input_tick"] = last_tick
+        rec.pop("user_reselected", None)
         rec["current_origin"] = dict(profile)
         rec["origin_hwnd"] = int(profile["hwnd"])
         rec["focus_restored"] = False
@@ -2204,9 +2356,24 @@ class SafetyOverlayManager:
         if not fg_hwnd:
             return False
         with self._lock:
-            if self._paused or self._active_ops > 0 or self._lease_holder is not None:
+            if self._paused or self._is_own_overlay_hwnd(int(fg_hwnd)):
                 return False
-            if self._is_own_overlay_hwnd(int(fg_hwnd)):
+            if self._lease_holder is not None:
+                # Remember an intervening user choice even if the user later
+                # switches back or our next input supersedes GetLastInputInfo.
+                rec = self._sessions.get(self._lease_holder)
+                if rec:
+                    real = _force_real_input
+                    if real is None and rec.get("op_start_input_tick"):
+                        real, tick, _ = win32_input.has_real_user_input_since(
+                            rec["op_start_input_tick"], ai_grace_ms=120, max_age_ms=1200)
+                        if _event_tick is not None and win32_input._tick_diff_ms(tick, _event_tick) > 0:
+                            real = False
+                    last = rec.get("last_activated")
+                    if real and (not last or last[0] != fg_hwnd):
+                        rec["user_reselected"] = True
+                return False
+            if self._active_ops > 0:
                 return False
             suspended = [r for r in self._sessions.values() if r["big_task_active"] and r["task_suspended"]]
             if not suspended:
@@ -2290,30 +2457,99 @@ class SafetyOverlayManager:
         # Pre-return anti-collision guard: never yank focus if the human is actively typing/clicking right now
         if anti_collision_since_tick:
             ms_real = win32_input.ms_since_last_real_user_input(since_tick=anti_collision_since_tick, ai_grace_ms=120)
-            if ms_real is not None and ms_real < 800:
-                return 0, "user_actively_typing"
+            if ms_real is not None:
+                return 0, "user_actively_typing" if ms_real < 800 else "user_selected_window"
 
         return target, reason
 
-    def _dispatch_focus_restore(self, target_hwnd: int, *, sync: bool = False) -> bool:
+    @staticmethod
+    def _foreground_identity():
+        try:
+            hwnd = int(user32.GetForegroundWindow() or 0)
+            pid = desktop_scope.window_pid(hwnd) if hwnd else 0
+            return hwnd, pid, desktop_scope.get_process_create_time(pid) if pid else 0
+        except Exception:
+            return 0, 0, 0
+
+    def note_foreground(self, sid, hwnd):
+        """Record an actual activation, never a window merely included in a read."""
+        with self._lock:
+            rec = self._sessions.get(sid)
+            if self._lease_holder == sid and rec and self.tasks.valid_call(sid):
+                observed = self._foreground_identity()
+                rec["last_activated"] = observed if hwnd and observed[0] == hwnd else (0, 0, 0)
+
+    def _guard_return_locked(self, rec, current, initial):
+        # Carry a ticket in the *copies* used for return, never the saved origin.
+        expected = None if rec.get("user_reselected") else rec.get("last_activated")
+        ticket = (self._foreground_epoch, self._foreground_identity(), expected, rec.get("op_start_input_tick"))
+        for profile in (current, initial):
+            if profile:
+                profile["_return_ticket"] = ticket
+
+    def _return_still_valid(self, profile):
+        guard = (profile or {}).get("_return_ticket")
+        if not guard:
+            return False
+        epoch, captured, expected, since = guard
+        return (epoch == self._foreground_epoch and self._lease_holder is None
+                and self._foreground_identity() == captured
+                and expected is not None and all(expected) and expected == captured
+                and (not since or win32_input.ms_since_last_real_user_input(since_tick=since) is None))
+
+    def _dispatch_focus_restore(self, target_hwnd: int, *, sync: bool = False, profiles=()) -> bool:
         if not target_hwnd or self.is_cancelled():
             return False
         cb = self._focus_restore_callback
         if cb is None:
             return False
-        if sync:
+        profile = next((p for p in profiles if p and p.get("hwnd") == target_hwnd), None)
+
+        def restore():
             try:
-                return bool(cb(target_hwnd))
+                with self._lock:
+                    if (self.is_cancelled() or self._returning or self._lease_holder is not None
+                            or not self._return_still_valid(profile)):
+                        return False
+                    if (not profile or not profile.get("pid") or not profile.get("proc_create_time")
+                            or self._validate_origin_profile(profile)[0] != "valid"
+                            or desktop_scope.get_process_create_time(profile["pid"]) != profile["proc_create_time"]):
+                        return False
+                    if not self._return_still_valid(profile):
+                        return False
+                    self._returning = True
+                reached = False
+
+                def check():
+                    nonlocal reached
+                    with self._lock:
+                        self.check_cancelled()
+                        pid, created = profile["pid"], profile["proc_create_time"]
+                        if (desktop_scope.window_pid(target_hwnd) != pid
+                                or desktop_scope.get_process_create_time(pid) != created
+                                or self._foreground_epoch != profile["_return_ticket"][0]
+                                or self._lease_holder is not None or self._successor is not None):
+                            raise TargetChangedError()
+                        if self._foreground_identity() == (target_hwnd, pid, created):
+                            reached = True
+                        elif reached or not self._return_still_valid(profile):
+                            raise TargetChangedError()
+
+                previous = getattr(_request, "return_guard", None)
+                _request.return_guard = check
+                try:
+                    return bool(cb(target_hwnd))
+                finally:
+                    _request.return_guard = previous
+                    with self._lock:
+                        self._returning = False
+                        self._lease_cond.notify_all()
             except Exception:
                 return False
 
-        def _worker():
-            try:
-                cb(target_hwnd)
-            except Exception:
-                pass
-
-        threading.Thread(target=_worker, name="win-gui-focus-restore", daemon=True).start()
+        if sync:
+            return restore()
+        threading.Thread(target=restore, name="win-gui-focus-restore", daemon=True).start()
         return True
 
     def restore_origin_focus_now(self, session_id: str | None = None) -> bool:
@@ -2323,6 +2559,8 @@ class SafetyOverlayManager:
                 return False
             sid = self._resolve_target_session_id_locked(session_id)
             rec = self._sessions.get(sid)
+            if not self.tasks.valid_call(sid) or self._lease_active_ops:
+                return False
             if rec is None or rec["suppress_restore"] or rec["focus_restored"]:
                 return False
             if self._lease_holder is not None and self._lease_holder != sid:
@@ -2331,6 +2569,7 @@ class SafetyOverlayManager:
                 return False
             if self._lease_waiters:
                 self._stash_handoff_origin_locked(rec, time.monotonic())
+                self.tasks.detach(sid)
                 self._clear_session_archive_locked(rec)
                 if self._lease_holder == sid and self._lease_active_ops == 0:
                     self._lease_holder = None
@@ -2345,7 +2584,9 @@ class SafetyOverlayManager:
             since_tick = rec["op_start_input_tick"]
             if not cur_prof and not init_prof:
                 return False
+            self._guard_return_locked(rec, cur_prof, init_prof)
             rec["focus_restored"] = True
+            self.tasks.detach(sid)
             self._clear_session_archive_locked(rec, keep_task_label=True)
             if self._lease_holder == sid and self._lease_active_ops == 0:
                 self._lease_holder = None
@@ -2357,7 +2598,7 @@ class SafetyOverlayManager:
                 self._cancel_orphan_listener_timer_locked()
             self._save_focus_snapshot_locked()
         target, _reason = self._select_return_target(cur_prof, init_prof, anti_collision_since_tick=since_tick)
-        return self._dispatch_focus_restore(target, sync=True) if target else False
+        return self._dispatch_focus_restore(target, sync=True, profiles=(cur_prof, init_prof)) if target else False
 
     def _maybe_finish_idle_burst_locked(
         self,
@@ -2365,6 +2606,7 @@ class SafetyOverlayManager:
         *,
         paused: bool,
         sid: str | None = None,
+        restore: bool | None = None,
     ) -> tuple[int, dict[str, Any] | None, dict[str, Any] | None, int]:
         """
         Called once a non-suspended burst/session transitions to fully idle.
@@ -2404,7 +2646,7 @@ class SafetyOverlayManager:
             # Hand off directly to queued session without flashing focus back to editor
             self._stash_handoff_origin_locked(rec, now)
         elif (
-            self.restore_focus
+            (self.restore_focus if restore is None else restore)
             and not paused
             and not self._cancel_event.is_set()
             and not rec["suppress_restore"]
@@ -2415,6 +2657,7 @@ class SafetyOverlayManager:
                 {"hwnd": rec["origin_hwnd"], "pid": 0, "proc_create_time": 0} if rec["origin_hwnd"] else None
             )
             init_prof = dict(rec["initial_origin"]) if isinstance(rec["initial_origin"], dict) else None
+            self._guard_return_locked(rec, cur_prof, init_prof)
             target_hint = int((cur_prof or init_prof or {}).get("hwnd") or 0)
             rec["focus_restored"] = True
 
@@ -2449,6 +2692,7 @@ class SafetyOverlayManager:
         handoff_mode: str | None = None,
         session_id: str | None = None,
         lease_wait_ms: int | None = None,
+        execution_mode: str | None = None,
     ) -> dict[str, Any]:
         """
         Begin (or resume from suspended gap) a continuous multi-turn Big Task Session
@@ -2460,6 +2704,7 @@ class SafetyOverlayManager:
         sid = normalize_session_id(session_id)
         with self._lock:
             self._acquire_lease_locked(sid, wait_ms=lease_wait_ms, task_hint=task)
+            self.tasks.begin(sid, retain=True, mode=execution_mode)
             now = time.monotonic()
             rec = self._get_session_locked(sid, create=True)
             assert rec is not None
@@ -2468,6 +2713,7 @@ class SafetyOverlayManager:
 
             if was_suspended:
                 self._reconcile_gap_user_activity_locked(rec)
+                rec.pop("suspended_owner", None)
                 rec["task_suspended"] = False
                 rec["session_active"] = True
                 rec["session_last_touch"] = now
@@ -2487,7 +2733,7 @@ class SafetyOverlayManager:
                 rec["focus_restored"] = False
                 rec["op_start_input_tick"] = win32_input.get_system_last_input_tick()
                 if not suppress_focus_restore:
-                    prof = self._consume_handoff_origin_locked(now)
+                    prof = self._consume_handoff_origin_locked(now, rec)
                     if prof is None:
                         try:
                             fg = int(user32.GetForegroundWindow() or 0)
@@ -2557,8 +2803,17 @@ class SafetyOverlayManager:
                 return stopped
             now = time.monotonic()
             sid = self._resolve_target_session_id_locked(session_id)
-            if problem := self._prepare_handoff_locked(sid):
+            self.tasks.check()
+            if self._lease_holder == sid and self._lease_active_ops:
+                return self._build_busy_payload_locked(sid, waited_ms=0)
+            if problem := self._handoff_input_error(sid):
                 return problem
+            suspended_owner = self.tasks.try_handoff(sid, retain=True)
+            if suspended_owner is None:
+                return {"ok": False, "error_code": "TASK_BUSY", "task_suspended": False,
+                        "error": "Another operation is running. Wait for it to finish before handing off."}
+            if not self._release_inputs_locked(sid):
+                return self._release_error()
             rec = self._get_session_locked(sid, create=True)
             assert rec is not None
             if self._idle_restore_timer is not None and self._lease_holder == sid:
@@ -2589,6 +2844,7 @@ class SafetyOverlayManager:
             rec["big_task_active"] = True
             rec["session_active"] = False
             rec["session_last_touch"] = 0.0
+            rec["suspended_owner"] = suspended_owner
             rec["task_suspended"] = True
             rec["handoff_mode"] = hm
             rec["last_task_touch_mono"] = now
@@ -2631,7 +2887,7 @@ class SafetyOverlayManager:
             now = time.monotonic()
             sid = self._resolve_target_session_id_locked(session_id) if session_id is None else normalize_session_id(session_id)
             rec = self._sessions.get(sid)
-            if rec is None or win32_input.has_held_inputs(sid):
+            if not self.tasks.valid_call(sid) or rec is None or win32_input.has_held_inputs(sid):
                 return
             if not (rec["session_active"] or rec["big_task_active"] or self._lease_holder == sid):
                 return
@@ -2675,6 +2931,7 @@ class SafetyOverlayManager:
             sid = self._resolve_target_session_id_locked(session_id)
             if problem := self._prepare_handoff_locked(sid):
                 return problem
+            self.tasks.end(self.tasks.lookup(sid))
             rec = self._sessions.get(sid)
             was_active = bool(rec and rec["session_active"])
             was_big = bool(rec and (rec["big_task_active"] or rec["session_active"] or rec["task_suspended"]))
@@ -2714,6 +2971,7 @@ class SafetyOverlayManager:
                     )
                     init_prof = dict(rec["initial_origin"]) if isinstance(rec["initial_origin"], dict) else None
                     since_tick = rec["op_start_input_tick"] or rec["gap_baseline_input_tick"]
+                    self._guard_return_locked(rec, cur_prof, init_prof)
                     want_restore_now = True
                     rec["focus_restored"] = True
                 self._clear_session_archive_locked(rec)
@@ -2755,8 +3013,10 @@ class SafetyOverlayManager:
             target_hwnd, restore_reason = self._select_return_target(
                 cur_prof, init_prof, anti_collision_since_tick=since_tick
             )
-            if target_hwnd:
-                restored = self._dispatch_focus_restore(target_hwnd, sync=True)
+            if target_hwnd and not self._return_still_valid(cur_prof or init_prof):
+                restore_reason = "foreground_changed"
+            elif target_hwnd:
+                restored = self._dispatch_focus_restore(target_hwnd, sync=True, profiles=(cur_prof, init_prof))
                 if restored:
                     restored_wid = f"w-{target_hwnd}"
                 else:
@@ -2820,9 +3080,12 @@ class SafetyOverlayManager:
                 due = not latest or (now - latest) * 1000.0 >= self.idle_hide_ms
             # Observers and previews may postpone focus restore, never a
             # physical release. Retry a failed release without replaying DOWN.
-            if not due or not self._release_inputs_locked(sid) or self._active_ops or now < self._preview_until:
+            if (not due or self._reserved_locked(sid) or not self._release_inputs_locked(sid)
+                    or self._active_ops or now < self._preview_until):
                 reschedule = True
             else:
+                if rec["session_active"] or rec["big_task_active"]:
+                    self.tasks.end(self.tasks.lookup(sid), background=True)
                 target_hint, cur_prof, init_prof, since_tick = self._maybe_finish_idle_burst_locked(
                     now, paused=self._paused, sid=sid)
         if reschedule:
@@ -2830,7 +3093,7 @@ class SafetyOverlayManager:
         elif target_hint:
             target, _reason = self._select_return_target(cur_prof, init_prof, anti_collision_since_tick=since_tick)
             if target:
-                self._dispatch_focus_restore(target, sync=False)
+                self._dispatch_focus_restore(target, sync=False, profiles=(cur_prof, init_prof))
 
     def configure(
         self,
@@ -2851,8 +3114,24 @@ class SafetyOverlayManager:
         lease_wait_ms: int | None = None,
         lease_ttl_s: float | None = None,
         persist: bool = True,
+        execution_mode: str | None = None,
+        mode_scope: str = "default",
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
+            self.tasks.check()
+            if execution_mode is not None:
+                if execution_mode not in ("foreground", "background"):
+                    raise ValueError("Use foreground or background.")
+                sid = normalize_session_id(session_id)
+                if mode_scope == "task":
+                    self.tasks.begin(sid, mode=execution_mode)
+                elif mode_scope == "session":
+                    self.tasks.set_session_mode(sid, execution_mode)
+                elif mode_scope == "default":
+                    self.execution_mode = execution_mode
+                else:
+                    raise ValueError("Use task, session or default for mode_scope.")
             if hud_enabled is not None:
                 self.hud_enabled = bool(hud_enabled)
             if border_enabled is not None:
@@ -2870,6 +3149,8 @@ class SafetyOverlayManager:
                 self.cancel_mode = cm
             if mouse_override is not None:
                 self.mouse_override = bool(mouse_override)
+                if not self.mouse_override:
+                    self._phys_mouse_samples.clear()
             if mouse_override_px is not None:
                 self.mouse_override_px = max(60, min(1000, int(mouse_override_px)))
             if idle_hide_ms is not None:
@@ -2887,10 +3168,13 @@ class SafetyOverlayManager:
             if lease_ttl_s is not None:
                 self.lease_ttl_s = max(0.5, min(300.0, float(lease_ttl_s)))
             self._last_pill_sig = None
-        if persist:
+        if persist and (mode_scope == "default" or any(value is not None for value in (
+                hud_enabled, border_enabled, click_ripple, smooth_cursor, restore_focus, cancel_mode,
+                mouse_override, mouse_override_px, idle_hide_ms, session_watchdog_s,
+                orphan_listener_timeout_s, cancel_window_s, resume_cooldown_s, lease_wait_ms, lease_ttl_s))):
             self._save_preferences()
         self._notify_ui()
-        return self.status()
+        return self.status(session_id=session_id)
 
     def _renew_cancel_signal_locked(self) -> bool:
         # The cleanup worker may still be queued. Do not let it release a
@@ -2976,9 +3260,15 @@ class SafetyOverlayManager:
                         or (last_fg <= 0.0 and last_a > 0.0 and (now - last_a) >= self.border_idle_fade_s)
                     )
                 )
-                border_active = bool(self.border_enabled and (self._active_ops > 0 or sess_on) and not self._paused and not border_downgraded)
+                border_active = bool(self.border_enabled and (self._active_mutating_ops > 0 or sess_on) and not self._paused and not border_downgraded)
+            sid = rec["session_id"] if rec else normalize_session_id(session_id)
+            owner = self.tasks.lookup(sid)
+            mode, source = self.tasks.mode(sid, self.execution_mode)
             return {
                 "ok": True,
+                "task_generation": owner.generation if owner else None,
+                "mode_scope": source,
+                "default_execution_mode": self.execution_mode,
                 "paused": self._paused,
                 "pause_reason": self._pause_reason,
                 "paused_seconds_ago": paused_ago,
@@ -3010,6 +3300,7 @@ class SafetyOverlayManager:
                 "smooth_cursor": self.smooth_cursor,
                 "restore_focus": self.restore_focus,
                 "cancel_mode": self.cancel_mode,
+                "execution_mode": mode,
                 "mouse_override": self.mouse_override,
                 "mouse_override_px": self.mouse_override_px,
                 "idle_hide_ms": self.idle_hide_ms,
@@ -3065,11 +3356,18 @@ class SafetyOverlayManager:
         """
         callbacks: list[Callable[[str], None]] = []
         with self._lock:
+            if self._successor is not None:
+                # A caller may have resolved the old bound method just before
+                # the module swapped managers. Deliver the stop to the live one.
+                return self._successor.trigger_cancel(reason, release_inputs=release_inputs)
+            if self._paused and self._pause_reason == "manual_pause":
+                reason = "manual_pause"
             now = time.monotonic()
             is_manual = reason == "manual_pause"
             self._paused = True
             self._pause_reason = reason
             self._paused_at_mono = now
+            self._pause_token = object()
             self._paused_at_wall = time.time()
             self._pause_expires_at = 0.0 if is_manual else (now + self.cancel_window_s)
             self._pause_banner_until = (now + 2.4) if is_manual else 0.0
@@ -3084,6 +3382,9 @@ class SafetyOverlayManager:
             signal = self._cancel_event
             if release_inputs and self._lease_holder is not None:
                 signal.input_owner = self._lease_holder
+            if signal.reason in (None, "helper_reload") or is_manual:
+                signal.reason = reason
+            signal.set()
             self._lease_holder = None
             self._lease_acquired_mono = 0.0
             self._lease_last_touch_mono = 0.0
@@ -3096,8 +3397,7 @@ class SafetyOverlayManager:
             self._sessions.clear()
             self._fade_out_until = 0.0
             self._fade_caption = ""
-            self._cancel_event.reason = self._cancel_event.reason or reason
-            self._cancel_event.set()
+            self.tasks.expire(all_tasks=True)
             self._last_pill_sig = None
             self._save_focus_snapshot_locked()
             self._lease_cond.notify_all()
@@ -3120,19 +3420,24 @@ class SafetyOverlayManager:
 
     def _cleanup_after_cancel(self, reason: str, callbacks: list[Callable[[str], None]],
                               signal: _CancelEvent | None = None) -> None:
+        def active():
+            return self._successor is None and (signal is None or signal is self._cancel_event)
+
         try:
-            win32_input.release_all_inputs(active=lambda: signal is None or signal is self._cancel_event)
+            win32_input.release_all_inputs(
+                session_id=signal.input_owner if signal else None, active=active)
         except Exception:
             pass
-        if signal is not None and signal is not self._cancel_event:
-            return
         for cb in callbacks:
+            if not active():
+                break
             try:
                 cb(reason)
             except Exception:
                 pass
+        self.tasks.collect()
 
-    def resume(self, *, by_user_hotkey: bool = False, force: bool = False) -> dict[str, Any]:
+    def resume(self, *, by_user_hotkey: bool = False, force: bool = False, expected=None) -> dict[str, Any]:
         """
         Clear the user-pause fence.
         Enforces `resume_cooldown_s` when called programmatically right after physical cancellation
@@ -3142,6 +3447,10 @@ class SafetyOverlayManager:
             self._clear_expired_pause_locked()
             if not self._paused:
                 return {"ok": True, "resumed": False, "already_active": True, **self.status()}
+            if expected is not None and expected is not self._pause_token:
+                return {"ok": False, "resumed": False, "paused": True, "do_not_retry": True,
+                        "error_code": "PAUSE_CHANGED",
+                        "error": "A newer pause was requested. Wait for the user's next instruction."}
             now = time.monotonic()
             elapsed = now - self._paused_at_mono
             if (
@@ -3194,6 +3503,11 @@ class SafetyOverlayManager:
             return None
 
     def is_cancelled(self) -> bool:
+        # This is called from the script trace hook on every line. A hot
+        # loop must not contend with the thread that signals cancellation.
+        signal = self._signal()
+        if signal is self._cancel_event and not self._paused and not signal.is_set():
+            return False
         return self.cancellation_payload() is not None
 
     def check_cancelled(self) -> None:
@@ -3251,6 +3565,7 @@ class SafetyOverlayManager:
         keep_session: bool = False,
         session_id: str | None = None,
         lease_wait_ms: int | None = None,
+        foreground: bool = True,
     ):
         """
         Context manager wrapping GUI tool calls:
@@ -3286,6 +3601,8 @@ class SafetyOverlayManager:
 
         with self._lock:
             self._acquire_lease_locked(sid, wait_ms=lease_wait_ms, task_hint=task or app_hint or label)
+            if keep_session:
+                self.tasks.begin(sid, retain=True)
             now = time.monotonic()
             # Foreground takeover supersedes any lingering background-channel toast
             self._bg_toast_until = 0.0
@@ -3307,6 +3624,7 @@ class SafetyOverlayManager:
             snapshot_dirty = False
             if was_suspended:
                 self._reconcile_gap_user_activity_locked(rec)
+                rec.pop("suspended_owner", None)
                 rec["task_suspended"] = False
                 rec["session_active"] = True
                 rec["session_last_touch"] = now
@@ -3351,7 +3669,7 @@ class SafetyOverlayManager:
                         and not rec["suppress_restore"]
                     )
                 ):
-                    prof = self._consume_handoff_origin_locked(now)
+                    prof = self._consume_handoff_origin_locked(now, rec)
                     if prof is None:
                         try:
                             fg = int(user32.GetForegroundWindow() or 0)
@@ -3405,6 +3723,8 @@ class SafetyOverlayManager:
             self._active_ops = next_ops
             self._active_mutating_ops = next_mut_ops
             self._lease_active_ops = next_lease_ops
+            if foreground:
+                self.begin_foreground(sid)
 
         if needs_ui:
             self._notify_ui()
@@ -3425,7 +3745,9 @@ class SafetyOverlayManager:
                         and not rec["task_suspended"]):
                     if win32_input.has_held_inputs(sid):
                         rec["session_active"] = True
+                        self.tasks.begin(sid, retain=True)
                     elif not rec["big_task_active"]:
+                        self.tasks.detach(sid)
                         rec["session_active"] = False
                 if rec is not None and not rec["task_suspended"]:
                     self._last_activity_ts = now_end
@@ -3537,7 +3859,7 @@ class SafetyOverlayManager:
                 return {"shown": False, "reason": "paused", "app": app_clean, "kind": kind_clean}
             holder_rec = self._sessions.get(self._lease_holder) if self._lease_holder else None
             desktop_active = (
-                self._active_ops > 0
+                self._active_mutating_ops > 0
                 or bool(holder_rec and holder_rec.get("session_active") and not holder_rec.get("task_suspended"))
                 or (now < self._preview_until)
             )
@@ -3563,6 +3885,10 @@ class SafetyOverlayManager:
                 hold_s = max(0.3, min(10.0, float(hold_ms) / 1000.0))
                 dur_s = fi_s + hold_s + fo_s
             self._bg_toast_label = f"{kind_clean}|{app_clean}|{detail_clean}" if detail_clean else f"{kind_clean}|{app_clean}"
+            self._toast_ticket = threading.Event()
+            observation = getattr(_request, "observation", None)
+            if observation is not None:
+                observation["toast"] = self._toast_ticket
             self._bg_toast_start = now
             self._bg_toast_fade_in_s = fi_s
             self._bg_toast_fade_out_s = fo_s
@@ -3621,6 +3947,7 @@ class SafetyOverlayManager:
             if self._lease_holder is not None:
                 self._release_inputs_locked(self._lease_holder)
             if retire:
+                self.tasks.expire(all_tasks=True)
                 # Wake sleeping and queued calls before the replacement manager
                 # can grant leases. Preserve a pre-existing user's interruption.
                 sig = self._cancel_event
@@ -3717,7 +4044,7 @@ class SafetyOverlayManager:
                                 )
                                 or now < self._preview_until
                             )
-                        if should_watch and now >= self._arm_ts:
+                        if (should_watch or self._cancel_watchers) and now >= self._arm_ts:
                             if self.cancel_mode == "esc":
                                 self.trigger_cancel("esc")
                             elif self.cancel_mode == "double_esc" and not repeated:
@@ -3731,16 +4058,20 @@ class SafetyOverlayManager:
                 pass
         return user32.CallNextHookEx(self._kbd_hook, nCode, wParam, lParam)
 
+    def _mouse_armed(self):
+        return bool(self.mouse_override and not self._paused and self._foreground_sid
+                    and self._lease_holder == self._foreground_sid
+                    and (self._lease_active_ops or win32_input.has_held_button() or win32_input.has_held_keys()))
+
     def _on_mouse_hook(self, nCode: int, wParam: int, lParam: int) -> int:
         if nCode >= 0 and lParam and wParam == WM_MOUSEMOVE:
             try:
-                if (self.mouse_override and not self._paused
-                        and (self._active_mutating_ops > 0 or win32_input.has_held_button())):
+                if self._mouse_armed():
                     ms = ctypes.cast(lParam, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
                     injected = bool(ms.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED))
                     if not injected:
                         now = time.monotonic()
-                        if now >= self._arm_ts:
+                        if now >= self._mouse_override_after:
                             px, py = int(ms.pt.x), int(ms.pt.y)
                             self._phys_mouse_samples.append((now, px, py))
                             # Prune samples older than 500ms
@@ -3895,7 +4226,7 @@ class SafetyOverlayManager:
         restore_since = 0
         with self._lock:
             self._clear_expired_pause_locked(now)
-            active_ops = self._active_ops
+            active_ops = self._active_mutating_ops
             mutating_ops = self._active_mutating_ops
             paused = self._paused
             pause_reason = self._pause_reason
@@ -3921,6 +4252,7 @@ class SafetyOverlayManager:
                 and holder_rec["session_active"]
                 and not holder_rec["task_suspended"]
                 and self._lease_active_ops == 0
+                and not self._reserved_locked(holder_sid)
                 and (now - float(holder_rec["session_last_touch"] or 0.0)) >= min(self.session_watchdog_s, self.lease_ttl_s)
             ):
                 if not self._release_inputs_locked(holder_sid):
@@ -3929,6 +4261,7 @@ class SafetyOverlayManager:
                 holder_rec["session_active"] = False
                 holder_rec["session_last_touch"] = 0.0
                 holder_rec["last_activity_ts"] = 0.0
+                self.tasks.end(self.tasks.lookup(holder_sid), background=True)
                 self._last_activity_ts = 0.0
                 last_act = 0.0
 
@@ -3996,6 +4329,7 @@ class SafetyOverlayManager:
                 macro_caption = self._clean_action_fallback(self._current_action, is_zh=is_zh_hint)
 
             hud_on = self.hud_enabled and bool(self._pill_hwnd)
+            step_ticket, toast_ticket = self._step_ticket, self._toast_ticket
             border_on = self.border_enabled
             cancel_mode = self.cancel_mode
             mouse_ovr = self.mouse_override
@@ -4029,7 +4363,7 @@ class SafetyOverlayManager:
                 restore_cur, restore_init, anti_collision_since_tick=restore_since
             )
             if target_hwnd:
-                self._dispatch_focus_restore(target_hwnd, sync=False)
+                self._dispatch_focus_restore(target_hwnd, sync=False, profiles=(restore_cur, restore_init))
 
         show_active = active_ops > 0 or session_active or within_grace or in_preview or in_fade_out
         show_paused_banner = paused and (now < pause_until)
@@ -4039,10 +4373,12 @@ class SafetyOverlayManager:
 
         # Hook arming: Esc stays armed across active multi-turn pauses, unhooks when suspended or idle;
         # Background toasts never arm Esc/mouse hooks or grab Desktop Lease.
-        # Gap watcher arms ONLY when a session is suspended AND no other session currently holds the desktop lease.
-        want_kbd = (cancel_mode != "off" and (active_ops > 0 or session_active or within_grace or in_preview)) or paused
-        want_mouse = mouse_ovr and (not paused) and (mutating_ops > 0 or win32_input.has_held_button())
-        want_gap_watcher = bool(any_suspended and lease_free and (not paused) and (active_ops == 0) and restore_on)
+        # Also observe the lease holder to avoid overriding a later user choice.
+        want_kbd = (cancel_mode != "off" and (
+            active_ops > 0 or self._cancel_watchers or session_active or within_grace or in_preview)) or paused
+        want_mouse = mouse_ovr and not paused and (mutating_ops > 0 or win32_input.has_held_button()
+                                                   or win32_input.has_held_keys())
+        want_gap_watcher = bool(restore_on and not paused and (not lease_free or (any_suspended and not active_ops)))
         self._sync_hooks(want_kbd=want_kbd, want_mouse=want_mouse, want_gap_watcher=want_gap_watcher)
 
         # Determine pill & border state
@@ -4124,8 +4460,14 @@ class SafetyOverlayManager:
                 pw, ph = pill_img.size
                 px = mx + (mw - pw) // 2
                 py = my + int(round(6 * sc)) + dy_offset
-                _apply_layered_rgba(self._pill_hwnd, pill_img, px, py, global_alpha=alpha)
+                applied = _apply_layered_rgba(self._pill_hwnd, pill_img, px, py, global_alpha=alpha)
                 self._show_topmost_noactivate(self._pill_hwnd)
+                self._painted = None
+                if applied and alpha > 0:
+                    if pill_state == "bg_toast":
+                        self._painted = toast_ticket
+                    elif pill_state == "active" and not in_preview and not in_fade_out:
+                        self._painted = step_ticket
 
                 # Update 4 soft inward-diffused edge aura strips (omitted for calm background toast
                 # and automatically faded out during keep_session idle/background-only turns >= border_idle_fade_s)
@@ -4157,6 +4499,8 @@ class SafetyOverlayManager:
 
                 self._hud_visible = True
                 self._last_pill_sig = sig
+                if self._painted is not None and not self._painted.is_set():
+                    self._painted.set()
         else:
             if self._hud_visible:
                 self._hide_hud_windows()
@@ -4297,6 +4641,97 @@ def is_restore_focus() -> bool:
     return _MANAGER.is_restore_focus()
 
 
+@contextmanager
+def watch_cancellation():
+    """Keep Esc independent of desktop ownership without showing an active HUD."""
+    manager = _MANAGER
+    if manager.cancel_mode == "off":
+        yield
+        return
+    with manager._lock:
+        manager._cancel_watchers += 1
+    try:
+        if manager._ensure_ui_started():
+            manager._notify_ui()
+        yield
+    finally:
+        with manager._lock:
+            manager._cancel_watchers -= 1
+        manager._notify_ui()
+
+
+def execution_mode(sid):
+    return _MANAGER.tasks.mode(sid, _MANAGER.execution_mode)[0]
+
+
+def begin_foreground(sid):
+    _MANAGER.begin_foreground(sid)
+
+
+def foreground_identity():
+    return _MANAGER._foreground_identity()
+
+
+def note_foreground(sid, hwnd):
+    _MANAGER.note_foreground(sid, hwnd)
+
+
+@contextmanager
+def observe_step():
+    previous = getattr(_request, "observation", None)
+    _request.observation = data = {}
+    try:
+        yield data
+    finally:
+        _request.observation = previous
+
+
+def _paint_receipt(ticket):
+    # Only explicit show requests wait briefly for the UI. Never sleep with
+    # the overlay lock held, and never infer visibility from a queued toast.
+    if (ticket is not None and _MANAGER.hud_enabled and _MANAGER._ui_thread
+            and _MANAGER._ui_thread.is_alive() and not _MANAGER._signal().is_set()):
+        ticket.wait(.100)
+    with _MANAGER._lock:
+        return bool(ticket is not None and _MANAGER._painted is ticket and _MANAGER._hud_visible
+                    and _MANAGER._pill_hwnd and user32.IsWindowVisible(_MANAGER._pill_hwnd))
+
+
+def presentation_visible(sid):
+    with _MANAGER._lock:
+        observation = getattr(_request, "observation", None)
+        ticket = observation.get("ticket") if observation is not None else _MANAGER._step_ticket
+        if _MANAGER._lease_holder != sid:
+            return False
+    return _paint_receipt(ticket)
+
+
+def note_effect(reason):
+    observation = getattr(_request, "observation", None)
+    if observation is not None:
+        observation["effect"] = reason
+
+
+def toast_visible(ticket):
+    return _paint_receipt(ticket)
+
+
+def yield_temporary(sid, restore):
+    return _MANAGER.yield_temporary(sid, restore)
+
+
+def preserve_session(owner):
+    return _MANAGER.preserve_session(owner)
+
+
+def default_lease_wait_ms():
+    return _MANAGER.lease_wait_ms
+
+
+def task_book() -> task_scope.Book:
+    return _MANAGER.tasks
+
+
 def set_task(task: str | None, *, session_id: str | None = None) -> dict[str, Any]:
     return _MANAGER.set_task(task, session_id=session_id)
 
@@ -4313,9 +4748,11 @@ def start_task(
     handoff_mode: str | None = None,
     session_id: str | None = None,
     lease_wait_ms: int | None = None,
+    execution_mode: str | None = None,
 ) -> dict[str, Any]:
     return _MANAGER.start_task(
         task=task,
+        execution_mode=execution_mode,
         app_hint=app_hint,
         suppress_focus_restore=suppress_focus_restore,
         handoff_mode=handoff_mode,
@@ -4416,8 +4853,14 @@ def trigger_cancel(reason: str = "esc", *, release_inputs: bool = True) -> dict[
     return _MANAGER.trigger_cancel(reason, release_inputs=release_inputs)
 
 
-def resume(*, by_user_hotkey: bool = False, force: bool = False) -> dict[str, Any]:
-    return _MANAGER.resume(by_user_hotkey=by_user_hotkey, force=force)
+def pause_token():
+    # Compare by identity under the manager lock during resume. A repeated
+    # manual pause may set the same event twice, even on one clock tick.
+    return _MANAGER._pause_token
+
+
+def resume(*, by_user_hotkey: bool = False, force: bool = False, expected=None) -> dict[str, Any]:
+    return _MANAGER.resume(by_user_hotkey=by_user_hotkey, force=force, expected=expected)
 
 
 def is_paused() -> bool:
@@ -4428,12 +4871,29 @@ def cancellation_payload() -> dict[str, Any] | None:
     return _MANAGER.cancellation_payload()
 
 
-def cancellation_scope():
-    return _MANAGER.cancellation_scope()
+def cancellation_scope(admitted=None):
+    return _MANAGER.cancellation_scope(admitted)
 
 
 def is_cancelled() -> bool:
     return _MANAGER.is_cancelled()
+
+
+def input_signal() -> threading.Event:
+    return _MANAGER._signal()
+
+
+def check_admission(signal):
+    """Reject a request queued before cancellation, resume or worker reload."""
+    if signal is not _MANAGER._cancel_event:
+        raise UserCancelledError(_MANAGER._build_cancel_payload(signal.reason or "helper_reload"))
+
+
+def check_focus_return() -> None:
+    """Keep the original foreground ticket live through every native activation."""
+    check_input_signal()
+    if check := getattr(_request, "return_guard", None):
+        check()
 
 
 def check_input_signal() -> None:
@@ -4462,9 +4922,11 @@ def operation(
     keep_session: bool = False,
     session_id: str | None = None,
     lease_wait_ms: int | None = None,
+    foreground: bool = True,
 ):
     return _MANAGER.operation(
         label,
+        foreground=foreground,
         mutating=mutating,
         show_hud=show_hud,
         task=task,
@@ -4534,8 +4996,12 @@ def helper_reload():
         old.shutdown(retire=True)
         yield
     finally:
-        if _MANAGER is old:
-            with old._lock:
+        with old._lock:
+            if _MANAGER is not old:
+                old._successor = _MANAGER
+                if old._paused:
+                    _MANAGER.trigger_cancel(old._pause_reason or "esc", release_inputs=False)
+            else:
                 if not old._paused and old._cancel_event.reason == "helper_reload":
                     old.release_lease(force=True)
                     old._cancel_event = _CancelEvent()

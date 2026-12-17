@@ -12,6 +12,7 @@ Adds two key capabilities on top of agent-desktop:
 import argparse
 from contextlib import contextmanager
 import ctypes
+import hashlib
 from ctypes import wintypes
 from difflib import SequenceMatcher
 import io
@@ -374,6 +375,13 @@ def _put_clipboard_raw(fmt: int, raw_bytes: bytes):
         raise RuntimeError(f"SetClipboardData failed for format {fmt}")
 
 
+def _check_clipboard_write():
+    # The lock can take hundreds of milliseconds. Never defer this check
+    # to after EmptyClipboard, or interrupt restoration of an owned backup.
+    import win32_input
+    win32_input.check_request()
+
+
 def _replace_open_clipboard(formats: dict[int, bytes]):
     if not user32.EmptyClipboard():
         raise ctypes.WinError(ctypes.get_last_error())
@@ -387,8 +395,10 @@ def clipboard_set_text(text: str, saved: dict[int, bytes], expected_sequence: in
     with _open_clipboard(owner):
         if user32.GetClipboardSequenceNumber() != expected_sequence:
             raise RuntimeError("Clipboard changed before paste; retry with the current clipboard")
+        _check_clipboard_write()
         try:
             _replace_open_clipboard({CF_UNICODETEXT: raw})
+            return user32.GetClipboardSequenceNumber(), hashlib.sha256(raw).digest(), len(raw)
         except Exception:
             _replace_open_clipboard(saved)
             raise
@@ -410,12 +420,27 @@ def clipboard_get_text() -> str | None:
             kernel32.GlobalUnlock(handle)
 
 
-def clipboard_restore(saved: dict[int, bytes], owner: int) -> bool:
+def _clipboard_matches(stamp):
+    """Called with the clipboard locked. Allow format conversion of our own text."""
+    if stamp is None or user32.GetClipboardSequenceNumber() == stamp[0]:
+        return True
+    handle = user32.GetClipboardData(CF_UNICODETEXT)
+    size = kernel32.GlobalSize(handle) if handle else 0
+    ptr = kernel32.GlobalLock(handle) if size else None
+    if not ptr:
+        return False
+    try:
+        return size >= stamp[2] and hashlib.sha256(ctypes.string_at(ptr, stamp[2])).digest() == stamp[1]
+    finally:
+        kernel32.GlobalUnlock(handle)
+
+
+def clipboard_restore(saved: dict[int, bytes], owner: int, *, stamp=None) -> bool:
     """Restore the snapshot unless the user or another app copied something new."""
     with _open_clipboard(owner):
         # The clipboard sequence can also advance during Windows format
         # conversion. Another copy, by contrast, takes ownership from us.
-        if user32.GetClipboardOwner() != owner:
+        if user32.GetClipboardOwner() != owner or not _clipboard_matches(stamp):
             return False
         _replace_open_clipboard(saved)
         return True
@@ -430,6 +455,8 @@ class PasteBuffer:
         self.restored = None
         self.writes = 0
         self.merged = False
+        self.stamp = None
+        self.backup_formats = ()
 
     def write(self, text, restore=True):
         if not self.owner:
@@ -438,15 +465,23 @@ class PasteBuffer:
             self.restored = None
         if restore:
             sequence = user32.GetClipboardSequenceNumber()
-            if self.saved is None or user32.GetClipboardOwner() != self.owner:
+            same = self.saved is not None and user32.GetClipboardOwner() == self.owner
+            if same and self.stamp is not None and self.stamp[0] != sequence:
+                with _open_clipboard(self.owner):
+                    same = user32.GetClipboardOwner() == self.owner and _clipboard_matches(self.stamp)
+                    sequence = user32.GetClipboardSequenceNumber()
+            if not same:
                 # A copy in between pastes (including Ctrl+C in this batch)
                 # becomes the new value to preserve.
                 self.saved, sequence = clipboard_backup()
+                self.backup_formats = tuple(self.saved or {})
             else:
                 self.merged = True
-            clipboard_set_text(text, self.saved, sequence, self.owner)
+            stamp = clipboard_set_text(text, self.saved, sequence, self.owner)
+            self.stamp = stamp if isinstance(stamp, tuple) else None
         else:
             with _open_clipboard(self.owner):
+                _check_clipboard_write()
                 _replace_open_clipboard({CF_UNICODETEXT: text.encode("utf-16-le") + b"\x00\x00"})
         self.writes += 1
 
@@ -454,10 +489,13 @@ class PasteBuffer:
         if self.owner:
             try:
                 if self.saved is not None and self.writes:
-                    self.restored = clipboard_restore(self.saved, self.owner)
+                    if self.stamp is None:
+                        self.restored = clipboard_restore(self.saved, self.owner)
+                    else:
+                        self.restored = clipboard_restore(self.saved, self.owner, stamp=self.stamp)
             finally:
                 user32.DestroyWindow(self.owner)
-                self.owner = None
+                self.owner = self.stamp = self.saved = None
 
 
 @contextmanager
@@ -486,12 +524,14 @@ def clipboard_write_text(text: str):
     """Persistently write exact UTF-16LE text to Windows clipboard."""
     raw = text.encode("utf-16-le") + b"\x00\x00"
     with _open_clipboard():
+        _check_clipboard_write()
         _replace_open_clipboard({CF_UNICODETEXT: raw})
 
 
 def clipboard_clear():
     """Empty the Windows clipboard."""
     with _open_clipboard():
+        _check_clipboard_write()
         if not user32.EmptyClipboard():
             raise ctypes.WinError(ctypes.get_last_error())
 
@@ -507,6 +547,7 @@ def clipboard_set_image(image_path: str | Path):
     # CF_DIB (format 8) is BMP bytes minus the 14-byte BITMAPFILEHEADER
     dib_bytes = bmp_bytes[14:]
     with _open_clipboard():
+        _check_clipboard_write()
         _replace_open_clipboard({8: dib_bytes})
 
 
@@ -524,6 +565,7 @@ def clipboard_set_files(file_paths: list[str | Path]):
     header = struct.pack("<IiiII", 20, 0, 0, 0, 1)
     body = ("\x00".join(resolved) + "\x00\x00").encode("utf-16-le")
     with _open_clipboard():
+        _check_clipboard_write()
         _replace_open_clipboard({15: header + body})
 
 
@@ -722,6 +764,7 @@ def clipboard_set_html(html: str, text: str | None = None):
         CF_UNICODETEXT: plain.encode("utf-16-le") + b"\x00\x00",
     }
     with _open_clipboard():
+        _check_clipboard_write()
         _replace_open_clipboard(payloads)
 
 
@@ -751,6 +794,7 @@ def clipboard_set_rtf(rtf: str, text: str | None = None):
     if text is not None:
         payloads[CF_UNICODETEXT] = text.encode("utf-16-le") + b"\x00\x00"
     with _open_clipboard():
+        _check_clipboard_write()
         _replace_open_clipboard(payloads)
 
 
@@ -868,7 +912,9 @@ def run_agent_desktop(args: list[str], timeout: float = 30.0) -> dict:
         raise FileNotFoundError(f"agent-desktop binary not found at {AGENT_DESKTOP_EXE}")
 
     def _invoke() -> dict:
+        import win32_input
         cmd = [str(AGENT_DESKTOP_EXE)] + args
+        win32_input.check_request()
         proc = subprocess.run(
             cmd,
             stdin=subprocess.DEVNULL,
@@ -3437,6 +3483,37 @@ def input_context(check, session_id, scope, on_sent=None):
         _INPROCESS_CTX.input_context = previous
 
 
+def bind_input_window(hwnd, observed):
+    """After activation, even explicit targets must respect a subsequent takeover."""
+    context = getattr(_INPROCESS_CTX, "input_context", None)
+    if context is not None:
+        import gui_overlay
+        if not all(observed) or observed[0] != hwnd or context.setdefault("window", observed) != observed:
+            raise gui_overlay.TargetChangedError()
+
+
+def verify_input_window():
+    context = getattr(_INPROCESS_CTX, "input_context", None)
+    if context and "window" in context:
+        import gui_overlay
+        if context["window"] != gui_overlay.foreground_identity():
+            raise gui_overlay.TargetChangedError()
+
+
+def verify_bound_focus(*, bind=False):
+    """Check native focus at the send boundary without calling a UIA provider."""
+    context = getattr(_INPROCESS_CTX, "input_context", None)
+    if context is None:
+        return
+    verify_input_window()
+    if bind and "bound_focus" not in context:
+        context["bound_focus"] = _input_focus()
+    target = context.get("bound_focus")
+    if target is not None and (not all(target) or target != _input_focus()):
+        import gui_overlay
+        raise gui_overlay.TargetChangedError()
+
+
 def _input_owner():
     context = getattr(_INPROCESS_CTX, "input_context", None)
     return context["owner"] if context else {}
@@ -3498,7 +3575,7 @@ def cmd_smart_input(args):
     try:
         gui_overlay.check_cancelled()
         return _smart_input(args, gui_overlay)
-    except gui_overlay.UserCancelledError as exc:
+    except (gui_overlay.UserCancelledError, gui_overlay.TargetChangedError) as exc:
         return _finish(dict(exc.payload), 1)
 
 
@@ -3514,6 +3591,7 @@ def _smart_input(args, gui_overlay):
     context = getattr(_INPROCESS_CTX, "input_context", None)
     check = context["check"] if context else gui_overlay.check_cancelled
     locked_focus = context.get("focus") if context else None
+    point_click = context.get("point_click") if context else None
 
     def focus_valid():
         if args.window_id and user32.GetForegroundWindow() != int(args.window_id.removeprefix("w-")):
@@ -3529,7 +3607,7 @@ def _smart_input(args, gui_overlay):
 
     def verify():
         if not ready():
-            raise ValueError("The input target lost focus.")
+            raise gui_overlay.TargetChangedError()
 
     def press(combo, check_clipboard=None):
         def before_key():
@@ -3558,7 +3636,7 @@ def _smart_input(args, gui_overlay):
     if is_focused_mode and locked_focus is None and focus_valid():
         locked_focus = _input_focus()
     if context and (is_focused_mode or mode in ("paste", "unicode_type")) and not focus_valid():
-        return _finish({"ok": False, "error": "Input target changed.", "clipboard_touched": False}, 1)
+        return _finish({**gui_overlay.TargetChangedError().payload, "ok": False, "error": "Input target changed.", "clipboard_touched": False}, 1)
 
     # Path 0: Direct Win32 KEYEVENTF_UNICODE typing without the clipboard.
     if mode == "unicode_type":
@@ -3588,12 +3666,12 @@ def _smart_input(args, gui_overlay):
         result = {"ok": False, "method": "win32_unicode_type", "clipboard_touched": False}
         if args.window_id and not focus_valid():
             if context:
-                return _finish({**result, "error": "Input target changed."}, 1)
+                return _finish({**gui_overlay.TargetChangedError().payload, **result, "error": "Input target changed."}, 1)
             check()
             result["focus_window_result"] = run_agent_desktop(["--headed", "focus-window", "--window-id", args.window_id])
             time.sleep(0.06)
             if not focus_valid():
-                return _finish({**result, "error": "Could not focus the requested window."}, 1)
+                return _finish({**gui_overlay.TargetChangedError().payload, **result, "error": "Could not focus the requested window."}, 1)
 
         check()
         focus_res = run_agent_desktop(["--headed", "focus", args.ref]) if args.ref else None
@@ -3602,27 +3680,32 @@ def _smart_input(args, gui_overlay):
             if top_hwnd:
                 at = user32.WindowFromPoint(wintypes.POINT(*target_xy))
                 if not at or (user32.GetAncestor(at, 2) or at) != top_hwnd:
-                    return _finish({**result, "error": "The point left the requested window."}, 1)
-            focus_res = win32_input.mouse_click(*target_xy)
+                    return _finish({**gui_overlay.TargetChangedError().payload, **result, "error": "The point left the requested window."}, 1)
+            focus_res = (point_click(*target_xy) if point_click
+                         else win32_input.mouse_click(*target_xy, **_input_owner()))
+            if focus_res.get("do_not_retry"):
+                return _finish({**result, **focus_res}, 1)
         result["focus_result"] = focus_res
         locked_focus = locked_focus or _input_focus()
+        if context is not None:
+            context["bound_focus"] = locked_focus
         time.sleep(0.05)
         if (focus_res is not None and not focus_res.get("ok")) or not ready():
-            return _finish({**result, "error": "Cannot confirm the input target."}, 1)
+            return _finish({**gui_overlay.TargetChangedError().payload, **result, "error": "Cannot confirm the input target."}, 1)
 
         def check_target():
             check()
             if not focus_valid():
-                raise ValueError("The input target lost focus.")
+                raise gui_overlay.TargetChangedError()
 
-        clear_started = False
+        clear_started = enter_started = False
         try:
             if args.clear:
                 check_target()
                 select = select_all()
                 time.sleep(0.04)
                 if not ready():
-                    raise ValueError("Cannot confirm the input target.")
+                    raise gui_overlay.TargetChangedError()
                 clear_started = bool(select.get("ok"))
                 delete = press("backspace") if clear_started else {"ok": False}
                 result["clear_result"] = {"select_all": select, "backspace": delete}
@@ -3640,17 +3723,20 @@ def _smart_input(args, gui_overlay):
             if args.enter:
                 gui_overlay.interruptible_sleep(.05)
                 if not ready():
-                    raise ValueError("Cannot confirm the input target.")
+                    raise gui_overlay.TargetChangedError()
+                enter_started = True
                 result["enter_result"] = press("return")
                 if not result["enter_result"].get("ok"):
                     raise RuntimeError("Enter was not confirmed.")
             result["ok"] = True
-        except gui_overlay.UserCancelledError as exc:
+        except (gui_overlay.UserCancelledError, gui_overlay.TargetChangedError) as exc:
             result.update(exc.payload)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             result["error"] = str(exc)
         if not result["ok"] and (result.get("input_started") or clear_started):
-            result.update(do_not_retry=True, partial_input_possible=True)
+            result.update(do_not_retry=True, partial_input_possible=True, delivery="unknown")
+            if args.enter:
+                result["enter_delivery"] = "unknown" if enter_started else "not_sent"
             result.setdefault("issued_count", 0)
         result["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
         return _finish(result, 0 if result["ok"] else 1)
@@ -3670,8 +3756,10 @@ def _smart_input(args, gui_overlay):
                         check()
                         focus = run_agent_desktop(["--headed", "focus", args.ref])
                         locked_focus = _input_focus()
+                        if context is not None:
+                            context["bound_focus"] = locked_focus
                         enter_res = press("return") if focus.get("ok") else focus
-                    except gui_overlay.UserCancelledError as exc:
+                    except (gui_overlay.UserCancelledError, gui_overlay.TargetChangedError) as exc:
                         return _finish({**exc.payload, "value_written": True, "do_not_retry": True,
                                         "clipboard_touched": False}, 1)
                     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
@@ -3729,7 +3817,7 @@ def _smart_input(args, gui_overlay):
                     or not desktop_scope.is_window_enabled(target)
                     or not _native_edit(target)
                     or desktop_scope._get_window_long(target, -16) & (0x20 | 0x800)):  # password / read-only
-                raise ValueError("The original edit control is no longer available.")
+                raise gui_overlay.TargetChangedError()
             verify_owner()
             check()
             out = ctypes.c_size_t()
@@ -3759,7 +3847,7 @@ def _smart_input(args, gui_overlay):
     at = target_pid = None
     if top_hwnd and not focus_valid():
         if context:
-            return _finish({**result, "error": "Input target changed."}, 1)
+            return _finish({**gui_overlay.TargetChangedError().payload, **result, "error": "Input target changed."}, 1)
         check()
         result["focus_window_result"] = run_agent_desktop(["--headed", "focus-window", "--window-id", args.window_id])
     check()
@@ -3769,12 +3857,15 @@ def _smart_input(args, gui_overlay):
         if top_hwnd:
             at = user32.WindowFromPoint(wintypes.POINT(*target_xy))
             if not at or (user32.GetAncestor(at, 2) or at) != top_hwnd:
-                return _finish({**result, "error": "The point left the requested window."}, 1)
+                return _finish({**gui_overlay.TargetChangedError().payload, **result, "error": "The point left the requested window."}, 1)
             import desktop_scope
             target_pid = desktop_scope.window_pid(at)
-        focus_res = run_agent_desktop(["--headed", "mouse-click", "--xy=%d,%d" % target_xy])
+        focus_res = (point_click(*target_xy) if point_click
+                     else run_agent_desktop(["--headed", "mouse-click", "--xy=%d,%d" % target_xy]))
     result["focus_result"] = focus_res
     locked_focus = locked_focus or _input_focus()
+    if context is not None:
+        context["bound_focus"] = locked_focus
     time.sleep(.06)
     check()
     focused = (is_focused_mode or bool(focus_res and focus_res.get("ok"))) and ready()
@@ -3789,10 +3880,10 @@ def _smart_input(args, gui_overlay):
         if not fallback:
             if focus_res and (args.xy or focus_res.get("do_not_retry")):
                 result.update(do_not_retry=True, error_code=code or "ACTION_UNCERTAIN")
-            return _finish({**result, "error": "Cannot confirm the input target."}, 1)
+            return _finish({**gui_overlay.TargetChangedError().payload, **result, "error": "Cannot confirm the input target."}, 1)
 
     buffer = None
-    issued = False
+    issued = enter_started = False
     try:
         with paste_text(text, restore) as buffer:
             result["clipboard_touched"] = True
@@ -3834,20 +3925,23 @@ def _smart_input(args, gui_overlay):
                 else:
                     raise RuntimeError("Could not verify the pasted value.")
             if args.enter:
+                enter_started = True
                 result["enter_result"] = press("return")
                 if not result["enter_result"].get("ok"):
                     raise RuntimeError("Enter was not confirmed.")
             result["ok"] = True
-    except gui_overlay.UserCancelledError as exc:
+    except (gui_overlay.UserCancelledError, gui_overlay.TargetChangedError) as exc:
         result.update(exc.payload)
         result["ok"] = False
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
         result.update(ok=False, error=str(exc))
     if not result["ok"] and issued:
-        result.update(do_not_retry=True, partial_input_possible=True,
+        result.update(do_not_retry=True, partial_input_possible=True, delivery="unknown",
                       value_written=True if result["verified_after_paste"] else None)
+        if args.enter:
+            result["enter_delivery"] = "unknown" if enter_started else "not_sent"
     if buffer:
-        result.update(clipboard_had_backup=bool(buffer.saved), clipboard_backup_formats=list(buffer.saved or {}),
+        result.update(clipboard_had_backup=bool(buffer.backup_formats), clipboard_backup_formats=list(buffer.backup_formats),
                       clipboard_restored=buffer.restored is True,
                       clipboard_newer_copy_preserved=buffer.restored is False)
     result["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)

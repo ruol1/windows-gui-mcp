@@ -153,11 +153,13 @@ def _reset_gui_overlay_defaults(*, shutdown_ui: bool = True) -> None:
             mgr._active_ripple = None
             mgr._esc_press_times.clear()
             mgr._esc_down = False
-            mgr._phys_mouse_samples.clear()
+            mgr._leave_foreground_locked()
             mgr.thinking_delay_s = 1.5
             mgr.border_idle_fade_s = 9.0
             mgr._cancel_event = gui_overlay._CancelEvent()
             mgr._sessions.clear()
+            mgr.tasks = gui_overlay.task_scope.Book()
+            mgr.execution_mode = "background"
             mgr._lease_holder = None
             mgr._lease_active_ops = 0
             mgr._lease_acquired_mono = 0.0
@@ -236,6 +238,9 @@ def setUpModule() -> None:
                              side_effect=AssertionError("Use a simulated SendInput sink"))
     send.start()
     unittest.addModuleCleanup(send.stop)
+    focus = mock.patch.object(desktop_scope, "force_focus_window", return_value=False)
+    focus.start()
+    unittest.addModuleCleanup(focus.stop)
     _install_hud_no_show_patch(gui_overlay)
 
 
@@ -265,6 +270,7 @@ class TestGroup1Core(unittest.TestCase):
             "gui_overlay.py",
             "gui_script.py",
             "gui_tray.py",
+            "task_scope.py",
             "win32_input.py",
             "vision_tools.py",
             "win_office.py",
@@ -973,6 +979,53 @@ class TestGroup6CDPBridge(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # Group 7: Safety HUD Overlay, Click Ripple & Esc / Mouse-Override Fence (v2.1)
 # ---------------------------------------------------------------------------
+def _fake_activation(test, foreground, hwnd, sid="default"):
+    """A synthetic activation changes both the OS foreground and the recorded recipient."""
+    foreground["hwnd"] = hwnd
+    if not getattr(test, "_fake_identity", False):
+        identity = mock.patch.object(gui_overlay._MANAGER, "_foreground_identity",
+                                     side_effect=lambda: (foreground["hwnd"], 42, 1001))
+        identity.start()
+        test.addCleanup(identity.stop)
+        manager = gui_overlay._MANAGER
+        original = desktop_scope.validate_window_profile
+        capture = manager._capture_origin_profile_locked
+
+        def capture_identity(*args, **kw):
+            profile = capture(*args, **kw)
+            if profile and not profile.get("pid"):
+                profile.update(pid=9042, proc_create_time=1001)
+            return profile
+
+        if not isinstance(capture, mock.Mock):
+            profile_patch = mock.patch.object(manager, "_capture_origin_profile_locked", side_effect=capture_identity)
+            profile_patch.start()
+            test.addCleanup(profile_patch.stop)
+
+        def validate(profile, **kw):
+            if profile.get("pid") == 9042:
+                # Exercise the fixture's existing alive/minimized/foreground
+                # predicates while modelling a process identity for handoff.
+                return manager._validate_origin_profile({**profile, "pid": 0})
+            return original(profile, **kw)
+
+        for key, fn in (("validate_window_profile", validate),
+                        ("get_process_create_time", lambda p: 111 if p == 777 else (1001 if p == 9042 else 0))):
+            if not isinstance(getattr(desktop_scope, key), mock.Mock):
+                p = mock.patch.object(desktop_scope, key, side_effect=fn)
+                p.start()
+                test.addCleanup(p.stop)
+        test._fake_identity = True
+    manager = gui_overlay._MANAGER
+    with manager._lock:
+        session = manager._sessions[sid]
+        for slot in ("current_origin", "initial_origin"):
+            profile = session.get(slot)
+            if profile and not profile.get("pid"):
+                profile.update(pid=9042, proc_create_time=1001)
+    gui_overlay.note_foreground(sid, hwnd)
+
+
 class TestGroup7SafetyOverlay(unittest.TestCase):
     def setUp(self):
         self._tmp_home = tempfile.TemporaryDirectory(prefix="wgui-g7-state-")
@@ -1122,11 +1175,18 @@ class TestGroup7SafetyOverlay(unittest.TestCase):
         with mock.patch.object(win32_input.user32, "GetAsyncKeyState",
                                side_effect=lambda vk: 0x8000 if vk in (0xA2, 1) else 0), \
                 mock.patch.object(win32_input, "_send_inputs", return_value=2) as sent:
+            # A physical Ctrl and button alone do not give this task ownership.
+            rel = win32_input.release_all_inputs()
+            self.assertEqual(rel["released_keys"], [])
+            self.assertEqual(rel["released_buttons"], [])
+            sent.assert_not_called()
+            self.assertTrue(win32_input.key_down("lctrl")["ok"])
+            self.assertTrue(win32_input.mouse_down(1, 1, verify_positioned=lambda: True)["ok"])
+            sent.reset_mock()
             rel = win32_input.release_all_inputs()
         self.assertEqual(rel["released_keys"], ["lctrl"])
         self.assertEqual(rel["released_buttons"], ["left"])
-        sent.assert_called_once()
-        self.assertEqual(len(sent.call_args.args[0]), 2)
+        self.assertEqual(sum(len(c.args[0]) for c in sent.call_args_list), 2)
         self.assertTrue(rel["ok"])
         self.assertIsInstance(rel["released_keys"], list)
         self.assertIsInstance(rel["released_buttons"], list)
@@ -1219,6 +1279,9 @@ class TestGroup7SafetyOverlay(unittest.TestCase):
             # 4. Physical mouse override ignores AI-injected mouse moves, triggers on real user movement >= threshold
             gui_overlay.resume(force=True)
             gui_overlay.configure(cancel_mode="esc", mouse_override=True, mouse_override_px=150)
+            mgr._lease_holder = mgr._foreground_sid = "sample"
+            mgr._lease_active_ops = 1
+            mgr._mouse_override_after = time.monotonic() - 0.1
             ms_inj1 = gui_overlay._MSLLHOOKSTRUCT(
                 pt=gui_overlay.wintypes.POINT(100, 100), mouseData=0, flags=gui_overlay.LLMHF_INJECTED, time=0, dwExtraInfo=0
             )
@@ -1308,6 +1371,7 @@ class TestGroup8V22UXUpgrades(unittest.TestCase):
             )
             self.assertTrue(json.loads(r1[0].text)["ok"])
             fg_state["hwnd"] = 77777  # target app took foreground
+            _fake_activation(self, fg_state, 77777)
             time.sleep(0.75)  # exceeds idle_hide_ms (500ms) -> must STILL stay active & NOT restore focus!
             st_mid = gui_overlay.status()
             self.assertTrue(st_mid["session_active"], f"Session dropped during thinking gap: {st_mid}")
@@ -1344,6 +1408,7 @@ class TestGroup8V22UXUpgrades(unittest.TestCase):
             st_start = mcp_server.gui_control(action="start_task", task="看门狗兜底测试")
             self.assertTrue(st_start["session_active"])
             fg_state["hwnd"] = 88888
+            _fake_activation(self, fg_state, 88888)
             time.sleep(0.80)
             st_exp = gui_overlay.status()
             self.assertFalse(st_exp["session_active"], f"Watchdog failed to expire session: {st_exp}")
@@ -1484,6 +1549,7 @@ class TestGroup8V22UXUpgrades(unittest.TestCase):
             # 1. Normal mutating operation -> target app becomes foreground -> idle grace restores original HWND
             with gui_overlay.operation("test_op", mutating=True, show_hud=False):
                 fg_state["hwnd"] = 99999
+                _fake_activation(self, fg_state, 99999)
             time.sleep(0.75)
             self.assertEqual(restored, [12345], f"Expected focus restore to 12345, got {restored}")
 
@@ -1492,6 +1558,7 @@ class TestGroup8V22UXUpgrades(unittest.TestCase):
             fg_state["hwnd"] = 22222
             with gui_overlay.operation("launch_op", mutating=True, show_hud=False, suppress_focus_restore=True):
                 fg_state["hwnd"] = 88888
+                _fake_activation(self, fg_state, 88888)
             time.sleep(0.75)
             self.assertEqual(restored, [])
 
@@ -1500,6 +1567,7 @@ class TestGroup8V22UXUpgrades(unittest.TestCase):
             fg_state["hwnd"] = 33333
             with gui_overlay.operation("cancel_op", mutating=True, show_hud=False):
                 fg_state["hwnd"] = 77777
+                _fake_activation(self, fg_state, 77777)
                 gui_overlay.trigger_cancel("esc", release_inputs=False)
             time.sleep(0.75)
             self.assertEqual(restored, [])
@@ -1510,6 +1578,7 @@ class TestGroup8V22UXUpgrades(unittest.TestCase):
             fg_state["hwnd"] = 44444
             with gui_overlay.operation("batch_op", mutating=True, show_hud=False):
                 fg_state["hwnd"] = 66666
+                _fake_activation(self, fg_state, 66666)
             ok_now = gui_overlay.restore_origin_focus_now()
             self.assertTrue(ok_now)
             self.assertEqual(restored, [44444])
@@ -1721,6 +1790,8 @@ class TestGroup9V23FocusReturnAndOptimizations(unittest.TestCase):
             mock.patch.object(win32_input, "_LAST_AI_INPUT_TICK", 0):
 
             # Turn 1: launch/operate and suspend into external wait gap (baseline sys_tick=50000)
+            gui_overlay.start_task(task="运行外部程序校准")
+            _fake_activation(self, fg_state, 77777)
             r1 = mcp_server.gui_batch(
                 task="运行外部程序校准",
                 suspend_task=True,
@@ -1800,6 +1871,7 @@ class TestGroup9V23FocusReturnAndOptimizations(unittest.TestCase):
             # Case A: current_origin closed -> fall back cleanly to initial_origin (55555)
             with mock.patch.object(win32_input, "ms_since_last_real_user_input", return_value=None):
                 gui_overlay.start_task(task="Fallback 测试")
+                _fake_activation(self, fg_state, 77777)
                 gui_overlay.suspend_task(handoff_mode="external")
                 gui_overlay.on_gap_foreground_event(88888, _force_real_input=True)
                 alive[88888] = False
@@ -1816,6 +1888,7 @@ class TestGroup9V23FocusReturnAndOptimizations(unittest.TestCase):
             fg_state["hwnd"] = 55555
             with mock.patch.object(win32_input, "ms_since_last_real_user_input", return_value=None):
                 gui_overlay.start_task(task="Minimized 测试")
+                _fake_activation(self, fg_state, 77777)
                 gui_overlay.suspend_task(handoff_mode="external")
                 iconic[88888] = False
                 gui_overlay.on_gap_foreground_event(88888, _force_real_input=True)
@@ -1841,6 +1914,7 @@ class TestGroup9V23FocusReturnAndOptimizations(unittest.TestCase):
             restored.clear()
             fg_state["hwnd"] = 55555
             gui_overlay.start_task(task="AntiCollision 测试")
+            _fake_activation(self, fg_state, 77777)
             fg_state["hwnd"] = 77777
             with mock.patch.object(win32_input, "ms_since_last_real_user_input", return_value=220):
                 res_d = mcp_server.gui_control(action="end_task")
@@ -1862,6 +1936,7 @@ class TestGroup9V23FocusReturnAndOptimizations(unittest.TestCase):
 
             gui_overlay.start_task(task="等待用户登录")
             gui_overlay.register_task_window("w-77777")
+            _fake_activation(self, fg_state, 77777)
             mcp_server.gui_control(action="suspend_task", handoff_mode="user_assist")
 
             # Clicking the registered AI task window during user_assist must NOT overwrite origin
@@ -2047,8 +2122,10 @@ class TestGroup9V23FocusReturnAndOptimizations(unittest.TestCase):
         # 3. Fast focus without noisy nested failed driver_result
         with mock.patch.object(mcp_server, "_require_desktop", return_value=None), \
             mock.patch.object(mcp_server, "_window", return_value={"id": "w-77777", "pid": 123, "app": "Demo"}), \
-            mock.patch.object(desktop_scope, "foreground_window", return_value=11111), \
-            mock.patch.object(desktop_scope, "force_focus_window", return_value=True), \
+            mock.patch.object(desktop_scope, "foreground_window", return_value=11111) as front, \
+            mock.patch.object(desktop_scope, "_is_target_or_owned_popup", return_value=False), \
+            mock.patch.object(desktop_scope, "force_focus_window",
+                              side_effect=lambda _wid: setattr(front, "return_value", 77777) or True), \
             mock.patch.object(mcp_server, "_driver") as mock_drv:
             foc_res = mcp_server.gui_window_action(action="focus", window_id="w-77777")
             self.assertTrue(foc_res["ok"])
@@ -2116,6 +2193,7 @@ class TestGroup10V24R1MultiSessionLeaseAndGlobalState(unittest.TestCase):
             res = mcp_server.gui_batch(
                 session_id="conv-a",
                 task="长耗时桌面任务",
+                keep_session=True,  # Deliberate reservation while read-only work runs concurrently.
                 steps=[{"action": "wait", "ms": 450}],
                 restore_focus=False,
             )
@@ -2166,6 +2244,8 @@ class TestGroup10V24R1MultiSessionLeaseAndGlobalState(unittest.TestCase):
                 session_id="conv-b",
                 task="浏览器填表",
                 lease_wait_ms=100,
+                keep_session=True,
+                restore_focus=False,
                 steps=[{"action": "wait", "ms": 10}],
             )
             o_busy = json.loads(r_busy[0].text)
@@ -2190,6 +2270,7 @@ class TestGroup10V24R1MultiSessionLeaseAndGlobalState(unittest.TestCase):
                     session_id="conv-a",
                     task="任务A",
                     end_task=True,
+                    keep_session=True,
                     steps=[{"action": "wait", "ms": 260}],
                 )
                 out_a["res"] = json.loads(res[0].text)
@@ -2199,6 +2280,7 @@ class TestGroup10V24R1MultiSessionLeaseAndGlobalState(unittest.TestCase):
                     session_id="conv-b",
                     task="任务B",
                     lease_wait_ms=2500,
+                    keep_session=True,
                     end_task=True,
                     steps=[{"action": "wait", "ms": 60}],
                 )
@@ -2209,6 +2291,7 @@ class TestGroup10V24R1MultiSessionLeaseAndGlobalState(unittest.TestCase):
             ta.start()
             time.sleep(0.06)
             fg_state["hwnd"] = 77777  # Session A moved focus to Notepad
+            _fake_activation(self, fg_state, 77777, "conv-a")
             tb.start()
             ta.join(timeout=3.0)
             tb.join(timeout=3.0)
@@ -2237,6 +2320,7 @@ class TestGroup10V24R1MultiSessionLeaseAndGlobalState(unittest.TestCase):
             mock.patch.object(win32_input, "ms_since_last_real_user_input", return_value=None), \
             mock.patch.object(win32_input, "has_real_user_input_since", return_value=(False, 0, 0)):
             mcp_server.gui_control(action="start_task", session_id="conv-a", task="外部安装器")
+            _fake_activation(self, fg_state, 77777, "conv-a")
             susp_a = mcp_server.gui_control(action="suspend_task", session_id="conv-a", handoff_mode="external")
             self.assertTrue(susp_a["task_suspended"] and susp_a["lease_released"])
             self.assertTrue(susp_a["lease"]["available"])
@@ -2246,6 +2330,7 @@ class TestGroup10V24R1MultiSessionLeaseAndGlobalState(unittest.TestCase):
             mcp_server.gui_control(action="start_task", session_id="conv-b", task="浏览器查资料", lease_wait_ms=0)
             # While B holds lease, foreground events must NOT overwrite A's suspended archive!
             fg_state["hwnd"] = 77777
+            _fake_activation(self, fg_state, 77777, "conv-b")
             self.assertFalse(gui_overlay.on_gap_foreground_event(77777, _force_real_input=True))
             st_a_mid = mcp_server.gui_control(action="status", session_id="conv-a")
             self.assertEqual(st_a_mid["current_origin"]["window_id"], "w-55555")
@@ -2303,6 +2388,7 @@ class TestGroup10V24R1MultiSessionLeaseAndGlobalState(unittest.TestCase):
                 r = mcp_server.gui_batch(
                     session_id="conv-hold",
                     task="长动作",
+                    keep_session=True,
                     steps=[{"action": "wait", "ms": 2000}],
                     restore_focus=False,
                 )
@@ -2312,6 +2398,7 @@ class TestGroup10V24R1MultiSessionLeaseAndGlobalState(unittest.TestCase):
                 r = mcp_server.gui_batch(
                     session_id="conv-wait",
                     task="排队动作",
+                    keep_session=True,
                     lease_wait_ms=3000,
                     steps=[{"action": "wait", "ms": 20}],
                     restore_focus=False,
@@ -2417,6 +2504,10 @@ class TestGroup10V24R1MultiSessionLeaseAndGlobalState(unittest.TestCase):
             mock.patch.object(gui_overlay.user32, "GetForegroundWindow", side_effect=lambda: fg_state["hwnd"]), \
             mock.patch.object(mgr, "_capture_origin_profile_locked", side_effect=fake_capture), \
             mock.patch.object(mgr, "_select_return_target", side_effect=fake_select), \
+            mock.patch.object(desktop_scope, "validate_window_profile",
+                              side_effect=lambda p, **kw: ("valid", 77777) if
+                              (p["hwnd"], p["pid"], p["proc_create_time"]) == (77777, 777, 111)
+                              else ("reused", 0)), \
             mock.patch.object(mgr, "_ensure_ui_started", return_value=False):
             gui_overlay.register_focus_restorer(fake_restore)
 
@@ -2445,11 +2536,13 @@ class TestGroup10V24R1MultiSessionLeaseAndGlobalState(unittest.TestCase):
             async def _run_concurrent():
                 async def run_a():
                     fg_state["hwnd"] = 88888  # simulate switched away to target app
+                    _fake_activation(self, fg_state, 88888, "async-a")
                     res = await mcp_server.mcp.call_tool(
                         "gui_batch",
                         {
                             "session_id": "async-a",
                             "task": "异步A长批次",
+                            "keep_session": True,
                             "steps": [{"action": "wait", "ms": 480}],
                             "end_task": True,
                             "restore_clipboard": False,
@@ -2472,6 +2565,7 @@ class TestGroup10V24R1MultiSessionLeaseAndGlobalState(unittest.TestCase):
                         {
                             "session_id": "async-b",
                             "task": "异步B接棒",
+                            "keep_session": True,
                             "lease_wait_ms": 2500,
                             "steps": [{"action": "wait", "ms": 50}],
                             "end_task": True,
@@ -4996,6 +5090,8 @@ vm.runInContext(m[0], ctx);
             mock.patch.object(desktop_scope, "is_minimized", return_value=False), \
             mock.patch.object(desktop_scope, "foreground_window", side_effect=lambda: fg_state["hwnd"]), \
             mock.patch.object(desktop_scope, "get_last_active_popup", return_value=88888), \
+            mock.patch.object(desktop_scope, "is_window_enabled", side_effect=lambda hwnd: hwnd != 67428), \
+            mock.patch.object(desktop_scope, "is_owned_by", side_effect=lambda child, owner: (child, owner) == (88888, 67428)), \
             mock.patch.object(desktop_scope, "force_focus_window", side_effect=lambda wid: fg_state.__setitem__("hwnd", 88888) or True), \
             mock.patch.object(win32_input, "press_key", return_value={"ok": True, "key": "enter"}) as m_press:
             p_res = mcp_server.gui_press(key="enter", window_id="w-67428")
@@ -18749,7 +18845,9 @@ class TestGroup52AuditRedaction(unittest.TestCase):
                 else:
                     mcp_server.gui_script(f"return gui.launch({uri!r})", session_id=sid, task="",
                                           options={"restore_focus": False})
-                self.assertTrue(gui_overlay.current_task(session_id=sid))
+                # Implicit segments now return the desktop at the end of the call.
+                # Even a transient app label must be gone by the next action.
+                self.assertIsNone(gui_overlay.current_task(session_id=sid))
                 self.assertIsNone(gui_overlay.current_task(session_id=sid, include_app=False))
                 mcp_server.gui_window_action("launch", app=uri, session_id=sid)
             entries = gui_audit.read_recent()["entries"]
@@ -21730,7 +21828,7 @@ class TestGroup69InputTarget(unittest.TestCase):
                     helper.assert_called_once()
                     chosen = [s for s in helper.call_args.args if s in ("--focused", "--ref") or s.startswith("--xy=")]
                     self.assertEqual(chosen, [expected])
-                    self.assertEqual(ripple.call_count, int("x" in options))
+                    ripple.assert_not_called()  # No visual confirmation before the helper actually clicks.
 
     def test_unicode_point_clicks_once_and_caret_does_not_click(self):
         def invoke(*args):
@@ -21741,13 +21839,23 @@ class TestGroup69InputTarget(unittest.TestCase):
                 mock.patch.object(gui_assist, "run_agent_desktop", side_effect=AssertionError("no driver")), \
                 mock.patch.object(gui_overlay, "is_smooth_cursor", return_value=False), \
                 mock.patch.object(gui_overlay, "show_click_ripple"), \
+                mock.patch.object(desktop_scope, "point_identity", return_value=(5, 7, 5, 7)), \
+                mock.patch.object(desktop_scope, "get_process_create_time", return_value=71), \
+                mock.patch.object(gui_overlay, "foreground_identity", return_value=(5, 7, 71)), \
+                mock.patch.object(gui_overlay, "note_foreground"), \
+                mock.patch.object(gui_overlay, "interruptible_sleep"), \
+                mock.patch.object(win32_input, "mouse_move"), \
                 mock.patch.object(win32_input, "mouse_click", return_value={"ok": True}) as click, \
                 mock.patch.object(win32_input, "type_unicode", return_value={"ok": True}) as typing:
             for args in ({"x": -4, "y": 0}, {}):
                 out = mcp_server._gui_smart_input_impl("sample", mode="unicode_type", **args)
                 self.assertTrue(out.get("ok"), out)
                 self.assertFalse(out["clipboard_touched"])
-            click.assert_called_once_with(-4, 0)
+            click.assert_called_once()
+            self.assertEqual(click.call_args.args, (-4, 0))
+            self.assertEqual(click.call_args.kwargs["session_id"], "default")
+            self.assertIsNone(click.call_args.kwargs["scope"])
+            self.assertTrue(callable(click.call_args.kwargs["verify_positioned"]))
             self.assertEqual(typing.call_count, 2)
 
     def test_registered_input_and_batch_explain_point_clicks(self):
@@ -24217,6 +24325,11 @@ class TestGroup76DragTargets(unittest.TestCase):
                 self.assertEqual(self.log, [("down", 17), (2, 0)] + ([] if persistent else [(4, 0)]) + [("up", 17)])
                 self.assertFalse(result["ok"])
                 self.assertTrue(result["do_not_retry"])
+                self.assertEqual(win32_input.has_held_button(), persistent)
+                self.f.on_send = None
+                self.assertTrue(win32_input.release_session_inputs("default"))
+                self.assertFalse(win32_input.has_held_button())
+                self.assertEqual(self.log.count((4, 0)), 1)
 
     def test_move_failure_in_batch_never_replays_the_drag(self):
         def moved(x, y):
@@ -24245,6 +24358,15 @@ class TestGroup76DragTargets(unittest.TestCase):
                 result = self.drag()
                 self.assertEqual(result["error_code"], "USER_CANCELLED_ESC")
                 self.assertEqual(self.log, [("down", 17)] + ([(2, 0)] if after[0] == 2 else []) + [("up", 17)])
+                if after[0] == 2:
+                    # Both UP attempts failed. Keep the drag until recovery, and
+                    # release only that outstanding button once the sink works.
+                    self.assertTrue(win32_input.has_held_button())
+                    self.f.on_send = None
+                    self.assertTrue(win32_input.release_session_inputs("default"))
+                    self.assertFalse(win32_input.has_held_button())
+                    self.assertEqual(self.log[-1], (4, 0))
+                    self.assertEqual(self.log.count(("up", 17)), 1)
 
     def test_modifier_release_failure_does_not_resend_button(self):
         count = 0
@@ -24431,6 +24553,7 @@ class TestGroup77GapInputOwnership(unittest.TestCase):
         patch(desktop_scope, "force_focus_window", side_effect=AssertionError("real focus"))
         patch(gui_overlay.user32, "GetForegroundWindow", side_effect=lambda: self.front)
         patch(desktop_scope, "window_pid", side_effect=lambda h: self.pids.get(h, 0))
+        patch(desktop_scope, "get_process_create_time", side_effect=lambda pid: pid * 100)
         patch(desktop_scope, "descendant_pids", return_value=set())
         patch(desktop_scope, "normalize_top_level_hwnd", side_effect=lambda h, **kw: 300 if h == 302 else h)
         patch(desktop_scope, "capture_window_profile", side_effect=self.profile)
@@ -24447,7 +24570,8 @@ class TestGroup77GapInputOwnership(unittest.TestCase):
 
     def profile(self, hwnd, source, **kw):
         h = desktop_scope.normalize_top_level_hwnd(hwnd)
-        return dict(hwnd=h, pid=self.pids[h], window_id=f"w-{h}", source=source, class_name="Fixture")
+        return dict(hwnd=h, pid=self.pids[h], proc_create_time=self.pids[h] * 100,
+                    window_id=f"w-{h}", source=source, class_name="Fixture")
 
     def suspend(self, mode="user_assist", name="a", task=300):
         self.m.start_task(task="Handoff", session_id=name)
@@ -24470,7 +24594,8 @@ class TestGroup77GapInputOwnership(unittest.TestCase):
     def finish(self, expected, name="a"):
         self.now += 1600
         self.m.start_task(task="Finish", session_id=name)
-        self.front = 300
+        self.front = 300 if 300 in self.pids else 400
+        self.m.note_foreground(name, self.front)
         result = self.m.end_task(session_id=name, restore_focus=True)
         self.assertTrue(result["focus_restored"])
         self.assertEqual(self.returned, [expected])
@@ -24756,6 +24881,9 @@ class TestGroup78KeyTargets(unittest.TestCase):
         patch(d, "_window_pids", side_effect=lambda h: {self.pids.get(h, 0)})
         patch(d, "get_last_active_popup", side_effect=lambda h: 71 if h == 70 else h)
         patch(d, "foreground_window", side_effect=lambda: self.fg)
+        patch(gui_overlay, "foreground_identity",
+              side_effect=lambda: (self.fg, self.pids.get(self.fg, 0), 701))
+        patch(d, "get_process_create_time", return_value=701)
         self.focus = patch(d, "force_focus_window", side_effect=lambda w: setattr(self, "fg", 71) or True)
         patch(gui_overlay._MANAGER, "_capture_origin_profile_locked", return_value=None)
         patch(gui_overlay._MANAGER, "_ensure_ui_started", return_value=False)
@@ -25253,7 +25381,9 @@ class TestGroup79ClickTargets(unittest.TestCase):
         _reset_gui_overlay_defaults()
         gui_script.clear_all_sessions()
 
-    def moved(self, x, y):
+    def moved(self, x, y, *, before_send=None):
+        if before_send:
+            before_send()
         self.cursor = (x, y)
 
     def emitted(self, items):
@@ -25668,6 +25798,9 @@ class TestGroup80ButtonPairs(unittest.TestCase):
         self.patch(self.mgr, "_schedule_orphan_listener_timer")
         self.patch(self.mgr, "_schedule_idle_restore_fallback")
         self.patch(gui_overlay.user32, "GetForegroundWindow", return_value=81)
+        self.patch(gui_overlay, "foreground_identity",
+                   side_effect=lambda: (self.fg, self.pids.get(self.fg, 0), 801))
+        self.patch(desktop_scope, "get_process_create_time", return_value=801)
         self.down = dict(action="mouse_down", x=-155, y=60, window_id=self.wid, modifiers=["ctrl"])
 
     def tearDown(self):
@@ -25720,6 +25853,14 @@ class TestGroup80ButtonPairs(unittest.TestCase):
         self.assertEqual(self.cursor, (-155, 60))
         self.assertTrue(self.click(action="up")["ok"])
         self.check_pair()
+
+    def test_explicit_window_drag_can_continue_without_requesting_activation(self):
+        self.start(ensure_active=False)
+        moved = self.click(action="move", x=-80, ensure_active=False)
+        self.assertTrue(moved["ok"], moved)
+        self.assertTrue(self.click(action="up", x=-80, ensure_active=False)["ok"])
+        self.check_pair()
+        self.focus.assert_not_called()
 
     def test_move_and_release_at_new_position_in_same_window(self):
         self.start()
@@ -26038,6 +26179,9 @@ class TestGroup80ButtonPairs(unittest.TestCase):
         self.patch(w.user32, "GetAsyncKeyState", return_value=0)
 
         class LateStop:
+            acquire = guard.acquire
+            release = guard.release
+
             def __enter__(inner):
                 if arm:
                     arm.clear()
@@ -26235,6 +26379,144 @@ class TestGroup80ButtonPairs(unittest.TestCase):
             self.check_pair()
 
 
+    def test_second_recipient_check_during_move_releases_the_same_button(self):
+        self.start()
+        identities = iter(((81, 1020, 801), (83, 1020, 801)))
+        with mock.patch.object(gui_overlay, "foreground_identity",
+                               side_effect=lambda: next(identities, (83, 1020, 801))):
+            r = self.click(x=-80, action="move")
+        self.assertEqual(r.get("error_code"), "TARGET_CHANGED", r)
+        self.assertEqual(self.cursor, (-155, 60))
+        self.check_pair()
+
+    def test_queued_mouse_up_cannot_release_a_new_button(self):
+        import asyncio
+        self.start()
+        async def queued(work):
+            self.assertTrue(self.click(action="up")["ok"])
+            self.start()
+            return work()
+        with mock.patch.object(mcp_server.anyio.to_thread, "run_sync", new=queued):
+            out = asyncio.run(mcp_server.mcp.call_tool("gui_mouse_click",
+                {"action":"up","button":"left","x":-155,"y":60,"window_id":self.wid}))
+        result = json.loads((out[0] if isinstance(out, tuple) else out)[0].text)
+        self.assertEqual(result.get("error_code"), "INPUT_CHANGED", result)
+        self.assertIsNotNone(win32_input.held_button())
+        self.assertEqual(self.events[-1], (82, 2))
+        self.assertTrue(self.click(action="up")["ok"])
+
+    def test_old_validation_cannot_release_a_gesture_during_a_peer_move(self):
+        import concurrent.futures
+        self.start()
+        button = win32_input.held_button()
+        with win32_input.input_request(button.session_id, lambda: None, lambda: None):
+            self.assertTrue(win32_input.claim_input())
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as peer:
+                refused = peer.submit(win32_input.release_held, button)
+                self.assertFalse(refused.result(timeout=4))
+            self.assertIs(win32_input.held_button(), button)
+            self.assertEqual(self.events, [("down", 17), (82, 2)])
+        self.assertTrue(self.click(action="up")["ok"])
+        self.check_pair()
+
+    def test_mcp_missing_coordinates_cannot_resume_drag_or_move_on_release(self):
+        import asyncio
+        self.start()
+        with self.assertRaisesRegex(ValueError, "Invalid UP"):
+            asyncio.run(mcp_server.mcp.call_tool("gui_mouse_click", {"action":"up", "button":"left"}))
+        self.assertTrue(win32_input.held_button().closing)
+        self.assertEqual(self.events, [("down", 17), (82, 2)])
+        result = self.click(action="up", x=-40)
+        self.assertTrue(result["do_not_retry"])
+        self.assertEqual(self.cursor, (-155, 60))
+        self.check_pair()
+
+    def test_malformed_single_up_releases_only_the_matching_button(self):
+        self.start()
+        result = self.click(action="up", count=2)
+        self.assertEqual(result.get("error_code"), "INPUT_PAIR_INTERRUPTED", result)
+        self.assertTrue(result["do_not_retry"])
+        self.check_pair()
+
+    def test_bad_mouse_up_cannot_turn_the_next_step_into_a_drag(self):
+        for script in (False, True):
+            self.events.clear()
+            self.start()
+            if script:
+                code = ("try:\n    gui.mouse_click('bad', 60, action='up')\n"
+                        "except Exception:\n    pass\ngui.press('s')")
+                out = mcp_server.gui_script(code, "drag", options={"restore_focus": False})
+            else:
+                actions = [dict(action="mouse_up", x="bad", y=60, on_error="ignore"),
+                           dict(action="press", key="s")]
+                out = mcp_server.gui_batch(actions, task="drag", restore_focus=False, restore_clipboard=False)
+            result = json.loads(out[0].text)
+            self.assertEqual(result.get("error_code"), "INPUT_PAIR_INTERRUPTED", result)
+            self.assertTrue(result["do_not_retry"])
+            self.check_pair()
+            gui_overlay.end_task(restore_focus=False)
+
+    def test_second_recipient_failure_with_unconfirmed_release_is_uncertain(self):
+        self.start()
+        identities = iter(((81, 1020, 801), (83, 1020, 801)))
+        with mock.patch.object(gui_overlay, "foreground_identity",
+                               side_effect=lambda: next(identities, (83, 1020, 801))), \
+                mock.patch.object(win32_input, "_send_inputs", side_effect=OSError("not sent")):
+            result = self.click(x=-80, action="move")
+        self.assertEqual(result["error_code"], "ACTION_UNCERTAIN", result)
+        self.assertEqual(result["delivery"], "unknown")
+        self.assertTrue(result["do_not_retry"])
+        self.assertTrue(win32_input.held_button())
+        self.assertTrue(gui_overlay.end_task(restore_focus=False)["ok"])
+        self.check_pair()
+
+    def test_cross_call_move_releases_only_its_button_on_lost_target(self):
+        for mode in ("single", "batch", "script"):
+            self.fg = 81
+            self.events.clear()
+            self.start()
+            self.fg = 83
+            if mode == "batch":
+                r = self.batch(dict(action="mouse_move", x=-80, y=60, window_id=self.wid))
+            elif mode == "script":
+                r = json.loads(mcp_server.gui_script("gui.mouse_click(-80, 60, window_id='w-81', action='move')",
+                                                      "drag", options={"restore_focus": False})[0].text)
+            else:
+                r = self.click(x=-80, action="move")
+            self.assertEqual(r.get("error_code"), "TARGET_CHANGED", r)
+            self.assertTrue(r["do_not_retry"])
+            self.assertEqual(self.cursor, (-155, 60))
+            self.check_pair()
+            gui_overlay.end_task(restore_focus=False)
+
+    def test_old_move_cannot_compensate_for_another_requests_new_drag(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def wait(**kw):
+                pool.submit(self.start).result(timeout=3)
+                return {"ok": True, "waited_ms": 200}
+            with mock.patch.object(mcp_server, "_gui_wait_impl", side_effect=wait):
+                result = json.loads(mcp_server.gui_script(
+                    "gui.wait(200)\ngui.mouse_click(-80,60,window_id='w-9',action='move')",
+                    "wait", options={"restore_focus": False})[0].text)
+        self.assertEqual(result.get("error_code"), "INPUT_CHANGED", result)
+        self.assertTrue(result["do_not_retry"])
+        self.assertEqual(self.events, [("down", 17), (82, 2)])
+        self.assertTrue(win32_input.held_button("left"))
+        self.assertTrue(self.click(action="up")["ok"])
+        self.check_pair()
+
+    def test_failed_release_after_changed_window_keeps_exact_hold_for_cleanup(self):
+        self.start()
+        self.fg = 83
+        with mock.patch.object(win32_input, "_send_inputs", side_effect=OSError("not sent")):
+            result = self.click(x=-80, action="move")
+        self.assertEqual(result["error_code"], "ACTION_UNCERTAIN")
+        self.assertTrue(result["do_not_retry"])
+        self.assertTrue(win32_input.held_button())
+        self.assertTrue(gui_overlay.end_task(restore_focus=False)["ok"])
+        self.check_pair()
+
     def test_button_marked_for_release_cannot_resume_drag(self):
         self.start()
         with mock.patch.object(win32_input, "_send_inputs", side_effect=OSError("unavailable")):
@@ -26277,6 +26559,7 @@ class TestGroup80ButtonPairs(unittest.TestCase):
         self.start()
         self.assertEqual(m._active_mutating_ops, 0)
         self.assertTrue(watching())
+        self.patch(m, "_mouse_override_after", new=time.monotonic() - .01)
         for x, flags in ((0, 0), (400, gui_overlay.LLMHF_INJECTED), (149, 0), (150, 0)):
             sample = gui_overlay._MSLLHOOKSTRUCT(pt=gui_overlay.wintypes.POINT(x, 42), flags=flags)
             m._on_mouse_hook(0, gui_overlay.WM_MOUSEMOVE, ctypes.addressof(sample))
@@ -26440,6 +26723,9 @@ class TestGroup81TextInterruption(unittest.TestCase):
             r = write("Hello", enter=True)
             self.assertFalse(r.get("ok"))
             self.assertTrue(r.get("do_not_retry"))
+            self.assertEqual(r.get("issued_count"), 5, r)
+            self.assertEqual(r.get("delivery"), "unknown", r)
+            self.assertEqual(r.get("enter_delivery"), "not_sent", r)
             self.assertFalse(any(vk == 13 for _, vk, _, _ in self.events))
 
     def test_normal_paste_has_one_chord_and_one_enter(self):
@@ -26722,7 +27008,11 @@ class TestGroup81TextInterruption(unittest.TestCase):
         with mock.patch.object(desktop_scope, "require_point"), \
                 mock.patch.object(gui_overlay, "is_smooth_cursor", return_value=True), \
                 mock.patch.object(gui_overlay, "show_click_ripple"), \
-                mock.patch.object(mcp_server, "_helper", return_value={"ok": True}) as sent, \
+                mock.patch.object(desktop_scope, "point_identity", return_value=(11, 4, 10, 4)), \
+                mock.patch.object(desktop_scope, "get_process_create_time", return_value=51), \
+                mock.patch.object(gui_assist.user32, "WindowFromPoint", return_value=11), \
+                mock.patch.object(gui_assist.user32, "GetAncestor", return_value=10), \
+                mock.patch.object(win32_input, "mouse_click", return_value={"ok": True}) as sent, \
                 mock.patch.object(win32_input, "mouse_glide_to", side_effect=glide), \
                 mock.patch.object(gui_script, "check_input_deadline", side_effect=expire):
             with self.assertRaises(gui_script.ScriptTimeoutError):
@@ -28603,6 +28893,2566 @@ class TestGroup95RendererCommit(unittest.TestCase):
             self.assertTrue(result["ok"], result)
             self.assertEqual(result["url"], url)
             self.assertEqual([c.args[0] for c in sess.send.call_args_list].count("Page.navigate"), 1)
+
+
+class TestGroup96TaskResourceLifetimes(unittest.TestCase):
+    def test_overlap_reuse_delayed_response_and_duplicate_end(self):
+        from task_scope import Book
+        book, closed = Book(), []
+        a, b = book.begin("a"), book.begin("b")
+        with book.borrow("shared", a) as keep:
+            gen = keep(lambda: closed.append(1))
+            with book.borrow("shared", b) as join:
+                self.assertEqual(join(lambda: closed.append(2)), gen)
+            self.assertTrue(book.end(a))
+            self.assertFalse(book.end(a))
+            self.assertTrue(book.end(b))
+            book.collect()
+            self.assertFalse(closed)
+            keep(lambda: closed.append(3))
+            replacement = book.begin("a")
+            with book.borrow("shared", replacement) as use:
+                self.assertEqual(use(lambda: closed.append(4)), gen)
+            self.assertFalse(book.end(a))
+        self.assertFalse(closed)
+        book.end(replacement)
+        book.collect()
+        book.collect()
+        self.assertEqual(closed, [1])
+        with book.borrow("shared", book.begin("b")) as fresh:
+            self.assertNotEqual(fresh(lambda: None), gen)
+
+    def test_collection_cannot_overtake_only_same_resource(self):
+        from task_scope import Book
+        book, log = Book(), []
+        opening, release = threading.Event(), threading.Event()
+        ready = threading.Event()
+
+        def close():
+            log.append("closing")
+            opening.set()
+            release.wait(3)
+            log.append("closed")
+
+        def reuse():
+            owner = book.begin("new")
+            ready.set()
+            with book.borrow(1, owner):
+                log.append("new")
+
+        old = book.begin("old")
+        with book.borrow(1, old) as keep:
+            keep(close)
+        book.end(old)
+        cleaner = threading.Thread(target=book.collect)
+        caller = threading.Thread(target=reuse)
+        cleaner.start()
+        try:
+            self.assertTrue(opening.wait(2))
+            caller.start()
+            self.assertTrue(ready.wait(2))
+            with book.borrow(2, book.begin("independent")):
+                log.append("other")
+        finally:
+            release.set()
+            cleaner.join(3)
+            if caller.ident is not None:
+                caller.join(3)
+        self.assertEqual(log, ["closing", "other", "closed", "new"])
+
+    def test_same_label_old_context_expiry_and_task_local_data(self):
+        from task_scope import Book, Expired, session_key
+        clock = [0.0]
+        book = Book(clock=lambda: clock[0])
+        sid = session_key("client", "x" * 97)
+        self.assertNotEqual(sid, session_key("other", "x" * 97))
+        self.assertNotEqual(sid, session_key("client", "x" * 97 + "a"))
+        self.assertEqual(sid, session_key("client", sid))
+        with book.call(sid) as owner:
+            book.data(owner)["private"] = 7
+            clock[0] += 601
+            book.expire()
+            self.assertEqual(book.lookup(sid), owner)
+            book.end(owner)
+            with self.assertRaises(Expired):
+                book.begin(sid)
+            with self.assertRaises(Expired):
+                book.check()
+        fresh = book.begin(sid)
+        self.assertNotEqual(owner, fresh)
+        self.assertEqual(book.data(fresh), {})
+        clock[0] += 301
+        book.expire()
+        self.assertIsNone(book.lookup(sid))
+
+    def test_idle_delay_reuse_and_first_failure_do_not_repeat_closure(self):
+        from task_scope import Book
+        clock, out = [0.0], []
+        book = Book(clock=lambda: clock[0])
+
+        def fail():
+            out.append("close")
+            raise OSError("synthetic")
+
+        a = book.begin("actor")
+        with book.borrow("item", a, idle_s=5) as keep:
+            keep(fail)
+        book.end(a)
+        clock[0] = 4.99
+        self.assertEqual(book.collect(), 0)
+        self.assertFalse(out)
+        with book.borrow("item", book.begin("again"), idle_s=5):
+            clock[0] = 6
+            book.collect()
+        self.assertFalse(out)
+        clock[0] = 11
+        self.assertEqual(book.collect(), 1)
+        self.assertEqual(book.collect(), 0)
+        self.assertEqual(out, ["close"])
+
+
+class TestGroup97ExecutionMode(unittest.TestCase):
+    def setUp(self):
+        _reset_gui_overlay_defaults()
+        self.mgr = gui_overlay._MANAGER
+        for obj, key, replacement in (
+            (self.mgr, "_ensure_ui_started", lambda *a, **k: False),
+            (self.mgr, "_schedule_idle_restore_fallback", lambda: None),
+            (self.mgr, "_save_focus_snapshot_locked", lambda: None),
+            (self.mgr, "_focus_restore_callback", mock.Mock(return_value=False)),
+            (gui_overlay.user32, "GetForegroundWindow", lambda: 0),
+            (desktop_scope, "force_focus_window", mock.Mock(return_value=False)),
+            (mcp_server, "_best_effort_release_browser_wake", lambda *a, **kw: None),
+        ):
+            patch = mock.patch.object(obj, key, new=replacement)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def tearDown(self):
+        _reset_gui_overlay_defaults()
+        gui_script.clear_all_sessions()
+
+    def test_task_override_precedes_session_and_default_without_persisting(self):
+        control = mcp_server.gui_control
+        with mock.patch.object(self.mgr, "_save_preferences") as save:
+            a = control("configure", execution_mode="foreground", mode_scope="session", session_id="a")
+            self.assertEqual(a["execution_mode"], "foreground")
+            self.assertEqual(control("status", session_id="b")["execution_mode"], "background")
+            b = control("start_task", task="mode", session_id="a", execution_mode="background")
+            self.assertEqual((b["execution_mode"], b["mode_scope"]), ("background", "task"))
+            self.assertTrue(control("suspend_task", session_id="a")["ok"])
+            c = control("start_task", task="mode", session_id="a")
+            self.assertEqual((b["task_generation"], "background"), (c["task_generation"], c["execution_mode"]))
+            control("end_task", restore_focus=False, session_id="a")
+            d = control("start_task", session_id="a")
+            self.assertNotEqual(c["task_generation"], d["task_generation"])
+            self.assertEqual((d["execution_mode"], d["mode_scope"]), ("foreground", "session"))
+            control("end_task", restore_focus=False, session_id="a")
+            save.assert_not_called()
+            control("configure", execution_mode="foreground")
+            save.assert_called_once()
+            self.assertEqual(control("status", session_id="b")["execution_mode"], "foreground")
+
+    def test_tray_persists_only_default_and_reload_respects_environment(self):
+        import gui_tray
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(
+                gui_overlay, "preferences_path", return_value=Path(folder) / "prefs.json"):
+            gui_tray.TrayIconManager._handle_menu_cmd(None, gui_tray.ID_FOREGROUND)
+            self.assertEqual(gui_overlay.status()["default_execution_mode"], "foreground")
+            self.mgr.execution_mode = "background"
+            with mock.patch.dict(os.environ):
+                os.environ.pop("WINDOWS_GUI_EXECUTION_MODE", None)
+                self.mgr._load_preferences()
+                self.assertEqual(self.mgr.execution_mode, "foreground")
+                os.environ["WINDOWS_GUI_EXECUTION_MODE"] = "background"
+                self.mgr.execution_mode = "background"
+                self.mgr._load_preferences()
+                self.assertEqual(self.mgr.execution_mode, "background")
+            gui_tray.TrayIconManager._handle_menu_cmd(None, gui_tray.ID_BACKGROUND)
+            self.assertEqual(json.loads((Path(folder) / "prefs.json").read_text("utf-8"))["execution_mode"],
+                             "background")
+
+    def test_css_in_ref_is_actionable_and_no_command_is_sent(self):
+        with mock.patch.object(cdp_bridge, "discover") as discover:
+            with self.assertRaisesRegex(ValueError, "Put CSS .* selector"):
+                mcp_server.gui_browser_cdp("get_text", ref="#receipt")
+        discover.assert_not_called()
+
+    def _http(self, client, action, session=None, *, tool="gui_control", label=None, **options):
+        import asyncio
+        headers = [(b"authorization", b"Bearer test")]
+        if client:
+            headers += [(b"x-windows-gui-client-id", client.encode()), (b"x-session-id", b"same")]
+        elif label:
+            headers += [(b"x-session-id", label.encode())]
+        scope = {"type": "http", "method": "POST", "path": "/mcp", "headers": headers,
+                 "client": ("127.0.0.1", 0)}
+        results = []
+
+        async def request(_scope, receive, send):
+            body = {"action": action, **options} if action else options
+            if session:
+                body["session_id"] = session
+            result = await mcp_server.mcp.call_tool(tool, body)
+            results.append(result[1] if isinstance(result, tuple) else json.loads(result[0].text))
+
+        with mock.patch.object(mcp_server.mcp, "streamable_http_app", return_value=request):
+            app = mcp_server._build_http_app("test")
+            asyncio.run(app(scope, None, None))
+        self.assertIsNone(mcp_server._REQUEST_CLIENT.get())
+        self.assertIsNone(mcp_server._REQUEST_SESSION_ID.get())
+        return results[0]
+
+    def test_http_same_label_no_cross_cleanup_or_old_generation(self):
+        a = self._http("a", "start_task", "job", task="first")
+        self.assertTrue(a["session_active"])
+        b = self._http("b", "start_task", "job", lease_wait_ms=0)
+        self.assertTrue(b["desktop_busy"])
+        self.assertNotIn(a["session_id"], json.dumps(b))
+        self._http("b", "end_task", "job", restore_focus=False)
+        self.assertTrue(self._http("a", "status", "job")["session_active"])
+        self._http("a", "end_task", "job", restore_focus=False)
+        new = self._http("a", "start_task", "job")
+        self.assertNotEqual(a["task_generation"], new["task_generation"])
+        late = self._http("a", "end_task", "job", task_generation=a["task_generation"], restore_focus=False)
+        self.assertEqual(late["error_code"], "TASK_ENDED")
+        self.assertTrue(self._http("a", "status", "job")["session_active"])
+        self._http("a", "end_task", "job", restore_focus=False)
+
+    def test_unidentified_http_client_needs_returned_handle(self):
+        a = self._http(None, "start_task", "shared", task="private")
+        alias = a["session_id"]
+        self.assertTrue(alias.startswith("wgq-"))
+        self.assertNotEqual(alias, self.mgr._lease_holder)
+        b = self._http(None, "status", "shared")
+        self.assertFalse(b["session_active"])
+        self.assertNotIn(alias, json.dumps(b))
+        self.assertNotIn("private", json.dumps(b))
+        for label in (None, "shared"):
+            result = self._http(None, "end_task", label, restore_focus=False)
+            self.assertEqual(result["error_code"], "SESSION_ID_REQUIRED")
+        self.assertTrue(self._http(None, "status", alias)["session_active"])
+        self.assertTrue(self._http(None, "end_task", alias, restore_focus=False)["ok"])
+        self.assertIsNone(self.mgr._lease_holder)
+
+
+    def test_anonymous_configuration_and_text_envelopes_round_trip(self):
+        cfg = self._http(None, "configure", mode_scope="task", execution_mode="foreground")
+        alias = cfg["session_id"]
+        self.assertEqual(self._http(None, "status", alias)["mode_scope"], "task")
+        for tool, payload in (("gui_script", {"code": "x = 23", "options": {"restore_focus": False}}),
+                              ("gui_batch", {"steps": [{"action": "wait", "ms": 1}], "restore_focus": False})):
+            res = self._http(None, None, alias, tool=tool, task="demo", keep_session=True, **payload)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["session_id"], alias)
+            self.assertEqual(res["execution"]["mode"], "foreground")
+        self.assertTrue(self._http(None, "end_task", alias, restore_focus=False)["ok"])
+        self.assertEqual(self._http(None, "status", alias)["mode_scope"], "default")
+        one = self._http(None, None, tool="gui_script", code="x = 1", task="demo", keep_session=True,
+                         options={"restore_focus": False})
+        self.assertTrue(one["session_id"].startswith("wgq-"))
+        self.assertTrue(self._http(None, "end_task", one["session_id"], restore_focus=False)["ok"])
+
+
+    def test_label_only_header_cannot_inherit_a_peer_or_enable_global_resume(self):
+        for label in ("default", "same"):
+            a = self._http(None, "start_task", "same", task="first", label=label)
+            sid = a["session_id"]
+            self.assertTrue(sid.startswith("wgq-"))
+            self.assertEqual(self._http(None, "end_task", "same", label=label)["error_code"], "SESSION_ID_REQUIRED")
+            denied = self._http(None, "start_task", "same", label=label, lease_wait_ms=0)
+            self.assertTrue(denied["desktop_busy"])
+            self.assertNotIn("first", json.dumps(denied))
+            self.assertNotIn(sid, json.dumps(denied))
+            self.assertTrue(self._http(None, "status", sid, label=label)["session_active"])
+            out = self._http(None, "suspend_task", sid, label=label)
+            self.assertEqual(out["next_action"], "start_task")
+            with mock.patch.object(gui_overlay, "resume", side_effect=AssertionError("global resume")):
+                self.assertEqual(self._http(None, "resume", sid, label=label)["error_code"], "USE_START_TASK")
+            self._http(None, "end_task", sid, label=label, restore_focus=False)
+
+
+    def test_all_tool_schemas_can_continue_anonymous_lease(self):
+        import asyncio
+        schema = asyncio.run(mcp_server.mcp.list_tools())
+        self.assertEqual(len(schema), 29)
+        for tool in schema:
+            self.assertIn("session_id", tool.inputSchema["properties"], tool.name)
+            self.assertNotIn("session_id", tool.inputSchema.get("required", []))
+        start = self._http(None, "start_task", task="task-only")
+        with mock.patch.object(mcp_server, "_require_desktop"), \
+                mock.patch.object(mcp_server, "_call_ref_driver", return_value={"ok": True}) as invoke:
+            out = self._http(None, None, start["session_id"], tool="gui_click", ref="@u42")
+            self.assertTrue(out["ok"], out)
+            invoke.assert_called_once()
+        self.assertTrue(self._http(None, "end_task", start["session_id"], restore_focus=False)["ok"])
+
+
+class TestGroup98DesktopSegments(unittest.TestCase):
+    def setUp(self):
+        _reset_gui_overlay_defaults()
+        self.mgr = gui_overlay._MANAGER
+        self.log = []
+        self.send = self.patch(win32_input, "_send_inputs", side_effect=self.emit)
+        self.patch(mcp_server, "_require_desktop", return_value=None)
+        self.patch(mcp_server, "_driver", side_effect=AssertionError("No physical driver"))
+        self.patch(gui_overlay, "foreground_identity", return_value=(101, 21, 41))
+        self.patch(self.mgr, "_ensure_ui_started", return_value=False)
+        self.patch(self.mgr, "_save_focus_snapshot_locked", return_value=None)
+        self.patch(self.mgr, "_schedule_idle_restore_fallback", return_value=None)
+        self.patch(self.mgr, "_focus_restore_callback", return_value=False)
+        self.patch(desktop_scope, "force_focus_window", return_value=False)
+        self.patch(desktop_scope, "visible_top_windows", return_value=[])
+        self.patch(gui_overlay.user32, "GetForegroundWindow", return_value=0)
+        self.patch(gui_overlay.user32, "CallNextHookEx", return_value=0)
+        self.patch(mcp_server, "_gui_wait_impl", side_effect=self.wait)
+        self.patch(mcp_server, "_best_effort_release_browser_wake", return_value=None)
+        for mapping in (win32_input._HELD_KEYS, win32_input._HELD_BUTTONS):
+            patch = mock.patch.dict(mapping, clear=True)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def patch(self, obj, key, **kwargs):
+        p = mock.patch.object(obj, key, **kwargs)
+        m = p.start()
+        self.addCleanup(p.stop)
+        return m
+
+    def tearDown(self):
+        _reset_gui_overlay_defaults()
+        gui_script.clear_all_sessions()
+
+    def emit(self, items):
+        for item in items:
+            self.log.append(("up" if item.ki.dwFlags & win32_input.KEYEVENTF_KEYUP else "down",
+                             self.mgr._lease_holder))
+        return len(items)
+
+    def wait(self, **kw):
+        self.log.append(("wait", self.mgr._lease_holder))
+        return {"ok": True, "waited_ms": kw["ms"]}
+
+    @staticmethod
+    def batch(steps, **kwargs):
+        return json.loads(mcp_server.gui_batch(steps, "segments", session_id="a", restore_focus=False,
+                                                **kwargs)[0].text)
+
+    def test_read_only_batch_bypasses_holder_but_press_does_not(self):
+        gui_overlay.start_task(session_id="other")
+        pause = {"action": "wait", "ms": 200}
+        result = self.batch([pause], lease_wait_ms=0)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["execution"]["foreground_segments"], 0)
+        blocked = self.batch([pause, {"action": "press", "key": "tab"}], lease_wait_ms=0)
+        self.assertEqual(blocked["error_code"], "DESKTOP_BUSY")
+        self.assertEqual(self.log, [("wait", "other")] * 2)
+        self.assertEqual(self.mgr._lease_holder, "other")
+
+    def test_wait_returns_control_for_batch_and_script_but_not_for_pairs(self):
+        wait = {"action": "wait", "ms": 240}
+        press = {"action": "press", "key": "tab"}
+        for result in [self.batch([press, wait, press]),
+                       json.loads(mcp_server.gui_script("gui.press('tab')\ngui.wait(240)\ngui.press('tab')",
+                                                       "test", "a", options={"restore_focus": False})[0].text)]:
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["execution"]["foreground_segments"], 2)
+        self.assertEqual(self.log, [("down", "a"), ("up", "a"), ("wait", None),
+                                    ("down", "a"), ("up", "a")] * 2)
+        self.log.clear()
+        result = self.batch([{"action": "key_down", "key": "shift"}, wait,
+                             {"action": "key_up", "key": "shift"}, wait])
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.log, [("down", "a"), ("wait", "a"), ("up", "a"), ("wait", None)])
+        self.assertFalse(win32_input.has_held_keys())
+
+    def test_keep_session_and_grace_for_short_delay(self):
+        result = self.batch([{"action": "press", "key": "tab"}, {"action": "wait", "ms": 20},
+                             {"action": "press", "key": "tab"}, {"action": "wait", "ms": 500}], keep_session=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["execution"]["foreground_segments"], 1)
+        self.assertTrue(all(x[1] == "a" for x in self.log))
+        self.assertEqual(self.mgr._lease_holder, "a")
+        gui_overlay.end_task(session_id="a", restore_focus=False)
+
+    def test_grace_starts_on_foreground_including_exact_boundary_and_reentry(self):
+        import ctypes
+        m = self.mgr
+        now = [10.0]
+        self.patch(gui_overlay.time, "monotonic", side_effect=lambda: now[0])
+        stop = self.patch(m, "trigger_cancel")
+
+        def move(t, x, flags=0):
+            now[0] = t
+            sample = gui_overlay._MSLLHOOKSTRUCT(pt=gui_overlay.wintypes.POINT(x, 1), flags=flags)
+            m._on_mouse_hook(0, gui_overlay.WM_MOUSEMOVE, ctypes.addressof(sample))
+
+        m.configure(mouse_override=True, mouse_override_px=180, persist=False)
+        m.start_task(session_id="a")
+        self.assertEqual(m._mouse_override_after, float("inf"))
+        now[0] = 20
+        with m.operation("first", session_id="a", show_hud=False):
+            after = m._mouse_override_after
+            self.assertEqual(after, 21.6)
+            move(21.599, 0)
+            self.assertFalse(m._phys_mouse_samples)
+            with m.operation("nested", session_id="a", show_hud=False):
+                self.assertEqual(m._mouse_override_after, after)
+                move(21.6, 300)
+                move(21.61, 600, gui_overlay.LLMHF_INJECTED)
+                self.assertEqual(len(m._phys_mouse_samples), 1)
+            m.configure(mouse_override=False, persist=False)
+            move(21.62, 600)
+            self.assertFalse(m._phys_mouse_samples)
+            m.configure(mouse_override=True, persist=False)
+            self.assertEqual(m._mouse_override_after, after)
+            move(21.63, 600)
+            move(21.64, 779)
+            stop.assert_not_called()
+            move(21.65, 780)
+            stop.assert_called_once_with("mouse_override")
+        m.suspend_task(session_id="a")
+        now[0] = 25
+        m.start_task(session_id="a")
+        with m.operation("next", session_id="a", show_hud=False):
+            self.assertEqual(m._mouse_override_after, 26.6)
+            now[0] = 25.1
+            event = gui_overlay._KBDLLHOOKSTRUCT(vkCode=gui_overlay.VK_ESCAPE, flags=0)
+            m._on_kbd_hook(0, gui_overlay.WM_KEYDOWN, ctypes.addressof(event))
+            self.assertEqual(stop.call_args.args[0], "esc")
+        m.end_task(session_id="a", restore_focus=False)
+
+    def test_user_foreground_move_in_settle_period_wins(self):
+        m = self.mgr
+        fg = [7]
+        self.patch(m, "_foreground_identity", side_effect=lambda: (fg[0], 91, 23))
+        self.patch(m, "_select_return_target", return_value=(1, "initial"))
+        self.patch(m, "interruptible_sleep", side_effect=lambda _s: fg.__setitem__(0, 8))
+        m.start_task(session_id="a")
+        with m._lock:
+            rec = m._sessions["a"]
+            rec["current_origin"] = {"hwnd": 1, "pid": 0}
+        m.note_foreground("a", 7)
+        out = m.end_task(session_id="a", restore_focus=True, settle_ms=50)
+        self.assertFalse(out["focus_restored"])
+        self.assertEqual(out["focus_restore_reason"], "foreground_changed")
+        m._focus_restore_callback.assert_not_called()
+
+    def test_restore_during_read_must_acquire_exclusive_control(self):
+        self.patch(desktop_scope, "hwnd_from_id", return_value=11)
+        self.patch(desktop_scope, "inspect_window_by_id", return_value={
+            "id": "w-11", "pid": 22, "minimized": True})
+        show = self.patch(desktop_scope, "show_window")
+        gui_overlay.start_task(session_id="b")
+        with self.assertRaises(gui_overlay.DesktopBusyError):
+            mcp_server._window("w-11", auto_restore=True)
+        show.assert_not_called()
+        self.assertEqual(self.mgr._lease_holder, "b")
+
+    @_local_clipboard()
+    def test_same_owner_new_sequence_preserves_new_content(self):
+        api = gui_assist.user32
+        buf = gui_assist.PasteBuffer()
+        buf.write("temporary")
+        gui_assist.clipboard_set_text("later", {}, 1, 42)
+        api.GetClipboardSequenceNumber.return_value = 2
+        buf.close()
+        self.assertFalse(buf.restored)
+        self.assertEqual(gui_assist.clipboard_get_text(), "later")
+
+    @_local_clipboard()
+    def test_format_conversion_alone_still_restores_clipboard(self):
+        api = gui_assist.user32
+        gui_assist.clipboard_set_text("earlier", {}, 1, 42)
+        buf = gui_assist.PasteBuffer()
+        buf.write("temporary")
+        api.GetClipboardSequenceNumber.return_value = 2
+        buf.close()
+        self.assertTrue(buf.restored)
+        self.assertEqual(gui_assist.clipboard_get_text(), "earlier")
+
+    def test_partial_click_and_failed_up_do_not_release_a_peer(self):
+        m = win32_input
+        partial = OSError("partial")
+        partial.sent = 1
+        self.send.side_effect = [partial, OSError(), OSError()]
+        out = m.mouse_click(1, 1, verify_positioned=lambda: True, session_id="a")
+        self.assertTrue(out["do_not_retry"])
+        self.assertTrue(m.has_held_inputs("a"))
+        self.send.reset_mock()
+        self.send.side_effect = None
+        m.release_all_inputs(session_id="b")
+        self.send.assert_not_called()
+        self.assertTrue(m.release_all_inputs(session_id="a")["ok"])
+        self.assertFalse(m.has_held_inputs("a"))
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0][0].mi.dwFlags, m.MOUSEEVENTF_LEFTUP)
+
+    def test_unheld_input_yields_at_entry_boundaries_and_held_input_keeps_ownership(self):
+        setup = mcp_server.gui_control(action="configure", mode_scope="task", execution_mode="foreground",
+                                       session_id="a")
+        self.assertTrue(setup["ok"])
+        step = mcp_server.gui_press("tab", session_id="a")
+        self.assertEqual(step["execution"]["presentation"], "unconfirmed")
+        self.assertEqual(step["execution"]["path"], "foreground")
+        self.assertIsNone(self.mgr._lease_holder)
+        self.assertTrue(self.batch([{"action": "press", "key": "tab"}])["ok"])
+        self.assertIsNone(self.mgr._lease_holder)
+        for client, continuation in (("", "wgq-" + "1" * 32),):
+            c = mcp_server._REQUEST_CLIENT.set(client)
+            h = mcp_server._REQUEST_SESSION_ID.set(continuation)
+            try:
+                out = mcp_server.gui_press("shift", action="down")
+                self.assertEqual(out["session_id"], continuation)
+                held = self.mgr._lease_holder
+                self.assertIsNotNone(self.mgr.tasks.lookup(held))
+                mcp_server._REQUEST_SESSION_ID.set("wgq-" + "2" * 32)
+                refused = mcp_server.gui_press("shift", action="up", lease_wait_ms=0)
+                self.assertTrue(refused["desktop_busy"], refused)
+                self.assertTrue(win32_input.has_held_inputs(held))
+                up = mcp_server.gui_press("shift", action="up", session_id=continuation)
+                self.assertTrue(up["ok"], up)
+                self.assertFalse(win32_input.has_held_inputs(held))
+                self.assertIsNone(self.mgr._lease_holder)
+            finally:
+                mcp_server._REQUEST_SESSION_ID.reset(h)
+                mcp_server._REQUEST_CLIENT.reset(c)
+
+    def test_structured_result_survives_presentation_failure_and_is_not_replayed(self):
+        mcp_server.gui_control("configure", session_id="a", mode_scope="task", execution_mode="foreground")
+        execute = self.patch(mcp_server.win_office, "execute", return_value={"ok": True, "rows": 1})
+        toast = self.patch(gui_overlay, "notify_background_action", side_effect=OSError("HUD error"))
+        res = mcp_server.gui_office("excel_write", sheet="Data", range="A1", values=[["private"]],
+                                    session_id="a")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["execution"]["path"], "office")
+        self.assertEqual(res["execution"]["presentation"], "unavailable")
+        self.assertNotIn("private", str(toast.call_args))
+        toast.assert_called_once()
+        execute.assert_called_once()
+        self.assertIsNone(self.mgr._lease_holder)
+
+    def test_late_cancel_callback_ignores_new_child_and_recovery_waits_for_drain(self):
+        import threading
+        a, b = mock.Mock(), mock.Mock()
+        a.poll.return_value = b.poll.return_value = None
+        old_signal, new_signal = threading.Event(), threading.Event()
+        old_signal.set()
+        old = self.mgr.tasks.begin("a")
+        self.mgr.tasks.end(old)
+        new = self.mgr.tasks.begin("a")
+        with mock.patch.dict(mcp_server.active_children, {a: (old, old_signal), b: (new, new_signal)}, clear=True):
+            self.assertEqual(mcp_server._kill_tracked_children(), 1)
+            a.kill.assert_called_once()
+            b.kill.assert_not_called()
+            with mock.patch.object(mcp_server, "_running_tools", 1):
+                self.assertEqual(mcp_server.gui_recover(reload_scope=True)["error_code"], "HELPERS_BUSY")
+            b.kill.assert_not_called()
+
+    def test_no_visible_receipt_from_a_stale_or_hidden_overlay(self):
+        mgr = self.mgr
+        seen = self.patch(gui_overlay.user32, "IsWindowVisible", return_value=True)
+        with mock.patch.object(mgr, "_pill_hwnd", 111), mock.patch.object(mgr, "_hud_visible", True), \
+                mock.patch.object(mgr, "_lease_holder", "a"), mock.patch.object(mgr, "_painted", object()):
+            with gui_overlay.observe_step() as observed:
+                gui_overlay.begin_foreground("a")
+                self.assertFalse(gui_overlay.presentation_visible("a"))
+                mgr._painted = observed["ticket"]
+                self.assertTrue(gui_overlay.presentation_visible("a"))
+                seen.return_value = False
+                self.assertFalse(gui_overlay.presentation_visible("a"))
+
+
+class TestGroup99SegmentBoundaries(unittest.TestCase):
+    patch = TestGroup98DesktopSegments.patch
+    emit = TestGroup98DesktopSegments.emit
+    wait = TestGroup98DesktopSegments.wait
+    batch = staticmethod(TestGroup98DesktopSegments.batch)
+
+    def setUp(self):
+        TestGroup98DesktopSegments.setUp(self)
+        self.patch(self.mgr, "_schedule_orphan_listener_timer", return_value=None)
+        self.patch(self.mgr, "_save_preferences", return_value=None)
+
+    def tearDown(self):
+        _reset_gui_overlay_defaults()
+        gui_script.clear_all_sessions()
+
+    def script(self, code, keep=False):
+        output = mcp_server.gui_script(code, "test", "a", keep_session=keep,
+                                       options={"restore_focus": False, "lease_wait_ms": 0})
+        return json.loads(output[0].text)
+
+    def sequences(self, script):
+        if script:
+            return self.script("gui.press('tab')\ngui.wait(240)\ngui.press('enter')\ngui.press('a')")
+        return self.batch([{"action": "press", "key": "tab"}, {"action": "wait", "ms": 240},
+                           {"action": "press", "key": "enter", "on_error": "ignore"},
+                           {"action": "press", "key": "a"}], lease_wait_ms=0, stop_on_error=False)
+
+    def test_implicit_next_input_must_not_follow_restored_or_unrelated_foreground(self):
+        for changed in [(102, 21, 41), (101, 22, 41), (101, 21, 42), (0, 0, 0)]:
+            for script in (False, True):
+                self.log.clear()
+                now = [(101, 21, 41)]
+
+                def switch(**kwargs):
+                    now[0] = changed
+                    return self.wait(**kwargs)
+
+                with mock.patch.object(mcp_server, "_gui_wait_impl", side_effect=switch), \
+                        mock.patch.object(gui_overlay, "foreground_identity", side_effect=lambda: now[0]):
+                    result = self.sequences(script)
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["error_code"], "TARGET_CHANGED", result)
+                self.assertTrue(result["do_not_retry"])
+                self.assertEqual(self.log, [("down", "a"), ("up", "a"), ("wait", None)])
+                self.assertIsNone(self.mgr._lease_holder)
+
+    def test_busy_reacquisition_or_background_write_blocks_whole_program_retry(self):
+        def compete(**kw):
+            self.wait(**kw)
+            gui_overlay.start_task(session_id="b", lease_wait_ms=0)
+            return {"ok": True}
+
+        for script in (False, True):
+            self.log.clear()
+            with mock.patch.object(mcp_server, "_gui_wait_impl", side_effect=compete):
+                result = self.sequences(script)
+            self.assertTrue(result.get("partial_execution"), result)
+            self.assertTrue(result["desktop_busy"])
+            self.assertFalse(result["retryable"])
+            self.assertTrue(result["do_not_retry"])
+            self.assertEqual(self.log, [("down", "a"), ("up", "a"), ("wait", None)])
+            gui_overlay.end_task(session_id="b", restore_focus=False)
+        with mock.patch.object(mcp_server.win_office, "execute", return_value={"ok": True}) as write:
+            gui_overlay.start_task(session_id="b", lease_wait_ms=0)
+            busy = self.script("gui.press('tab')")
+            self.assertTrue(busy["retryable"])
+            result = self.script("gui.office.excel_write([[1]], sheet='Data')\ngui.press('tab')")
+            write.assert_called_once()
+            self.assertFalse(result["retryable"], result)
+            self.assertTrue(result["do_not_retry"])
+            self.assertEqual(self.mgr._lease_holder, "b")
+            gui_overlay.end_task(session_id="b", restore_focus=False)
+
+    def test_sleep_references_use_the_current_scope_and_deadline(self):
+        self.assertTrue(self.script("s = time.sleep\ng = gui.sleep")["ok"])
+        for call in ("time.sleep", "gui.sleep", "s", "g"):
+            held = []
+            with mock.patch.object(gui_overlay, "interruptible_sleep",
+                                   side_effect=lambda *a, **k: (held.append(self.mgr._lease_holder), time.sleep(.01))):
+                result = self.script(f"gui.press('tab')\n{call}(.16)\ngui.press('enter')")
+            self.assertTrue(result["ok"], result)
+            self.assertTrue(held and all(x is None for x in held), held[:5])
+            self.assertEqual(result["execution"]["foreground_segments"], 2)
+
+    def test_script_explicit_reservation_and_watchdogs_retire_the_generation(self):
+        for suspended in (False, True):
+            mcp_server.gui_control("configure", session_id="a", mode_scope="task", execution_mode="foreground")
+            result = self.script("return 1", keep=True)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(self.mgr._lease_holder, "a")
+            self.assertEqual(result["execution"]["foreground_segments"], 0)
+            owner = self.mgr.tasks.lookup("a")
+            if suspended:
+                gui_overlay.suspend_task(session_id="a")
+                self.mgr._sessions["a"]["last_task_touch_mono"] -= 3600
+                self.mgr._on_orphan_listener_timeout()
+            else:
+                self.mgr._sessions["a"]["session_last_touch"] -= 3600
+                self.mgr._on_idle_restore_fallback()
+            self.assertIsNone(self.mgr.tasks.lookup("a"))
+            self.assertNotEqual(owner, self.mgr.tasks.begin("a"))
+            self.assertEqual(self.mgr.tasks.mode("a", "background"), ("background", "default"))
+
+    def test_single_browser_activation_cannot_preempt_another_task_before_commands(self):
+        self.mgr.lease_wait_ms = 0
+        gui_overlay.start_task(session_id="b")
+        with mock.patch.object(mcp_server, "_extension_command") as extension, \
+                mock.patch.object(mcp_server.cdp_bridge, "activate_tab") as direct:
+            for connected in (False, True):
+                with mock.patch.object(mcp_server.browser_ext_bridge, "is_connected", return_value=connected):
+                    res = mcp_server.gui_browser_cdp("activate_tab", tab_id="42", focus_window=True,
+                                                     session_id="a")
+                self.assertTrue(res["desktop_busy"], res)
+            extension.assert_not_called()
+            direct.assert_not_called()
+        gui_overlay.end_task(session_id="b", restore_focus=False)
+
+    def test_no_unowned_release_or_external_chord_and_shell_cleanup_is_scoped(self):
+        for k in ("ctrl", "shift", "alt"):
+            up = mcp_server.gui_press(k, action="up", session_id="a")
+            self.assertEqual(up["error_code"], "NO_HELD_KEY")
+        self.send.assert_not_called()
+        self.assertTrue(mcp_server.gui_press("ctrl+s", session_id="a")["ok"])
+        self.assertEqual(len(self.log), 4)
+        self.send.side_effect = [1, 1, 1, OSError("miss"), OSError("miss"), 1]
+        with mock.patch.object(mcp_server.win_system.time, "sleep"):
+            r = self.batch([{"action": "open_surface", "surface": "action-center"}])
+        self.assertTrue(r.get("do_not_retry"), r)
+        self.assertFalse(win32_input.has_held_inputs("default"))
+        self.send.side_effect = self.emit
+        self.assertTrue(gui_overlay.end_task(session_id="a", restore_focus=False)["ok"])
+        self.assertFalse(win32_input.has_held_inputs("a"))
+
+    def test_presentation_exception_does_not_leave_an_operation_or_lease(self):
+        mcp_server.gui_control("configure", mode_scope="task", execution_mode="foreground", session_id="a")
+        with mock.patch.object(gui_overlay, "presentation_visible", side_effect=OSError):
+            for res in (mcp_server.gui_press("tab", session_id="a"), self.batch([{"action": "press", "key": "tab"}])):
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["execution"]["presentation"], "unconfirmed")
+        self.assertIsNone(self.mgr._lease_holder)
+        self.assertEqual(self.mgr._lease_active_ops, 0)
+        self.assertEqual(self.log, [("down", "a"), ("up", "a")] * 2)
+
+    def test_script_owner_reuse_delayed_cleanup_and_fresh_state(self):
+        mgr = self.mgr
+        self.assertTrue(self.script("item = 3")["ok"])
+        owner = mgr.tasks.lookup("a")
+        self.assertEqual(self.script("return item")["result"], 3)
+        self.assertTrue(mcp_server.gui_control("end_task", session_id="a", restore_focus=False)["ok"])
+        self.assertNotIn("a", gui_script._SESSIONS)
+        self.assertTrue(self.script("item = 7")["ok"])
+        self.assertNotEqual(mgr.tasks.lookup("a"), owner)
+        gui_script.release_namespace(owner)
+        self.assertEqual(self.script("return item")["result"], 7)
+        self.assertFalse(gui_script._SESSION_USERS)
+
+    def test_running_namespace_and_lock_survive_lru_pruning(self):
+        book = self.mgr.tasks
+        with mock.patch.object(gui_script, "MAX_SESSIONS", 1), book.call("a") as a:
+            with gui_script.use_namespace(book, a):
+                gui_script.reset_session("a")
+                lock = gui_script._get_session_run_lock("a")
+                gui_script.reset_session("b")
+                gui_script._prune_stale_sessions_locked(time.monotonic() + 5000)
+                self.assertIn("a", gui_script._SESSIONS)
+                self.assertNotIn("b", gui_script._SESSIONS)
+                self.assertIs(gui_script._get_session_run_lock("a"), lock)
+                book.end(a)
+                book.collect()
+                self.assertIn("a", gui_script._SESSIONS)
+        self.assertNotIn("a", gui_script._SESSIONS)
+        self.assertNotIn("a", gui_script._SESSION_RUN_LOCKS)
+
+    def test_unknown_current_or_reused_origin_cannot_receive_focus(self):
+        m = self.mgr
+        self.patch(m, "_foreground_identity", return_value=(11, 100, 200))
+        self.patch(m, "_validate_origin_profile", return_value=("valid", 7))
+        started = self.patch(desktop_scope, "get_process_create_time", return_value=400)
+        profile = {"hwnd": 7, "pid": 20, "proc_create_time": 400}
+        for expected, current in [(None, 400), ((12, 100, 200), 400), ((11, 100, 200), 401),
+                                  ((11, 100, 200), 0)]:
+            rec = {"last_activated": expected}
+            started.return_value = current
+            with m._lock:
+                m._guard_return_locked(rec, profile, None)
+            self.assertFalse(m._dispatch_focus_restore(7, sync=True, profiles=(profile,)))
+        m._focus_restore_callback.assert_not_called()
+
+    def test_reservation_cannot_race_focus_handback(self):
+        m = self.mgr
+        self.patch(m, "_foreground_identity", return_value=(11, 100, 200))
+        self.patch(m, "_validate_origin_profile", return_value=("valid", 7))
+        self.patch(desktop_scope, "get_process_create_time", return_value=400)
+        profile = {"hwnd": 7, "pid": 20, "proc_create_time": 400}
+        rec = {"last_activated": (11, 100, 200)}
+        with m._lock:
+            m._guard_return_locked(rec, profile, None)
+
+        def restore(_hwnd):
+            with self.assertRaises(gui_overlay.DesktopBusyError):
+                m.start_task(session_id="b", lease_wait_ms=0)
+            return True
+
+        m._focus_restore_callback.side_effect = restore
+        self.assertTrue(m._dispatch_focus_restore(7, sync=True, profiles=(profile,)))
+        self.assertTrue(m.start_task(session_id="b", lease_wait_ms=0)["ok"])
+        self.assertFalse(m._dispatch_focus_restore(7, sync=True, profiles=(profile,)))
+        m.end_task(session_id="b", restore_focus=False)
+
+    def test_retired_lease_cannot_resurrect_during_same_name_acquisition(self):
+        m = self.mgr
+        for script in (False, True):
+            m.start_task(session_id="a", execution_mode="foreground")
+            original = m.tasks.lookup("a")
+            m._lease_last_touch_mono -= 400
+            m._sessions["a"]["session_last_touch"] -= 400
+            r = self.script("return 1", keep=True) if script else self.batch(
+                [{"action": "wait", "ms": 1}], keep_session=True)
+            self.assertEqual(r.get("error_code"), "TASK_ENDED", r)
+            self.assertTrue(r["do_not_retry"])
+            self.assertIsNone(m._lease_holder)
+            self.assertEqual((m._active_ops, m._lease_active_ops, m._active_mutating_ops), (0, 0, 0))
+            self.assertTrue(m.start_task(session_id="a", lease_wait_ms=0)["ok"])
+            self.assertNotEqual(original, m.tasks.lookup("a"))
+            m.end_task(session_id="a", restore_focus=False)
+
+    def test_modifier_cannot_escape_to_changed_window_within_or_between_requests(self):
+        current = [(101, 21, 41)]
+        with mock.patch.object(gui_overlay, "foreground_identity", side_effect=lambda: current[0]):
+            for explicit in (True, False):
+                self.log.clear()
+                current[0] = (101, 21, 41)
+                if explicit:
+                    gui_overlay.start_task(session_id="a")
+                down = mcp_server.gui_press("ctrl", action="down", session_id="a")
+                self.assertTrue(down["ok"], down)
+                current[0] = (302, 42, 82)
+                stop = mcp_server.gui_press("s", session_id="a")
+                self.assertEqual(stop.get("error_code"), "TARGET_CHANGED", stop)
+                self.assertTrue(stop["do_not_retry"])
+                self.assertTrue(mcp_server.gui_press("ctrl", action="up", session_id="a")["ok"])
+                self.assertEqual(self.log, [("down", "a"), ("up", "a")])
+                gui_overlay.end_task(session_id="a", restore_focus=False)
+            current[0] = (101, 21, 41)
+            self.log.clear()
+
+            def change(**kw):
+                current[0] = (101, 21, 42)
+                return self.wait(**kw)
+
+            with mock.patch.object(mcp_server, "_gui_wait_impl", side_effect=change):
+                stop = self.batch([{"action": "key_down", "key": "ctrl"}, {"action": "wait", "ms": 200},
+                                   {"action": "press", "key": "s"}])
+            self.assertEqual(stop.get("error_code"), "TARGET_CHANGED", stop)
+            self.assertEqual(self.log, [("down", "a"), ("wait", "a"), ("up", "a")])
+            self.assertFalse(win32_input.has_held_keys())
+
+    def test_anonymous_global_preview_cannot_publish_another_task(self):
+        a = self.mgr.start_task(session_id="a", task="ExampleSensitiveLabel", execution_mode="foreground")
+        self.assertTrue(a["task_generation"])
+        c = mcp_server._REQUEST_CLIENT.set("")
+        h = mcp_server._REQUEST_SESSION_ID.set("wgq-" + "1" * 32)
+        try:
+            with mock.patch.object(gui_overlay, "preview_hud", return_value=a):
+                preview = mcp_server.gui_control("test_hud")
+            self.assertNotIn("ExampleSensitiveLabel", json.dumps(preview))
+            self.assertNotIn(str(a["task_generation"]), json.dumps(preview))
+        finally:
+            mcp_server._REQUEST_SESSION_ID.reset(h)
+            mcp_server._REQUEST_CLIENT.reset(c)
+            self.mgr.end_task(session_id="a", restore_focus=False)
+
+    def test_expired_caller_cannot_change_or_remove_new_same_label_session(self):
+        import contextvars
+        m = self.mgr
+
+        def replace():
+            self.assertTrue(m.end_task(session_id="a", restore_focus=False)["ok"])
+            self.assertTrue(m.start_task(session_id="a", task="fresh")["ok"])
+            return m.tasks.lookup("a")
+
+        with m.tasks.call("a") as old:
+            m.start_task(session_id="a", task="stale")
+            fresh = contextvars.Context().run(replace)
+            self.assertNotEqual(fresh, old)
+            rec = m._sessions["a"]
+            before = rec["session_last_touch"]
+            m.suppress_origin_focus_restore(session_id="a")
+            self.assertFalse(rec["suppress_restore"])
+            self.assertFalse(m.restore_origin_focus_now(session_id="a"))
+            m.heartbeat(session_id="a")
+            self.assertEqual(before, rec["session_last_touch"])
+            self.assertEqual(m._lease_holder, "a")
+            self.assertEqual(m._sessions["a"]["task_label"], "fresh")
+            self.assertEqual(m.tasks.lookup("a"), fresh)
+        m.end_task(session_id="a", restore_focus=False)
+
+    def test_coordinate_activation_changes_the_next_input_recipient(self):
+        current = [101]
+        clicked = []
+        self.patch(gui_overlay, "foreground_identity", side_effect=lambda: (current[0], 21, 41))
+        self.patch(desktop_scope, "foreground_window", side_effect=lambda: current[0])
+        self.patch(desktop_scope, "point_identity", return_value=(203, 21, 202, 21))
+        self.patch(win32_input, "get_cursor_pos", return_value=(314, 218))
+        self.patch(gui_overlay, "is_smooth_cursor", return_value=False)
+        self.patch(gui_overlay, "show_click_ripple", return_value=None)
+        self.patch(gui_overlay, "interruptible_sleep", return_value=None)
+        self.patch(win32_input, "mouse_move", return_value={"ok": True})
+        self.patch(self.mgr, "register_task_window", return_value=None)
+
+        self.patch(desktop_scope, "current_thread_id", return_value=17)
+        self.patch(desktop_scope, "window_thread", return_value=17)
+        self.patch(desktop_scope, "is_iconic", return_value=False)
+        self.patch(desktop_scope, "attach_thread_input", side_effect=AssertionError("no real attach"))
+        self.patch(desktop_scope, "bring_window_to_top", side_effect=lambda hwnd: current.__setitem__(0, hwnd))
+        self.patch(desktop_scope, "set_foreground_window", side_effect=lambda hwnd: current.__setitem__(0, hwnd))
+
+        def activate(*a, **kw):
+            active = desktop_scope._activate_hwnd(202, 202, win32_input.check_activation)
+            return {"activated": active, "reason": "activated" if active else "focus_failed", "window_id": "w-202"}
+
+        def click(*a, **kw):
+            kw["check_edge"]()
+            self.assertTrue(kw["verify_positioned"]())
+            clicked.append(current[0])
+            return {"ok": True}
+
+        def switch(**kw):
+            current[0] = 101
+            return self.wait(**kw)
+
+        self.patch(desktop_scope, "activate_window_under_point", side_effect=activate)
+        self.patch(win32_input, "mouse_click", side_effect=click)
+        self.patch(mcp_server, "_gui_wait_impl", side_effect=switch)
+        result = self.batch([{"action": "mouse_click", "x": 314, "y": 218},
+                             {"action": "wait", "ms": 250}, {"action": "press", "key": "enter"}])
+        self.assertEqual(clicked, [202])
+        self.assertEqual(result.get("error_code"), "TARGET_CHANGED", result)
+        self.assertEqual(self.log, [("wait", None)])
+
+    def test_visible_office_cannot_interrupt_other_task_but_file_read_can(self):
+        gui_overlay.start_task(session_id="peer")
+        execute = self.patch(mcp_server.win_office, "execute", return_value={"ok": True})
+        self.assertTrue(mcp_server.gui_office("excel_read", session_id="a")["ok"])
+        self.assertTrue(mcp_server.gui_office("excel_read", visible=True, session_id="a")["desktop_busy"])
+        execute.assert_called_once()
+        gui_overlay.end_task(session_id="peer", restore_focus=False)
+
+    def test_short_wait_and_held_batch_unicode_cannot_follow_a_different_foreground(self):
+        current = [(101, 21, 41)]
+
+        def change(**kw):
+            current[0] = (301, 27, 81)
+            return self.wait(**kw)
+
+        inject = self.patch(mcp_server, "_gui_smart_input_impl", return_value={"ok": True})
+        self.patch(gui_overlay, "foreground_identity", side_effect=lambda: current[0])
+        self.patch(mcp_server, "_gui_wait_impl", side_effect=change)
+        for action, ms in (("press", 40), ("key_down", 240)):
+            self.log.clear()
+            current[0] = (101, 21, 41)
+            result = self.batch([{"action": action, "key": "ctrl" if action == "key_down" else "tab"},
+                                 {"action": "wait", "ms": ms},
+                                 {"action": "type_unicode", "text": "private", "on_error": "ignore"},
+                                 {"action": "press", "key": "enter"}], stop_on_error=False)
+            self.assertEqual(result.get("error_code"), "TARGET_CHANGED", result)
+            self.assertTrue(result["do_not_retry"])
+            self.assertEqual(self.log.count(("down", "a")), 1)
+            self.assertFalse(win32_input.has_held_inputs("a"))
+            inject.assert_not_called()
+            gui_overlay.end_task(session_id="a", restore_focus=False)
+
+    def test_idle_watchdog_drains_resources_without_a_later_request(self):
+        import threading
+        m = self.mgr
+        self.assertTrue(self.script("item = 2", keep=True)["ok"])
+        owner = m.tasks.lookup("a")
+        finished = threading.Event()
+        with m.tasks.borrow(("fixture", owner), owner) as retain:
+            retain(finished.set)
+        m._sessions["a"]["session_last_touch"] -= 3600
+        m._on_idle_restore_fallback()
+        self.assertTrue(finished.wait(2))
+        self.assertNotIn("a", gui_script._SESSIONS)
+        self.assertIsNone(m.tasks.lookup("a"))
+
+    def test_changed_window_still_allows_only_the_matching_cleanup_release(self):
+        current = [(101, 21, 41)]
+        with mock.patch.object(gui_overlay, "foreground_identity", side_effect=lambda: current[0]):
+            for script in (False, True):
+                current[0] = (101, 21, 41)
+                self.log.clear()
+                self.assertTrue(mcp_server.gui_press("shift", action="down", session_id="a")["ok"])
+                current[0] = (301, 25, 92)
+                r = (self.script("gui.press('shift', action='up')") if script else
+                     self.batch([{"action": "key_up", "key": "shift"}]))
+                self.assertTrue(r["ok"], r)
+                self.assertEqual(self.log, [("down", "a"), ("up", "a")])
+                self.assertFalse(win32_input.has_held_keys())
+                gui_overlay.end_task(session_id="a", restore_focus=False)
+
+    def test_held_modifier_blocks_explicit_retarget_on_all_entrypoints(self):
+        inject = self.patch(mcp_server, "_gui_smart_input_impl", return_value={"ok": True})
+        activate = self.patch(mcp_server, "_activate_target", return_value=True)
+        self.patch(mcp_server, "_best_effort_release_browser_wake")
+        for kind in ("input", "smart_input", "type_unicode", "single", "script", "focus"):
+            with self.subTest(kind=kind):
+                self.log.clear()
+                self.assertTrue(mcp_server.gui_press("ctrl", action="down", session_id="a")["ok"])
+                try:
+                    if kind == "focus":
+                        with self.assertRaises(gui_overlay.TargetChangedError), \
+                                mock.patch.object(mcp_server, "_resolve_session_id", return_value="a"):
+                            mcp_server._ensure_foreground("w-202")
+                        activate.assert_not_called()
+                        continue
+                    if kind == "single":
+                        result = mcp_server.gui_smart_input(text="sample", window_id="w-202", session_id="a")
+                    elif kind == "script":
+                        result = self.script("gui.input('sample', window_id='w-202')")
+                    else:
+                        result = self.batch([{"action": kind, "text": "sample", "window_id": "w-202"}])
+                    self.assertEqual(result.get("error_code"), "TARGET_CHANGED", result)
+                    self.assertTrue(result["do_not_retry"])
+                    inject.assert_not_called()
+                finally:
+                    gui_overlay.end_task(session_id="a", restore_focus=False)
+                self.assertEqual(self.log, [("down", "a"), ("up", "a")])
+
+    def test_prior_key_is_cleaned_after_stopped_handoff(self):
+        current = [(101, 21, 41)]
+        self.patch(gui_overlay, "foreground_identity", side_effect=lambda: current[0])
+        self.patch(mcp_server, "_best_effort_release_browser_wake")
+        for script in (False, True):
+            for end in (True, False):
+                with self.subTest(script=script, end=end):
+                    self.log.clear()
+                    current[0] = (101, 21, 41)
+                    self.assertTrue(mcp_server.gui_press("ctrl", action="down", session_id="a")["ok"])
+                    current[0] = (301, 25, 92)
+                    try:
+                        if script:
+                            out = mcp_server.gui_script("gui.press('s')", "test", "a", end_task=end,
+                                                        options={"restore_focus": False, "suspend_task": not end})
+                            result = json.loads(out[0].text)
+                        else:
+                            result = self.batch([{"action": "press", "key": "s"}],
+                                                end_task=end, suspend_task=not end)
+                        self.assertEqual(result.get("error_code"), "TARGET_CHANGED", result)
+                        self.assertTrue(result.get("session_ended" if end else "task_suspended"), result)
+                        self.assertEqual(self.log, [("down", "a"), ("up", "a")])
+                        self.assertFalse(win32_input.has_held_inputs("a"))
+                        self.assertIsNone(self.mgr._lease_holder)
+                    finally:
+                        gui_overlay.end_task(session_id="a", restore_focus=False)
+
+    def test_saved_direct_methods_use_current_budget_and_do_not_leak_a_lease(self):
+        hover = self.patch(mcp_server, "_hover_reveal", return_value=({"ok": True}, None))
+        shot = self.patch(mcp_server, "_script_screenshot_raw", return_value=({"ok": True}, None))
+        annotate = self.patch(mcp_server, "_script_annotate_raw", return_value=({"ok": True}, None))
+        self.assertTrue(self.script("h, s, a = gui.hover_reveal, gui.screenshot, gui.annotate\n"
+                                    "t, u = gui.set_task, gui.status")["ok"])
+        result = self.script("t('demo')\nu('working')\nh(anchor_xy=[100,200],screen=True)\ns()\na()")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["action_count"], 5)
+        self.assertEqual(result["execution"]["foreground_segments"], 1)
+        self.assertIsNone(self.mgr._lease_holder)
+        for f in (hover, shot, annotate):
+            f.assert_called_once()
+        self.patch(mcp_server, "gui_press", return_value={"ok": False, "error_code": "TARGET_CHANGED",
+                                                         "do_not_retry": True})
+        result = self.script("try:\n    gui.press('s')\nfinally:\n    h(anchor_xy=[100,200],screen=True)")
+        self.assertEqual(result.get("error_code"), "TARGET_CHANGED", result)
+        hover.assert_called_once()
+        self.assertIsNone(self.mgr._lease_holder)
+
+    def test_explicit_session_remains_valid_during_admitted_background_script(self):
+        m = self.mgr
+        m.start_task(session_id="a")
+        owner = m.tasks.lookup("a")
+        def long_read(**kwargs):
+            m._sessions["a"]["session_last_touch"] -= 400
+            m._lease_last_touch_mono -= 400
+            m.status(session_id="other")
+            m._on_idle_restore_fallback()
+            self.assertEqual(m._lease_holder, "a")
+            self.assertEqual(m.tasks.lookup("a"), owner)
+            return {"ok": True}
+        self.patch(mcp_server, "gui_list_windows", side_effect=long_read)
+        result = self.script("x = gui.list_windows()\nreturn 3")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["result"], 3)
+        self.assertEqual(m._lease_holder, "a")
+        self.assertEqual(m.tasks.lookup("a"), owner)
+        self.assertFalse(m._reservations)
+        m._sessions["a"]["session_last_touch"] -= 400
+        m._lease_last_touch_mono -= 400
+        m.status(session_id="other")
+        self.assertIsNone(m.tasks.lookup("a"))
+        self.assertIsNone(m._lease_holder)
+
+    def test_lease_delay_does_not_dispatch_after_script_deadline(self):
+        m = self.mgr
+        original = m._acquire_lease_locked
+        seen = []
+        close = self.patch(desktop_scope, "close_window", return_value=True)
+        self.patch(mcp_server, "_window", return_value={"id": "w-101"})
+        self.patch(desktop_scope, "set_window_topmost", return_value={"ok": True})
+        def acquire(*args, **kw):
+            if not m._lease_holder:
+                seen.append(kw["wait_ms"])
+                if len(seen) == 2:
+                    gui_script._ACTIVE_CALL.facade._deadline = -1
+            return original(*args, **kw)
+        self.patch(m, "_acquire_lease_locked", side_effect=acquire)
+        out = mcp_server.gui_script("gui.window_action('set_topmost', 'w-101')\n"
+                                    "gui.sleep(.16)\ngui.close('w-101')", "test", "a",
+                                    timeout_s=2, options={"restore_focus": False, "lease_wait_ms": 6000})
+        result = json.loads(out[0].text)
+        self.assertEqual(result.get("error_code"), "SCRIPT_TIMEOUT", result)
+        self.assertTrue(result.get("do_not_retry"), result)
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(0 <= seen[1] < seen[0] <= 2000, seen)
+        close.assert_not_called()
+        self.assertIsNone(m._lease_holder)
+        self.assertEqual((m._active_ops, m._lease_active_ops, m._active_mutating_ops), (0, 0, 0))
+
+    def test_screen_point_must_belong_to_held_key_target_before_activation_or_move(self):
+        hit = self.patch(desktop_scope, "point_identity", return_value=(204, 31, 202, 31))
+        focus = self.patch(desktop_scope, "activate_window_under_point")
+        move = self.patch(win32_input, "mouse_move")
+        send = self.patch(win32_input, "mouse_click")
+        self.assertTrue(mcp_server.gui_press("ctrl", action="down", session_id="a")["ok"])
+        try:
+            for active in (False, True):
+                for how in ("click", "down", "move"):
+                    r = mcp_server.gui_mouse_click(5, 8, action=how, ensure_active=active, session_id="a")
+                    self.assertEqual(r.get("error_code"), "TARGET_CHANGED", r)
+                self.assertTrue(win32_input.has_held_inputs("a"))
+            self.assertGreaterEqual(hit.call_count, 6)
+            focus.assert_not_called()
+            move.assert_not_called()
+            send.assert_not_called()
+        finally:
+            gui_overlay.end_task(session_id="a", restore_focus=False)
+
+    def test_document_read_and_confirmed_office_notice_do_not_claim_desktop(self):
+        self.patch(mcp_server, "gui_extract_text", return_value={"ok": True, "full_document": True})
+        mcp_server.gui_control("configure", session_id="a", mode_scope="task", execution_mode="foreground")
+        self.patch(mcp_server.win_office, "execute", return_value={"ok": True, "rows": 1})
+        self.patch(gui_overlay, "notify_background_action", return_value={"shown": True})
+        self.patch(gui_overlay, "toast_visible", return_value=True)
+        result = self.script("gui.extract_text('w-101', scroll_pages=3)\n"
+                             "gui.office.excel_write(sheet='Data', range='A1', values=[[123]])")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["execution"]["foreground_segments"], 0)
+        self.assertEqual(result["execution"]["presentation"], "visible")
+        self.assertEqual(result["execution"]["notifications"], {"visible": 1})
+        self.assertIsNone(self.mgr._lease_holder)
+
+    def test_smart_point_guard_blocks_foreign_click_and_checks_the_resulting_focus(self):
+        current = [(101, 21, 41)]
+        dest = [(202, 31, 91)]
+        self.patch(gui_overlay, "foreground_identity", side_effect=lambda: current[0])
+        self.patch(gui_overlay, "is_smooth_cursor", return_value=False)
+        self.patch(gui_overlay, "show_click_ripple")
+        self.patch(gui_overlay, "interruptible_sleep")
+        self.patch(desktop_scope, "point_identity", return_value=(204, 31, 202, 31))
+        self.patch(desktop_scope, "get_process_create_time", return_value=91)
+        self.patch(win32_input, "get_cursor_pos", return_value=(30, 50))
+        self.patch(gui_assist, "_input_focus", return_value=(204, 31))
+        self.patch(gui_assist, "run_agent_desktop", side_effect=AssertionError("no driver"))
+        paste = self.patch(gui_assist, "paste_text", side_effect=AssertionError("no clipboard"))
+        move = self.patch(win32_input, "mouse_move", return_value={"ok": True})
+        typed = self.patch(win32_input, "type_unicode", return_value={"ok": True})
+        def send(*args, **kw):
+            self.assertTrue(kw["verify_positioned"]())
+            kw["check_edge"]()
+            current[0] = dest[0]
+            return {"ok": True}
+        clicked = self.patch(win32_input, "mouse_click", side_effect=send)
+        for mode in ("paste", "unicode_type"):
+            for held in (True, False):
+                with self.subTest(mode=mode, held=held):
+                    current[0] = (101, 21, 41)
+                    dest[0] = (303, 37, 94)
+                    move.reset_mock()
+                    clicked.reset_mock()
+                    if held:
+                        self.assertTrue(mcp_server.gui_press("ctrl", action="down", session_id="a")["ok"])
+                    result = mcp_server.gui_smart_input("sample", x=30, y=50, mode=mode, session_id="a")
+                    self.assertEqual(result.get("error_code"), "TARGET_CHANGED", result)
+                    self.assertTrue(result["do_not_retry"])
+                    self.assertEqual(clicked.call_count, int(not held))
+                    self.assertEqual(move.call_count, int(not held))
+                    gui_overlay.end_task(session_id="a", restore_focus=False)
+        typed.assert_not_called()
+        paste.assert_not_called()
+        current[0] = (101, 21, 41)
+        dest[0] = (202, 31, 91)
+        result = self.batch([{"action": "type_unicode", "text": "sample", "x": 30, "y": 50},
+                             {"action": "press", "key": "tab"}])
+        self.assertTrue(result["ok"], result)
+        typed.assert_called_once()
+        self.assertFalse(win32_input.has_held_inputs("a"))
+
+    def test_empty_script_explicit_handoff_does_release_earlier_inputs(self):
+        self.patch(mcp_server, "_best_effort_release_browser_wake")
+        for end in (True, False):
+            for action in ("inspect_vars", "reset"):
+                self.assertTrue(mcp_server.gui_press("ctrl", action="down", session_id="a")["ok"])
+                result = json.loads(mcp_server.gui_script("", "test", "a", end_task=end,
+                                    options={action: True, "restore_focus": False, "suspend_task": not end})[0].text)
+                self.assertTrue(result.get("ok"), result)
+                self.assertTrue(result.get("session_ended" if end else "task_suspended"), result)
+                self.assertFalse(win32_input.has_held_inputs("a"))
+                self.assertIsNone(self.mgr._lease_holder)
+                gui_overlay.end_task(session_id="a", restore_focus=False)
+
+    def test_saved_picker_uses_latest_wait_or_explicit_failure(self):
+        responses = [{"ok": True, "window_id": "w-101"}, {"ok": True, "window_id": "w-202"}, {"ok": False}]
+        self.patch(mcp_server, "gui_wait", side_effect=responses)
+        fill = self.patch(mcp_server, "_handle_file_dialog_impl", return_value={"ok": True})
+        self.assertTrue(self.script("gui.wait(dialog_appear=True)\npick = gui.handle_file_dialog")["ok"])
+        result = self.script("gui.wait(dialog_appear=True)\npick('a')")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(fill.call_args.kwargs["window_id"], "w-202")
+        result = self.script("gui.wait(dialog_appear=True)\npick('b')")
+        self.assertFalse(result["ok"], result)
+        fill.assert_called_once()
+
+    def test_queue_consumes_same_deadline_and_cannot_dispatch_after_timeout(self):
+        import threading
+        lock = gui_script._get_session_run_lock("a")
+        held = threading.Event()
+        done = threading.Event()
+        def hold():
+            with lock:
+                held.set()
+                done.wait(2)
+        thread = threading.Thread(target=hold)
+        thread.start()
+        try:
+            self.assertTrue(held.wait(1))
+            out = mcp_server.gui_script("gui.press('s')", "test", "a", timeout_s=.05, options={"restore_focus": False})
+            result = json.loads(out[0].text)
+            self.assertEqual(result.get("error_code"), "SCRIPT_TIMEOUT", result)
+            self.assertEqual(result.get("action_count"), 0)
+            self.assertGreaterEqual(result["elapsed_ms"], 45)
+            self.assertLess(result["elapsed_ms"], 1500)
+            self.assertFalse(self.log)
+        finally:
+            done.set()
+            thread.join(3)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(self.script("return 1")["ok"])
+
+    def test_picker_may_not_start_or_repeat_an_expired_confirmation(self):
+        expire = ["before"]
+        def windows(**kw):
+            if expire[0] == "before":
+                gui_script._ACTIVE_CALL.facade._deadline = -1
+            return [{"hwnd": 101, "id": "w-101", "class_name": "#32770", "pid": 21, "owner_hwnd": 0}]
+        def write(*args, **kw):
+            self.assertTrue(kw["check_unique"]())
+            gui_script._ACTIVE_CALL.facade._deadline = -1
+            kw["check_cancelled"]()
+            return {"ok": True}
+        self.patch(desktop_scope, "visible_top_windows", side_effect=windows)
+        self.patch(desktop_scope, "file_dialog_controls", return_value=(40, 41))
+        self.patch(mcp_server, "_normalize_existing_file_paths", return_value=(["mock.txt"], None))
+        sent = self.patch(desktop_scope, "fill_file_dialog_win32", side_effect=write)
+        code = "try:\n    gui.handle_file_dialog('mock.txt', window_id='w-101')\nfinally:\n    gui.press('s')"
+        result = self.script(code)
+        self.assertEqual(result.get("error_code"), "SCRIPT_TIMEOUT", result)
+        sent.assert_not_called()
+        expire[0] = "during"
+        result = self.script(code)
+        self.assertEqual(result.get("error_code"), "ACTION_UNCERTAIN", result)
+        self.assertTrue(result.get("do_not_retry"), result)
+        sent.assert_called_once()
+        self.assertFalse(self.log)
+        self.assertIsNone(self.mgr._lease_holder)
+
+    def test_lost_target_cannot_be_caught_by_script_or_hidden_in_cleanup(self):
+        for method, code in (("_hover_reveal", "gui.hover_reveal(anchor_xy=[20,30],screen=True)"),
+                             ("_script_screenshot_raw", "gui.screenshot()"),
+                             ("_script_annotate_raw", "gui.annotate('w-101')")):
+            with mock.patch.object(mcp_server, method, side_effect=gui_overlay.TargetChangedError()):
+                result = self.script(f"try:\n    {code}\nexcept Exception:\n    pass\nfinally:\n    gui.press('s')")
+                self.assertEqual(result.get("error_code"), "TARGET_CHANGED", result)
+                self.assertTrue(result.get("do_not_retry"), result)
+                self.assertFalse(self.log)
+                self.assertIsNone(self.mgr._lease_holder)
+
+    def test_stale_generation_cannot_pause_all_clients(self):
+        stop = self.patch(gui_overlay, "trigger_cancel")
+        result = mcp_server.gui_control("pause", session_id="a", task_generation=1)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result.get("do_not_retry"))
+        stop.assert_not_called()
+
+    def test_held_input_blocks_hover_by_foreign_point_and_foreign_ref(self):
+        self.patch(desktop_scope, "point_identity", return_value=(302, 32, 301, 32))
+        self.patch(mcp_server, "_require_ref", return_value={"window_id": "w-301", "pid": 32})
+        driver = self.patch(mcp_server, "_driver")
+        move = self.patch(win32_input, "mouse_glide_to")
+        self.assertTrue(mcp_server.gui_press("ctrl", action="down", session_id="a")["ok"])
+        try:
+            for params in (dict(x=40, y=20), dict(ref="@u22")):
+                result = mcp_server.gui_interact("hover", session_id="a", **params)
+                self.assertEqual(result.get("error_code"), "TARGET_CHANGED", result)
+                self.assertTrue(result.get("do_not_retry"))
+            driver.assert_not_called()
+            move.assert_not_called()
+        finally:
+            gui_overlay.end_task(session_id="a", restore_focus=False)
+
+    def test_user_switch_away_and_back_invalidates_later_focus_restore(self):
+        m = self.mgr
+        self.patch(m, "_foreground_identity", return_value=(202, 22, 52))
+        self.patch(m, "_validate_origin_profile", return_value=("valid", 101))
+        self.patch(desktop_scope, "get_process_create_time", return_value=42)
+        self.patch(win32_input, "ms_since_last_real_user_input", return_value=None)
+        self.assertTrue(m.start_task(session_id="a")["ok"])
+        profile = {"hwnd": 101, "pid": 21, "proc_create_time": 42}
+        m.note_foreground("a", 202)
+        m.on_gap_foreground_event(303, _force_real_input=True)
+        m.on_gap_foreground_event(202, _force_real_input=True)
+        m.note_foreground("a", 202)
+        with m._lock:
+            m._guard_return_locked(m._sessions["a"], profile, None)
+        m.end_task(session_id="a", restore_focus=False)
+        self.assertFalse(m._dispatch_focus_restore(101, sync=True, profiles=(profile,)))
+        m._focus_restore_callback.assert_not_called()
+        with mock.patch.object(win32_input, "ms_since_last_real_user_input", return_value=900):
+            self.assertEqual(m._select_return_target(profile, None, anti_collision_since_tick=200)[0], 0)
+
+    def test_trailing_frame_is_captured_before_handback(self):
+        events = []
+        current = [(101, 21, 41)]
+        def receive(**kw):
+            current[0] = (202, 32, 62)
+            mcp_server._note_recipient(202)
+            return {"ok": True}
+        def shot(**kw):
+            events.append(("camera", current[0][0], kw["window_id"]))
+            return {"ok": True}, None
+        def handback(sid, restore):
+            events.append(("return", current[0][0]))
+            current[0] = (101, 21, 41)
+            return gui_overlay.yield_temporary(sid, False)
+        self.patch(gui_overlay, "foreground_identity", side_effect=lambda: current[0])
+        self.patch(mcp_server, "_gui_smart_input_impl", side_effect=receive)
+        self.patch(mcp_server, "_capture_screenshot_bytes", side_effect=shot)
+        self.patch(mcp_server, "_return_desktop", side_effect=handback)
+        for scope in ("auto", "window", "screen"):
+            events.clear()
+            out = self.batch([{"action": "type_unicode", "x": 3, "y": 4, "text": "sample"}],
+                             screenshot_after=True, screenshot_scope=scope)
+            self.assertTrue(out["ok"] and out["screenshot_after"]["ok"], out)
+            self.assertEqual(events, [("camera", 202, None if scope == "screen" else "w-202"), ("return", 202)])
+            self.assertIsNone(self.mgr._lease_holder)
+            gui_overlay.end_task(session_id="a", restore_focus=False)
+
+    def test_finally_return_cannot_hide_a_trace_or_action_limit(self):
+        code = ("try:\n    gui.press('s')\n    for x in range(1000):\n        for i in range(1000):\n            y = x + i\n"
+                "finally:\n    return 'success'")
+        for script, error in ((code, "SCRIPT_TIMEOUT"),
+                              (code.replace("for x in range(1000):\n        for i in range(1000):\n            y = x + i", "gui.press('b')"),
+                               "SCRIPT_ACTION_LIMIT")):
+            self.log.clear()
+            out = mcp_server.gui_script(script, "test", "a", timeout_s=.1,
+                                        options={"restore_focus": False, "max_actions": 1})
+            result = json.loads(out[0].text)
+            self.assertFalse(result["ok"], result)
+            self.assertEqual(result.get("error_code"), error, result)
+            self.assertTrue(result.get("do_not_retry"))
+            self.assertIsNone(result.get("result"))
+            self.assertEqual(self.log, [("down", "a"), ("up", "a")])
+
+    def test_no_launch_or_close_after_expiry_during_preflight(self):
+        def slow_probe(*args, **kw):
+            gui_script._ACTIVE_CALL.facade._deadline = -1
+            return True, [], ""
+        launched = self.patch(mcp_server, "_launch_app_process")
+        closed = self.patch(desktop_scope, "close_window")
+        self.patch(mcp_server, "_list_live_windows", side_effect=slow_probe)
+        self.patch(mcp_server, "_window", side_effect=slow_probe)
+        for code in ("gui.launch('example')", "gui.close('w-101')"):
+            result = self.script(code)
+            self.assertEqual(result.get("error_code"), "SCRIPT_TIMEOUT", result)
+            self.assertTrue(result.get("do_not_retry"))
+            self.assertIsNone(self.mgr._lease_holder)
+        launched.assert_not_called()
+        closed.assert_not_called()
+
+    def test_expired_motion_must_not_activate_or_move_the_pointer(self):
+        def late_point(*args, **kw):
+            gui_script._ACTIVE_CALL.facade._deadline = -1
+            return (202, 22, 201, 22)
+        def slow_focus(*args, **kw):
+            gui_script._ACTIVE_CALL.facade._deadline = -1
+            return True
+        self.patch(mcp_server, "_ensure_foreground", side_effect=slow_focus)
+        self.patch(mcp_server, "_window", return_value={"id": "w-101"})
+        self.patch(gui_overlay, "is_smooth_cursor", return_value=False)
+        self.patch(desktop_scope, "point_identity", side_effect=late_point)
+        focus = self.patch(desktop_scope, "activate_window_under_point")
+        move = self.patch(win32_input, "mouse_move")
+        press = self.patch(win32_input, "mouse_click")
+        for code in ("gui.mouse_click(10,20)", "gui.mouse_click(10,20,window_id='w-101',action='move')"):
+            result = self.script(code)
+            self.assertEqual(result.get("error_code"), "SCRIPT_TIMEOUT", result)
+            self.assertTrue(result.get("do_not_retry"))
+            self.assertIsNone(self.mgr._lease_holder)
+        focus.assert_not_called()
+        move.assert_not_called()
+        press.assert_not_called()
+
+    def test_native_motion_inherits_request_check_at_send(self):
+        self.patch(win32_input, "_abs_virtual_coords", return_value=(80, 340))
+        send = self.patch(win32_input, "_send_inputs", return_value=1)
+        def late():
+            raise gui_overlay.TargetChangedError()
+        with win32_input.input_request("a", lambda: None, late):
+            with self.assertRaises(gui_overlay.TargetChangedError):
+                win32_input.mouse_move(10, 20)
+            with self.assertRaises(gui_overlay.TargetChangedError):
+                win32_input._move_pointer_abs(8, 34, before_send=lambda: None)
+        send.assert_not_called()
+
+    def test_mcp_queue_cannot_refresh_timeout_or_adopt_replacement_scope(self):
+        import asyncio
+        book = self.mgr.tasks
+        for kind in ("late", "replacement", "cancelled", "reload"):
+            with self.subTest(kind=kind):
+                original = book.begin("a")
+                async def queued(work):
+                    if kind == "late":
+                        await asyncio.sleep(.08)
+                    elif kind == "replacement":
+                        book.end(original)
+                        book.begin("a")
+                    else:
+                        if kind == "cancelled":
+                            self.mgr._cancel_event.reason = "esc"
+                            self.mgr._cancel_event.set()
+                        self.mgr._cancel_event = gui_overlay._CancelEvent()
+                    return work()
+                params = dict(code="gui.press('s')", task="test", session_id="a", timeout_s=.05,
+                              options={"restore_focus": False})
+                with mock.patch.object(mcp_server.anyio.to_thread, "run_sync", new=queued):
+                    out = asyncio.run(mcp_server.mcp.call_tool("gui_script", params))
+                if isinstance(out, tuple):
+                    out = out[0]
+                result = json.loads(out[0].text)
+                self.assertFalse(result["ok"], result)
+                self.assertTrue(result.get("do_not_retry"), result)
+                if kind == "late":
+                    self.assertEqual(result.get("error_code"), "SCRIPT_TIMEOUT", result)
+                    self.assertGreaterEqual(result["elapsed_ms"], 50)
+                else:
+                    self.assertEqual(result.get("error_code"), {"replacement":"TASK_ENDED",
+                                     "cancelled":"USER_CANCELLED_ESC", "reload":"HELPER_RELOADED"}[kind])
+                self.assertFalse(self.log)
+                gui_overlay.end_task(session_id="a", restore_focus=False)
+
+    def test_late_clipboard_lock_does_not_clear_write_or_restore(self):
+        def late(*a):
+            gui_script._ACTIVE_CALL.facade._deadline = -1
+            return True
+        self.patch(gui_assist.user32, "OpenClipboard", side_effect=late)
+        close = self.patch(gui_assist.user32, "CloseClipboard")
+        clear = self.patch(gui_assist.user32, "EmptyClipboard")
+        put = self.patch(gui_assist, "_replace_open_clipboard")
+        for code in ("gui.clipboard('clear')", "gui.clipboard('set_text',text='sample')"):
+            result = self.script(code)
+            self.assertEqual(result.get("error_code"), "SCRIPT_TIMEOUT", result)
+            self.assertTrue(result.get("do_not_retry"))
+        self.assertEqual(close.call_count, 2)
+        clear.assert_not_called()
+        put.assert_not_called()
+
+    def test_late_uia_check_and_target_change_are_terminal(self):
+        win = {"id": "w-101", "hwnd": 101, "pid": 21}
+        meta = {"pid": 21, "window_id": "w-101", "role": "textfield", "uia_key": "x"}
+        sent = self.patch(mcp_server.uia3_bridge, "call")
+        self.patch(mcp_server.uia3_bridge, "enabled", return_value=True)
+        self.patch(mcp_server, "_window", return_value=win)
+        self.patch(mcp_server, "_require_ref", return_value=meta)
+        def delayed(_):
+            gui_script._ACTIVE_CALL.facade._deadline = -1
+            return 21
+        def click(**kw):
+            return mcp_server._uia3_request("click", win, meta, mutating=True)
+        self.patch(mcp_server, "gui_click", side_effect=click)
+        with mock.patch.object(desktop_scope, "window_pid", side_effect=delayed):
+            result = self.script("gui.click('@u1')")
+        self.assertEqual(result.get("error_code"), "SCRIPT_TIMEOUT", result)
+        sent.assert_not_called()
+        with mock.patch.object(desktop_scope, "window_pid", return_value=21), \
+                mock.patch.object(gui_script, "bounded_delay", side_effect=lambda n: delayed(n) * 0):
+            result = self.script("gui.click('@u1')")
+        self.assertEqual(result.get("error_code"), "SCRIPT_TIMEOUT", result)
+        sent.assert_not_called()
+        self.patch(mcp_server, "_ensure_foreground", side_effect=gui_overlay.TargetChangedError())
+        self.patch(mcp_server, "_uia3_request", return_value={"ok": True, "data": {"editable": True}})
+        self.patch(mcp_server, "_resolve_root", return_value=(win, "w-101"))
+        result = self.batch([{"action":"input", "window_id":"w-101", "ref":"@u1", "text":"a",
+                             "mode":"unicode_type", "on_error":"continue"}, {"action":"press", "key":"s"}],
+                            stop_on_error=False)
+        self.assertEqual(result.get("error_code"), "TARGET_CHANGED", result)
+        self.assertTrue(result.get("do_not_retry"))
+        self.assertFalse(self.log)
+
+    def test_nested_read_aliases_do_not_contend_for_the_desktop(self):
+        gui_overlay.start_task(session_id="other")
+        try:
+            self.patch(mcp_server, "gui_system", return_value={"ok": True})
+            self.patch(mcp_server, "gui_clipboard", return_value={"ok": True})
+            for name, query in (("clipboard","get_text"), ("system","get_volume")):
+                for key in ("sub_action", "subaction", "op", name+"_action"):
+                    out = self.batch([{"action":name, key:" "+query+" "}], lease_wait_ms=0)
+                    self.assertTrue(out["ok"], out)
+                    self.assertEqual(out["execution"]["foreground_segments"], 0)
+                    self.assertEqual(self.mgr._lease_holder, "other")
+        finally:
+            gui_overlay.end_task(session_id="other", restore_focus=False)
+
+    def test_queued_resume_is_for_exactly_the_observed_pause(self):
+        import asyncio
+        self.patch(self.mgr, "_on_cancel_callbacks", new=[])
+        def pause():
+            self.mgr.trigger_cancel("manual_pause", release_inputs=False)
+        for initial in ("active", "paused", "resumed"):
+            if initial != "active":
+                pause()
+            async def queued(work):
+                if initial == "resumed":
+                    self.assertTrue(self.mgr.resume()["resumed"])
+                pause()
+                return work()
+            with mock.patch.object(mcp_server.anyio.to_thread, "run_sync", new=queued):
+                out = asyncio.run(mcp_server.mcp.call_tool("gui_control", {"action": "resume"}))
+            result = json.loads((out[0] if isinstance(out, tuple) else out)[0].text)
+            self.assertEqual(result.get("error_code"), "PAUSE_CHANGED", result)
+            self.assertTrue(result["do_not_retry"] and self.mgr.is_paused())
+            self.assertTrue(mcp_server.gui_control(action="resume")["resumed"])
+
+    def test_missing_nested_action_keeps_receipts_and_ends_the_batch(self):
+        for act in ("clipboard", "system"):
+            self.log.clear()
+            result = self.batch([{"action": "press", "key": "s"}, {"action": act, "on_error": "continue"},
+                                 {"action": "press", "key": "t"}], end_task=True)
+            self.assertEqual(len(result["results"]), 3, result)
+            self.assertTrue(result["results"][1]["continued_on_error"])
+            self.assertEqual(self.log, [("down", "a"), ("up", "a")] * 2)
+            self.assertIsNone(self.mgr._lease_holder)
+            self.assertNotIn("a", self.mgr._sessions)
+
+    def test_cancel_between_preflight_and_process_creation_including_repair(self):
+        import subprocess
+        self.patch(gui_assist, "AGENT_DESKTOP_EXE", new=mock.Mock())
+        popen = self.patch(subprocess, "Popen")
+        run = self.patch(subprocess, "run", return_value=mock.Mock(
+            stdout=b'{"ok":false,"error":{"code":"INTERNAL","message":"DACL"}}', stderr=b""))
+        def cancel(*_args):
+            self.mgr._cancel_event.set()
+            return True
+        with win32_input.input_request("a", lambda: None, mcp_server._check_input_edge):
+            cancel()
+            with self.assertRaises(gui_overlay.UserCancelledError):
+                mcp_server._run_subprocess_json(["placeholder"], 3, "test")
+            popen.assert_not_called()
+            self.mgr._cancel_event = gui_overlay._CancelEvent()
+            gui_assist.AGENT_DESKTOP_EXE.exists.side_effect = cancel
+            with self.assertRaises(gui_overlay.UserCancelledError):
+                gui_assist.run_agent_desktop(["set-value"])
+            run.assert_not_called()
+            self.mgr._cancel_event = gui_overlay._CancelEvent()
+            gui_assist.AGENT_DESKTOP_EXE.exists.side_effect = None
+            with mock.patch.dict(os.environ, AGENT_DESKTOP_HOME="isolated"), \
+                    mock.patch.object(gui_assist, "_harden_agent_desktop_home", side_effect=cancel):
+                with self.assertRaises(gui_overlay.UserCancelledError):
+                    gui_assist.run_agent_desktop(["set-value"])
+            run.assert_called_once()
+            self.mgr._cancel_event = gui_overlay._CancelEvent()
+
+    def test_handoff_without_start_retains_mode_until_its_own_orphan_timeout(self):
+        mgr = self.mgr
+        now = [1000.]
+        self.patch(mgr.tasks, "_clock", side_effect=lambda: now[0])
+        self.patch(mgr, "orphan_listener_timeout_s", new=1800)
+        for via_batch in (True, False):
+            mcp_server.gui_control("configure", session_id="a", mode_scope="task", execution_mode="foreground")
+            owner = mgr.tasks.lookup("a")
+            if via_batch:
+                result = self.batch([{"action": "press", "key": "tab"}], suspend_task=True)
+            else:
+                result = mcp_server.gui_control("suspend_task", session_id="a")
+            self.assertTrue(result["ok"], result)
+            rec = mgr._sessions["a"]
+            self.assertTrue(rec["task_suspended"])
+            self.assertIsNone(mgr._lease_holder)
+            now[0] += 301
+            rec["last_task_touch_mono"] -= 301
+            mgr.tasks.expire()
+            mgr._on_orphan_listener_timeout()
+            self.assertEqual(mgr.tasks.lookup("a"), owner)
+            self.assertEqual(mgr.tasks.mode("a", "background"), ("foreground", "task"))
+            now[0] += 1500
+            rec["last_task_touch_mono"] -= 1500
+            mgr._on_orphan_listener_timeout()
+            self.assertIsNone(mgr.tasks.lookup("a"))
+
+    def test_orphan_archive_cannot_retire_a_reused_session_id(self):
+        mgr = self.mgr
+        self.assertTrue(mgr.suspend_task(session_id="a")["ok"])
+        first = mgr.tasks.lookup("a")
+        self.assertTrue(mgr.tasks.end(first))
+        current = mgr.tasks.begin("a", mode="foreground")
+        mgr.tasks.data(current)["alive"] = True
+        mgr._sessions["a"]["last_task_touch_mono"] -= 86401
+        mgr._on_orphan_listener_timeout()
+        self.assertEqual(mgr.tasks.lookup("a"), current)
+        self.assertTrue(mgr.tasks.data(current)["alive"])
+        self.assertEqual(mgr.tasks.mode("a", "background"), ("foreground", "task"))
+
+    def parallel_control(self, action):
+        import concurrent.futures
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as workers:
+            return workers.submit(mcp_server.gui_control, action, session_id="a", restore_focus=False,
+                                  handoff_mode="user_assist").result(timeout=3)
+
+    def test_wait_does_not_acknowledge_a_concurrent_handoff_or_release_prior_inputs(self):
+        replies = []
+        def suspend(**kw):
+            replies.append(self.parallel_control("suspend_task"))
+            return self.wait(**kw)
+        with mock.patch.object(mcp_server, "_gui_wait_impl", side_effect=suspend):
+            for script in (False, True):
+                self.log.clear()
+                result = (self.script("gui.press('a')\ngui.wait(400)\ngui.press('b')") if script
+                          else self.batch([{"action": "press", "key": "a"}, {"action": "wait", "ms": 400},
+                                           {"action": "press", "key": "b"}]))
+                self.assertEqual(replies[-1].get("error_code"), "TASK_BUSY", replies)
+                self.assertFalse(replies[-1]["task_suspended"])
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(self.log, [("down", "a"), ("up", "a"), ("wait", None),
+                                            ("down", "a"), ("up", "a")])
+        down = mcp_server.gui_press("ctrl", action="down", session_id="a")
+        self.assertTrue(down["ok"], down)
+        with self.mgr.tasks.call("a"):
+            reply = self.parallel_control("suspend_task")
+            self.assertEqual(reply.get("error_code"), "TASK_BUSY", reply)
+            self.assertTrue(win32_input.has_held_inputs("a"))
+        self.assertTrue(self.parallel_control("suspend_task")["ok"])
+        self.assertFalse(win32_input.has_held_inputs("a"))
+
+    def test_successful_handoff_invalidates_already_queued_input(self):
+        import asyncio
+        async def queued(work):
+            self.assertTrue(self.parallel_control("suspend_task")["ok"])
+            return work()
+        with mock.patch.object(mcp_server.anyio.to_thread, "run_sync", new=queued):
+            out = asyncio.run(mcp_server.mcp.call_tool("gui_press", {"session_id": "a", "key": "s"}))
+        result = json.loads((out[0] if isinstance(out, tuple) else out)[0].text)
+        self.assertEqual(result.get("error_code"), "TASK_ENDED", result)
+        self.assertTrue(result["do_not_retry"])
+        self.assertFalse(self.log)
+        self.assertTrue(self.mgr.status(session_id="a")["task_suspended"])
+
+    def test_replacement_during_wait_preserves_completed_steps_and_stops(self):
+        replacements = []
+        def replace(**kw):
+            end = self.parallel_control("end_task")
+            self.assertTrue(end["ok"], end)
+            import contextvars
+            replacements.append(contextvars.Context().run(self.mgr.tasks.begin, "a", mode="foreground"))
+            return self.wait(**kw)
+        with mock.patch.object(mcp_server, "_gui_wait_impl", side_effect=replace):
+            for last in (True, False):
+                self.log.clear()
+                steps = [{"action": "press", "key": "a"}, {"action": "wait", "ms": 400}]
+                if not last:
+                    steps.append({"action": "press", "key": "b", "on_error": "continue"})
+                result = self.batch(steps, end_task=True)
+                self.assertEqual(result.get("error_code"), "TASK_ENDED", result)
+                self.assertTrue(result["do_not_retry"] and result["partial_execution"])
+                self.assertEqual(result["completed"], 2, result)
+                self.assertEqual(len(result["results"]), 2)
+                self.assertEqual(result["execution"]["foreground_segments"], 1)
+                self.assertEqual(self.log, [("down", "a"), ("up", "a"), ("wait", None)])
+                self.assertEqual(self.mgr.tasks.lookup("a"), replacements[-1])
+
+    def test_unresolved_nested_window_during_chord_still_returns_and_cleans_up(self):
+        for prior in (True, False):
+            self.log.clear()
+            if prior:
+                self.assertTrue(mcp_server.gui_press("ctrl", action="down", session_id="a")["ok"])
+            steps = [] if prior else [{"action": "key_down", "key": "ctrl"}]
+            steps.extend([{"action": "press", "key": "s", "window_id": "$last", "on_error": "continue"},
+                          {"action": "press", "key": "b"}])
+            result = self.batch(steps, end_task=True)
+            self.assertEqual(result["error_code"], "TARGET_CHANGED", result)
+            self.assertTrue(result["do_not_retry"] and result["session_ended"])
+            self.assertEqual(result["completed"], int(not prior))
+            self.assertFalse(win32_input.has_held_inputs("a"))
+            self.assertEqual(self.log, [("down", "a"), ("up", "a")])
+
+    def test_invalid_key_up_always_stops_before_a_shortcut(self):
+        for prior in (True, False):
+            for bad in ({"window_id": None}, {"repeat": 2}, {"on_error": "unknown"}, {"delay_ms": []}):
+                with self.subTest(prior=prior, bad=bad):
+                    self.log.clear()
+                    if prior:
+                        self.assertTrue(mcp_server.gui_press("ctrl", action="down", session_id="a")["ok"])
+                    steps = [] if prior else [{"action": "key_down", "key": "ctrl"}]
+                    steps += [{"action": "key_up", "key": "ctrl", "on_error": "continue", **bad},
+                              {"action": "press", "key": "s"}]
+                    result = self.batch(steps, end_task=not prior, stop_on_error=False)
+                    self.assertEqual(result.get("error_code"), "INPUT_PAIR_INTERRUPTED", result)
+                    self.assertTrue(result["do_not_retry"])
+                    self.assertEqual(len(result["results"]), len(steps) - 1)
+                    self.assertEqual(self.log, [("down", "a"), ("up", "a")])
+                    self.assertFalse(win32_input.has_held_inputs("a"))
+                    gui_overlay.end_task(session_id="a", restore_focus=False)
+
+    def test_caught_invalid_script_release_never_sends_a_following_shortcut(self):
+        for prior in (True, False):
+            for release in ("gui.press('ctrl', action='up', window_id=None)",
+                            "gui.press('ctrl', None, False, 'up')", "gui.press('ctrl', action='up', repeat=2)"):
+                self.log.clear()
+                if prior:
+                    self.assertTrue(mcp_server.gui_press("ctrl", action="down", session_id="a")["ok"])
+                code = "" if prior else "gui.press('ctrl', action='down')\n"
+                result = self.script(code + f"try:\n    {release}\nexcept Exception:\n    pass\ngui.press('s')")
+                self.assertEqual(result.get("error_code"), "INPUT_PAIR_INTERRUPTED", result)
+                self.assertTrue(result["do_not_retry"])
+                self.assertEqual(self.log, [("down", "a"), ("up", "a")])
+                self.assertFalse(win32_input.has_held_inputs("a"))
+                gui_overlay.end_task(session_id="a", restore_focus=False)
+
+    def test_failure_callback_cannot_release_a_replacement_or_unrelated_key(self):
+        for key in ("ctrl", "shift"):
+            self.assertTrue(mcp_server.gui_press(key, action="down", session_id="a")["ok"])
+        abort = win32_input.capture_release("a", "key_up", {"key": "ctrl"})
+        self.assertIsNone(win32_input.capture_release("b", "key_up", {"key": "ctrl"}))
+        self.assertTrue(mcp_server.gui_press("ctrl", action="up", session_id="a")["ok"])
+        self.assertTrue(mcp_server.gui_press("ctrl", action="down", session_id="a")["ok"])
+        self.log.clear()
+        self.assertTrue(abort()["do_not_retry"])
+        self.assertFalse(self.log)
+        self.assertTrue(gui_overlay.end_task(session_id="a", restore_focus=False)["ok"])
+        self.assertEqual(self.log, [("up", "a")] * 2)
+
+    def test_background_script_honours_explicit_suspension(self):
+        out = mcp_server.gui_script("return 1", "handoff", "a",
+                                    options={"suspend_task": True, "restore_focus": False})
+        result = json.loads(out[0].text)
+        self.assertTrue(result.get("task_suspended"), result)
+        self.assertEqual(result["execution"]["foreground_segments"], 0)
+        self.assertTrue(self.mgr.status(session_id="a")["task_suspended"])
+
+    def test_generation_change_in_handoff_preserves_receipts(self):
+        import contextvars
+        book = self.mgr.tasks
+        def race(**kw):
+            book.end(book.current())
+            contextvars.Context().run(book.begin, "a")
+            book.check()
+        with mock.patch.object(gui_overlay, "end_task", side_effect=race):
+            for script in (False, True):
+                self.log.clear()
+                if script:
+                    out = mcp_server.gui_script("gui.press('s')", "handoff", "a", end_task=True,
+                                                options={"restore_focus": False})
+                    result = json.loads(out[0].text)
+                    self.assertEqual(result.get("action_count"), 1, result)
+                else:
+                    result = self.batch([{"action": "press", "key": "s"}], end_task=True)
+                    self.assertEqual(result.get("completed"), 1, result)
+                self.assertEqual(result.get("error_code"), "TASK_ENDED", result)
+                self.assertTrue(result["do_not_retry"] and result["partial_execution"])
+                self.assertEqual(self.log, [("down", "a"), ("up", "a")])
+
+    def test_malformed_release_in_peer_cannot_disarm_inflight_combo(self):
+        import concurrent.futures
+        peer_results, events = [], []
+        def sent(items):
+            events.extend((bool(i.ki.dwFlags & win32_input.KEYEVENTF_KEYUP), i.ki.wVk) for i in items)
+            return len(items)
+        def valid():
+            if events == [(False, 17)] and not peer_results:
+                code = "gui.press('ctrl', action='up', window_id=None)"
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as workers:
+                    peer_results.append(workers.submit(self.script, code).result(timeout=4))
+            return True
+        with mock.patch.object(win32_input, "_send_inputs", side_effect=sent), \
+                win32_input.input_request("a", lambda: None, lambda: None):
+            result = win32_input.press_key("ctrl+s", session_id="a", verify_target=valid)
+        self.assertTrue(result["ok"])
+        self.assertTrue(peer_results and not peer_results[0]["ok"])
+        self.assertEqual(events, [(False, 17), (False, 83), (True, 83), (True, 17)])
+
+    def test_peer_cannot_claim_an_explicit_hold_before_origin_returns(self):
+        import concurrent.futures
+        with win32_input.input_request("a", lambda: None, lambda: None):
+            self.assertTrue(mcp_server.gui_press("ctrl", session_id="a", action="down")["ok"])
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as peer:
+                for step in (dict(action="key_up", key="ctrl"), dict(action="key_up", key="ctrl", repeat=2),
+                             dict(action="press", key="s")):
+                    result = peer.submit(self.batch, [step]).result(timeout=4)
+                    self.assertTrue(result.get("do_not_retry"), result)
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(self.log, [("down", "a")])
+        self.assertTrue(mcp_server.gui_press("ctrl", session_id="a", action="up")["ok"])
+        self.assertEqual(self.log, [("down", "a"), ("up", "a")])
+
+    def test_unsupported_and_misspelled_up_are_terminal(self):
+        for up in ("gui.press('ctrl', action='UP')", "gui.press('ctrl', action='up ')",
+                   "gui.press('ctrl', action='typo')", "gui.press('😀', action='up')"):
+            self.log.clear()
+            result = self.script(f"gui.press('ctrl', action='down')\ntry:\n    {up}\n"
+                                 "except Exception:\n    pass\ngui.press('s')")
+            self.assertFalse(result["ok"], result)
+            self.assertTrue(result.get("do_not_retry"), result)
+            self.assertEqual(self.log, [("down", "a"), ("up", "a")])
+            self.assertFalse(win32_input.has_held_inputs("a"))
+
+    def test_unconfirmed_up_must_be_cleaned_before_new_actions(self):
+        self.assertTrue(mcp_server.gui_press("ctrl", action="down", session_id="a")["ok"])
+        with mock.patch.object(win32_input, "_send_inputs", side_effect=OSError("busy")):
+            up = mcp_server.gui_press("ctrl", action="up", session_id="a")
+        self.assertEqual(up.get("error_code"), "ACTION_UNCERTAIN", up)
+        self.assertTrue(win32_input.has_held_inputs("a"))
+        for attempt in (lambda: mcp_server.gui_press("s", session_id="a"),
+                        lambda: self.batch([dict(action="press", key="s")]),
+                        lambda: self.script("gui.press('s')"),
+                        lambda: win32_input.press_key("s", session_id="a")):
+            result = attempt()
+            self.assertTrue(result.get("do_not_retry"), result)
+            self.assertFalse(result["ok"])
+            self.assertEqual(self.log, [("down", "a")])
+        self.assertTrue(mcp_server.gui_press("ctrl", action="up", session_id="a")["ok"])
+        self.assertEqual(self.log, [("down", "a"), ("up", "a")])
+
+    def test_captured_release_cannot_disarm_a_new_call_using_a_prior_hold(self):
+        import concurrent.futures
+        self.assertTrue(mcp_server.gui_press("ctrl", session_id="a", action="down")["ok"])
+        abort = win32_input.capture_release("a", "key_up", {"key": "ctrl"})
+        with win32_input.input_request("a", lambda: None, lambda: None), mcp_server._key_sequence() as ready:
+            self.assertTrue(ready)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as peer:
+                self.assertTrue(peer.submit(abort).result(timeout=4)["do_not_retry"])
+            self.assertEqual(self.log, [("down", "a")])
+        self.assertTrue(mcp_server.gui_press("ctrl", session_id="a", action="up")["ok"])
+        self.assertEqual(self.log, [("down", "a"), ("up", "a")])
+
+    def test_failed_wheel_and_drag_modifiers_are_cleanup_only(self):
+        w = win32_input
+        self.patch(w, "_move_pointer_abs", return_value=None)
+        for drag in (False, True):
+            self.log.clear()
+            def send(items):
+                if any(e.type == w.INPUT_KEYBOARD and e.ki.dwFlags & w.KEYEVENTF_KEYUP and e.ki.wVk == 17
+                       for e in items):
+                    raise OSError("ctrl release failed")
+                return len(items)
+            params = dict(modifiers=["ctrl", "shift"], session_id="a", verify_positioned=lambda: True)
+            with mock.patch.object(w, "_send_inputs", side_effect=send):
+                result = (w.mouse_drag_path([(2, 2), (5, 5)], duration_ms=50, **params)
+                          if drag else w.mouse_wheel(50, 20, dy=1, **params))
+            self.assertEqual(result.get("error_code"), "ACTION_UNCERTAIN", result)
+            self.assertEqual(w.input_blocked("a"), "ACTION_UNCERTAIN")
+            self.assertFalse(w.press_key("s", session_id="a")["ok"])
+            self.assertFalse(self.log)
+            self.assertTrue(w.key_up("ctrl", session_id="a")["ok"])
+            self.assertFalse(w.has_held_inputs("a"))
+            self.assertEqual(self.log, [("up", None)])
+
+    def test_emergency_cleanup_retries_the_same_transient_key(self):
+        w = win32_input
+        for permanent in (False, True):
+            sent, cleanup = [], []
+            def send(items):
+                sent.extend((bool(e.ki.dwFlags & w.KEYEVENTF_KEYUP), e.ki.wVk) for e in items)
+                if sent[-1][0] and (permanent or len(sent) < 4):
+                    raise OSError("retry")
+                return len(items)
+            def valid():
+                if not sent:
+                    return True
+                cleanup.append(w.release_all_inputs(session_id="a"))
+                return False
+            with mock.patch.object(w, "_send_inputs", side_effect=send):
+                result = w.press_key("ctrl+s", verify_target=valid, session_id="a")
+            self.assertFalse(result["ok"], result)
+            self.assertEqual(sent[0], (False, 17))
+            self.assertGreaterEqual(len(sent), 4)
+            self.assertTrue(all(event == (True, 17) for event in sent[1:]))
+            self.assertEqual(bool(cleanup[0]["released_keys"]), not permanent)
+            self.assertEqual(w.has_held_inputs("a"), permanent)
+            if permanent:
+                self.assertEqual(w.input_blocked("a"), "ACTION_UNCERTAIN")
+                self.assertTrue(w.release_session_inputs("a"))
+
+    def test_bad_release_in_one_public_tool_cannot_leave_an_active_modifier(self):
+        for invalid in (dict(repeat=2), dict(hold_ms=-1)):
+            self.log.clear()
+            self.assertTrue(mcp_server.gui_press("ctrl", action="down", session_id="a")["ok"])
+            result = mcp_server.gui_press("ctrl", action="up", session_id="a", **invalid)
+            self.assertEqual(result.get("error_code"), "INPUT_PAIR_INTERRUPTED", result)
+            self.assertTrue(result["do_not_retry"])
+            self.assertEqual(self.log, [("down", "a"), ("up", "a")])
+            self.assertFalse(win32_input.has_held_inputs("a"))
+
+    def test_mcp_invalid_release_quarantines_the_exact_key_before_validation(self):
+        import asyncio
+        for invalid in ({"window_id": None}, {"repeat": True}, {"wrong_field": 42}, {"action": "UP"}):
+            self.log.clear()
+            self.assertTrue(mcp_server.gui_press("ctrl", action="down", session_id="a")["ok"])
+            request = {"session_id": "a", "key": "ctrl", "action": "up", **invalid}
+            with self.assertRaisesRegex(ValueError, "Invalid UP"):
+                asyncio.run(mcp_server.mcp.call_tool("gui_press", request))
+            self.assertEqual(self.log, [("down", "a")])
+            stopped = mcp_server.gui_press("s", session_id="a")
+            self.assertTrue(stopped.get("do_not_retry"), stopped)
+            self.assertEqual(stopped.get("error_code"), "ACTION_UNCERTAIN", stopped)
+            self.assertEqual(self.log, [("down", "a")])
+            self.assertTrue(mcp_server.gui_press("ctrl", action="up", session_id="a")["ok"])
+            self.assertEqual(self.log, [("down", "a"), ("up", "a")])
+
+    def test_invalid_up_in_another_task_never_changes_the_owner(self):
+        import asyncio
+        self.assertTrue(mcp_server.gui_press("ctrl", action="down", session_id="a")["ok"])
+        for sid, key in (("b", "ctrl"), ("a", "shift")):
+            with self.assertRaisesRegex(ValueError, "window_id"):
+                asyncio.run(mcp_server.mcp.call_tool("gui_press", dict(
+                    session_id=sid, key=key, action="up", window_id=None)))
+        self.assertFalse(win32_input.input_blocked("a"))
+        self.assertTrue(mcp_server.gui_press("ctrl", action="up", session_id="a")["ok"])
+        self.assertEqual(self.log, [("down", "a"), ("up", "a")])
+
+    def test_release_lease_refuses_inflight_and_invalidates_queued_chord(self):
+        import asyncio
+        self.assertTrue(mcp_server.gui_press("ctrl", action="down", session_id="a")["ok"])
+        with self.mgr.tasks.call("a"):
+            reply = self.parallel_control("release_lease")
+            self.assertEqual(reply.get("error_code"), "TASK_BUSY", reply)
+            self.assertEqual(self.log, [("down", "a")])
+        async def queued(work):
+            self.assertTrue(self.parallel_control("release_lease")["released"])
+            return work()
+        with mock.patch.object(mcp_server.anyio.to_thread, "run_sync", new=queued):
+            out = asyncio.run(mcp_server.mcp.call_tool("gui_press", {"session_id": "a", "key": "s"}))
+        result = json.loads((out[0] if isinstance(out, tuple) else out)[0].text)
+        self.assertEqual(result.get("error_code"), "TASK_ENDED", result)
+        self.assertEqual(self.log, [("down", "a"), ("up", "a")])
+
+    def test_unverified_foreground_never_receives_implicit_keys(self):
+        for identity in ((0, 0, 0), (101, 21, 0), (101, 0, 41)):
+            with mock.patch.object(gui_overlay, "foreground_identity", return_value=identity):
+                for run in (lambda: mcp_server.gui_press("s", repeat=2, session_id="a"),
+                            lambda: self.batch([dict(action="press", key="s", repeat=2)]),
+                            lambda: self.script("gui.press('s', repeat=2)")):
+                    result = run()
+                    self.assertEqual(result.get("error_code"), "TARGET_CHANGED", result)
+                    self.assertTrue(result["do_not_retry"])
+                    self.assertFalse(self.log)
+                    gui_overlay.end_task(session_id="a", restore_focus=False)
+
+    def test_duplicate_and_invalid_script_arguments_cannot_hide_a_held_key(self):
+        for command in ("gui.press('ctrl', 'w-1', False, 'up', action='press')",
+                        "gui.press('ctrl', key='shift', action='up')",
+                        "gui.press('ctrl', action='up', misspelt=True)",
+                        "gui.press('ctrl', incorrect_action='up')"):
+            self.log.clear()
+            out = self.script("gui.press('ctrl',action='down')\ntry:\n    " + command +
+                              "\nexcept Exception:\n    pass\ngui.press('s')")
+            self.assertTrue(out.get("do_not_retry"), out)
+            self.assertFalse(out["ok"])
+            self.assertEqual(self.log, [("down", "a"), ("up", "a")])
+            self.assertFalse(win32_input.has_held_inputs("a"))
+
+    def test_prebinding_failure_while_held_is_terminal_even_for_saved_method(self):
+        for call in ("send('ctrl',action='up', **{'action':'press'})",
+                     "gui.press('ctrl',action='up', **{'action':'up'})",
+                     "gui.press('ctrl',action='up', **[{}])", "send('ctrl',action={}[0])",
+                     "gui.press('ctrl',action='up', **next(iter([])))", "send(next(iter([])),action='up')"):
+            self.log.clear()
+            self.assertTrue(self.script("send=gui.press")["ok"])
+            result = self.script("gui.press('ctrl', action='down')\ntry:\n    " + call +
+                                 "\nexcept Exception:\n    pass\ngui.press('s')")
+            self.assertEqual(result.get("error_code"), "INPUT_PAIR_INTERRUPTED", result)
+            self.assertTrue(result["do_not_retry"])
+            self.assertEqual(self.log, [("down", "a"), ("up", "a")])
+            self.assertFalse(win32_input.has_held_inputs("a"))
+
+    def test_caught_exception_does_not_guess_a_release_from_an_earlier_call(self):
+        self.assertTrue(mcp_server.gui_press("ctrl", action="down", session_id="a")["ok"])
+        result = self.script("try:\n    gui.press('ctrl',action='up', **{'action':'up'})\n"
+                             "except Exception:\n    pass\nreturn True")
+        self.assertTrue(result.get("do_not_retry"), result)
+        self.assertEqual(win32_input.input_blocked("a"), "ACTION_UNCERTAIN")
+        self.assertEqual(self.log, [("down", "a")])
+        self.assertTrue(mcp_server.gui_press("ctrl", action="up", session_id="a")["ok"])
+        self.assertTrue(self.script("try:\n    {}['a']\nexcept KeyError:\n    pass\nreturn 1")["ok"])
+
+    def test_implicit_caret_requires_a_verified_initial_window(self):
+        send = self.patch(mcp_server, "_gui_smart_input_impl", return_value={"ok": True})
+        for run in (lambda: mcp_server.gui_smart_input(text="demo", mode="unicode_type", session_id="a"),
+                    lambda: self.batch([dict(action="type_unicode", text="demo")]),
+                    lambda: self.batch([dict(action="input", text="demo", mode="unicode_type")]),
+                    lambda: self.script("gui.input('demo', mode='unicode_type')")):
+            for first in ((101, 21, 0), (101, 0, 0), (0, 0, 0)):
+                with mock.patch.object(gui_overlay, "foreground_identity", return_value=first):
+                    result = run()
+                self.assertEqual(result.get("error_code"), "TARGET_CHANGED", result)
+                self.assertTrue(result.get("do_not_retry"))
+                send.assert_not_called()
+                gui_overlay.end_task(session_id="a", restore_focus=False)
+
+    def test_queued_up_never_releases_a_second_down_in_the_same_task(self):
+        import asyncio
+        for down_first in (True, False):
+            self.log.clear()
+            if down_first:
+                self.assertTrue(mcp_server.gui_press("ctrl", session_id="a", action="down")["ok"])
+            async def queued(work):
+                if down_first:
+                    self.assertTrue(mcp_server.gui_press("ctrl", session_id="a", action="up")["ok"])
+                self.assertTrue(mcp_server.gui_press("ctrl", session_id="a", action="down")["ok"])
+                return work()
+            with mock.patch.object(mcp_server.anyio.to_thread, "run_sync", new=queued):
+                out = asyncio.run(mcp_server.mcp.call_tool(
+                    "gui_press", dict(key="ctrl", action="up", session_id="a")))
+            result = json.loads((out[0] if isinstance(out, tuple) else out)[0].text)
+            self.assertEqual(result.get("error_code"), "INPUT_CHANGED", result)
+            self.assertTrue(result["do_not_retry"])
+            self.assertTrue(win32_input.has_held_inputs("a"))
+            self.assertEqual(self.log[-1], ("down", "a"))
+            self.assertTrue(mcp_server.gui_press("ctrl", session_id="a", action="up")["ok"])
+            gui_overlay.end_task(session_id="a", restore_focus=False)
+
+    def test_normal_loop_and_defaulted_next_are_valid_while_held(self):
+        result = self.script("gui.press('ctrl',action='down')\nfor n in [1,2]:\n    pass\n"
+                             "def items():\n    yield 1\n    return 2\n"
+                             "def delegated():\n    yield from items()\n"
+                             "for n in items(): pass\nfor n in delegated(): pass\n"
+                             "x=next(iter([]),None)\ngui.press('s')\ngui.press('ctrl',action='up')")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.log, [("down", "a"), ("down", "a"), ("up", "a"), ("up", "a")])
+
+    def test_paused_recovery_cannot_launch_or_fall_back_to_a_second_focus(self):
+        self.patch(self.mgr, "_on_cancel_callbacks", new=[])
+        self._tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp_dir.cleanup)
+        def pause(*args, **kwargs):
+            self.mgr.trigger_cancel("manual_pause", release_inputs=False)
+            return {"ok": True}
+        with TestGroup62LaunchIdentity._recovery(self, [(True, [], None)]) as recover, \
+                mock.patch.object(mcp_server, "_driver", side_effect=pause) as driver:
+            result = recover(app="widget", relaunch=True)
+            self.assertEqual(result.get("error_code"), "USER_PAUSED", result)
+            self.assertEqual(driver.call_count, 1)
+        self.assertTrue(self.mgr.resume()["resumed"])
+        row = TestGroup62LaunchIdentity._window(8)
+        with TestGroup62LaunchIdentity._recovery(self, [(True, [row], None)]) as recover, \
+                mock.patch.object(mcp_server, "_driver", return_value={"ok": True}) as driver, \
+                mock.patch.object(desktop_scope, "force_focus_window",
+                                  side_effect=lambda w: pause(w) and False) as focus:
+            result = recover(window_id="w-8")
+            self.assertEqual(result.get("error_code"), "USER_PAUSED", result)
+            self.assertEqual(driver.call_count, 1)
+            focus.assert_called_once_with("w-8")
+        self.assertTrue(self.mgr.resume()["resumed"])
+        self.assertIsNone(self.mgr._lease_holder)
+
+    def test_recovery_holds_the_lease_and_rechecks_after_resolving_an_app(self):
+        self.patch(self.mgr, "_on_cancel_callbacks", new=[])
+        self._tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp_dir.cleanup)
+        launch = mcp_server._launch_app_process
+        def delayed(target):
+            self.assertEqual(self.mgr._lease_holder, "a")
+            self.mgr.trigger_cancel("manual_pause", release_inputs=False)
+            return "sample:"
+        with TestGroup62LaunchIdentity._recovery(self, [(True, [], None)]) as recover, \
+                mock.patch.object(mcp_server, "_launch_app_process", new=launch), \
+                mock.patch.object(desktop_scope, "launch_executable", side_effect=delayed) as resolve, \
+                mock.patch.object(desktop_scope, "launch_filter", return_value=lambda rows: []), \
+                mock.patch.object(desktop_scope, "is_elevated", return_value=False), \
+                mock.patch.object(os, "startfile") as start:
+            result = recover(app="sample:", relaunch=True, session_id="a")
+            self.assertEqual(result.get("error_code"), "USER_PAUSED", result)
+            resolve.assert_called_once()
+            start.assert_not_called()
+        self.assertTrue(self.mgr.resume()["resumed"])
+        self.assertIsNone(self.mgr._lease_holder)
+
+    def test_focus_does_not_emit_more_input_if_interrupted_inside_activation(self):
+        import contextlib
+        self.patch(self.mgr, "_on_cancel_callbacks", new=[])
+        for edge in ("show_window", "bring_window_to_top", "set_foreground_window"):
+            events = []
+            def send(name):
+                def f(*args):
+                    events.append(name)
+                    if name == edge:
+                        self.mgr.trigger_cancel("manual_pause", release_inputs=False)
+                    return False
+                return f
+            with contextlib.ExitStack() as st:
+                for name in ("show_window", "bring_window_to_top", "set_foreground_window"):
+                    st.enter_context(mock.patch.object(desktop_scope, name, side_effect=send(name)))
+                for name, value in (("foreground_window", 72), ("current_thread_id", 11),
+                                    ("window_thread", 12), ("is_iconic", True)):
+                    st.enter_context(mock.patch.object(desktop_scope, name, return_value=value))
+                attached = st.enter_context(mock.patch.object(desktop_scope, "attach_thread_input", return_value=True))
+                with win32_input.input_request("a", lambda: None, mcp_server._check_input_edge), \
+                        self.assertRaises(gui_overlay.UserCancelledError):
+                    desktop_scope._activate_hwnd(101, 101, win32_input.check_request)
+                self.assertEqual(events[-1], edge)
+                self.assertEqual(len(events), len(set(events)))
+                if attached.called:
+                    self.assertEqual(attached.call_args_list, [mock.call(11, 12, True), mock.call(11, 12, False)])
+            self.assertTrue(self.mgr.resume()["resumed"])
+
+    def test_pause_follows_reloaded_manager_including_a_late_callback(self):
+        self.patch(self.mgr, "_on_cancel_callbacks", new=[])
+        old = gui_overlay.SafetyOverlayManager()
+        late = old.trigger_cancel
+        self.patch(old, "_notify_ui")
+        signal = old._cancel_event
+        with mock.patch.object(gui_overlay, "_MANAGER", new=old):
+            with gui_overlay.helper_reload():
+                self.assertEqual(signal.reason, "helper_reload")
+                old.trigger_cancel("manual_pause", release_inputs=False)
+                gui_overlay._MANAGER = self.mgr
+            self.assertEqual(signal.reason, "manual_pause")
+            self.assertEqual(self.mgr.cancellation_payload()["error_code"], "USER_PAUSED")
+            self.assertTrue(self.mgr.resume()["resumed"])
+            late("manual_pause", release_inputs=False)
+            self.assertEqual(self.mgr.cancellation_payload()["error_code"], "USER_PAUSED")
+            self.assertTrue(self.mgr.resume()["resumed"])
+
+    def test_paused_script_cannot_inherit_a_new_key_during_its_wait(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def wait(**kwargs):
+                down = pool.submit(mcp_server.gui_press, "ctrl", session_id="a", action="down").result(timeout=3)
+                self.assertTrue(down["ok"], down)
+                return self.wait(**kwargs)
+            with mock.patch.object(mcp_server, "_gui_wait_impl", side_effect=wait):
+                for prefix in ("", "gui.press('a')\n"):
+                    for tail in ("gui.press('s')", "gui.press('ctrl',action='up')"):
+                        self.log.clear()
+                        result = self.script(prefix + "gui.wait(200)\n" + tail)
+                        self.assertFalse(result["ok"], result)
+                        self.assertTrue(result.get("do_not_retry"), result)
+                        self.assertTrue(win32_input.has_held_inputs("a"))
+                        self.assertEqual([what for what, who in self.log if what in ("down", "up")],
+                                         (["down", "up"] if prefix else []) + ["down"])
+                        self.assertTrue(mcp_server.gui_press("ctrl", action="up", session_id="a")["ok"])
+                        gui_overlay.end_task(session_id="a", restore_focus=False)
+
+    def test_changed_caret_in_same_window_stops_script_and_continuing_batch(self):
+        self.patch(gui_assist, "run_agent_desktop", side_effect=AssertionError("no driver"))
+        self.patch(gui_assist, "paste_text", side_effect=AssertionError("no clipboard"))
+        for mode in ("unicode_type", "paste"):
+            for script in (True, False):
+                self.log.clear()
+                with mock.patch.object(gui_assist, "_input_focus", side_effect=[(101, 777), (101, 888)]):
+                    result = (self.script(f"gui.input('hello',mode='{mode}')\ngui.press('enter')") if script else
+                              self.batch([{"action": "input", "mode": mode, "text": "hello", "on_error": "continue"},
+                                          {"action": "press", "key": "enter"}], stop_on_error=False))
+                self.assertEqual(result.get("error_code"), "TARGET_CHANGED", result)
+                self.assertTrue(result["do_not_retry"])
+                self.assertFalse(self.log, self.log)
+                gui_overlay.end_task(session_id="a", restore_focus=False)
+
+    def test_duplicate_key_down_cannot_renew_an_existing_hold(self):
+        self.assertTrue(mcp_server.gui_press("ctrl", session_id="a", action="down")["ok"])
+        for key in ("ctrl", "lctrl"):
+            blocked = mcp_server.gui_press(key, session_id="a", action="down")
+            self.assertEqual(blocked.get("error_code"), "KEY_BUSY", blocked)
+            self.assertTrue(blocked["do_not_retry"])
+        self.assertTrue(mcp_server.gui_press("ctrl", session_id="a", action="up")["ok"])
+        self.assertEqual(self.log, [("down", "a"), ("up", "a")])
+
+    def test_retired_manager_cannot_release_new_input_or_stop_new_children(self):
+        for previous in (None, "a"):
+            old = gui_overlay.SafetyOverlayManager()
+            self.patch(old, "_notify_ui")
+            signal = old._cancel_event
+            signal.input_owner = previous
+            with mock.patch.object(gui_overlay, "_MANAGER", new=old):
+                with gui_overlay.helper_reload():
+                    gui_overlay._MANAGER = self.mgr
+                self.log.clear()
+                self.assertTrue(mcp_server.gui_press("ctrl", session_id="a", action="down")["ok"])
+                killed = mock.Mock()
+                old._cleanup_after_cancel("manual_pause", [killed], signal)
+                killed.assert_not_called()
+                self.assertEqual(self.log, [("down", "a")])
+                self.assertTrue(mcp_server.gui_press("ctrl", action="up", session_id="a")["ok"])
+                gui_overlay.end_task(session_id="a", restore_focus=False)
+
+    def test_field_identity_applies_between_typing_and_a_separate_enter(self):
+        self.patch(gui_assist, "run_agent_desktop", side_effect=AssertionError("no driver"))
+        focus = [(101, 777)]
+        self.patch(gui_assist, "_input_focus", side_effect=lambda: focus[0])
+        for script in (True, False):
+            for changed in (True, False):
+                self.log.clear()
+                focus[0] = (101, 777)
+                def typed(value, **kw):
+                    kw["before_send"]()
+                    kw["on_sent"](len(value))
+                    if changed:
+                        focus[0] = (101, 888)
+                    return {"ok": True}
+                with mock.patch.object(win32_input, "type_unicode", side_effect=typed):
+                    result = (self.script("gui.input('hello',mode='unicode_type')\ngui.press('enter')") if script
+                              else self.batch([{"action": "input", "mode": "unicode_type", "text": "hello"},
+                                               {"action": "press", "key": "enter", "on_error": "continue"}],
+                                              stop_on_error=False))
+                if changed:
+                    self.assertEqual(result.get("error_code"), "TARGET_CHANGED", result)
+                    self.assertTrue(result["do_not_retry"])
+                    self.assertEqual(result.get("issued_count"), 5)
+                    self.assertFalse(self.log, self.log)
+                else:
+                    self.assertTrue(result.get("ok"), result)
+                    self.assertEqual(self.log, [("down", "a"), ("up", "a")])
+                gui_overlay.end_task(session_id="a", restore_focus=False)
+
+    def test_a_successful_tab_can_explicitly_select_the_next_field(self):
+        self.patch(gui_assist, "run_agent_desktop", side_effect=AssertionError("no driver"))
+        self.patch(win32_input, "type_unicode", return_value={"ok": True})
+        focus = [(101, 777)]
+        self.patch(gui_assist, "_input_focus", side_effect=lambda: focus[0])
+        keys = []
+        def send(items):
+            for item in items:
+                if not item.ki.dwFlags & win32_input.KEYEVENTF_KEYUP:
+                    keys.append(item.ki.wVk)
+                    if item.ki.wVk == 9:
+                        focus[0] = (101, 888)
+            return len(items)
+        self.patch(win32_input, "_send_inputs", side_effect=send)
+        result = self.script("gui.input('hello',mode='unicode_type')\ngui.press('tab')\ngui.press('enter')")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(keys, [9, 13])
+
+    def test_third_window_activated_during_a_bring_is_left_alone(self):
+        current = [74]
+        self.patch(desktop_scope, "foreground_window", side_effect=lambda: current[0])
+        self.patch(desktop_scope, "current_thread_id", return_value=9)
+        self.patch(desktop_scope, "window_thread", return_value=9)
+        self.patch(desktop_scope, "is_iconic", return_value=False)
+        self.patch(desktop_scope, "attach_thread_input", side_effect=AssertionError("no attach"))
+        self.patch(desktop_scope, "bring_window_to_top", side_effect=lambda hwnd: current.__setitem__(0, 123))
+        focus = self.patch(desktop_scope, "set_foreground_window")
+        with self.assertRaises(gui_overlay.TargetChangedError):
+            desktop_scope._activate_hwnd(78, 78, win32_input.check_activation)
+        focus.assert_not_called()
+        self.assertEqual(current, [123])
+
+    def test_explicit_focus_does_not_retry_after_takeover_during_settle(self):
+        current = [101]
+        self.patch(desktop_scope, "foreground_window", side_effect=lambda: current[0])
+        self.patch(gui_overlay, "foreground_identity", side_effect=lambda: (current[0], 21, 41))
+        self.patch(desktop_scope, "_is_target_or_owned_popup", return_value=False)
+        self.patch(desktop_scope, "is_minimized", return_value=False)
+        self.patch(self.mgr, "register_task_window")
+        driver = self.patch(mcp_server, "_driver", side_effect=AssertionError("no fallback permitted"))
+        def activate(wid):
+            current[0] = 202
+            return True
+        focus = self.patch(desktop_scope, "force_focus_window", side_effect=activate)
+        def switch(_):
+            if current[0] == 202:
+                current[0] = 303
+        self.patch(mcp_server.time, "sleep", side_effect=switch)
+        with self.assertRaises(gui_overlay.TargetChangedError):
+            mcp_server._ensure_foreground("w-202")
+        focus.assert_called_once_with("w-202")
+        driver.assert_not_called()
+        self.assertEqual(current[0], 303)
+
+    def test_switch_during_implicit_point_lookup_stops_before_the_first_activation(self):
+        current = [101]
+        self.patch(desktop_scope, "foreground_window", side_effect=lambda: current[0])
+        self.patch(gui_overlay, "foreground_identity", side_effect=lambda: (current[0], 21, 41))
+        self.patch(desktop_scope, "point_identity", return_value=(203, 21, 202, 21))
+        self.patch(desktop_scope, "_is_target_or_owned_popup", return_value=False)
+        self.patch(desktop_scope, "current_thread_id", return_value=17)
+        self.patch(desktop_scope, "window_thread", return_value=17)
+        self.patch(desktop_scope, "is_iconic", return_value=False)
+        self.patch(desktop_scope, "attach_thread_input", side_effect=AssertionError("no attach"))
+        self.patch(desktop_scope, "set_foreground_window", side_effect=AssertionError("no set"))
+        self.patch(desktop_scope, "bring_window_to_top", side_effect=AssertionError("no raise"))
+        click = self.patch(win32_input, "mouse_click", side_effect=AssertionError("no click"))
+        def activate(*a, **kw):
+            current[0] = 303
+            desktop_scope._activate_hwnd(202, 202, win32_input.check_activation)
+            self.fail("activation escaped its original foreground guard")
+        called = self.patch(desktop_scope, "activate_window_under_point", side_effect=activate)
+        for batch in (True, False):
+            current[0] = 101
+            result = (self.batch([{"action": "mouse_click", "x": 314, "y": 218}]) if batch
+                      else mcp_server.gui_mouse_click(314, 218, session_id="a"))
+            self.assertEqual(result.get("error_code"), "TARGET_CHANGED", result)
+            self.assertEqual(current[0], 303)
+            gui_overlay.end_task(session_id="a", restore_focus=False)
+        self.assertEqual(called.call_count, 2)
+        click.assert_not_called()
+
+    def test_hover_does_not_retarget_the_enter_after_text(self):
+        focus = [(101, 777)]
+        def hover(*args, **kwargs):
+            focus[0] = (101, 888)
+            return {"ok": True}
+        self.patch(gui_assist, "run_agent_desktop", side_effect=AssertionError("no driver"))
+        self.patch(gui_assist, "_input_focus", side_effect=lambda: focus[0])
+        self.patch(win32_input, "type_unicode", return_value={"ok": True})
+        self.patch(gui_overlay, "is_smooth_cursor", return_value=False)
+        moved = self.patch(mcp_server, "_driver", side_effect=hover)
+        for script in (True, False):
+            focus[0] = (101, 777)
+            result = (self.script("gui.input('hello',mode='unicode_type')\ngui.interact('hover',x=35,y=35)\ngui.press('enter')")
+                      if script else self.batch([{"action": "input", "mode": "unicode_type", "text": "hello"},
+                                                 {"action": "hover", "x": 35, "y": 35},
+                                                 {"action": "press", "key": "enter"}]))
+            self.assertEqual(result.get("error_code"), "TARGET_CHANGED", result)
+            self.assertEqual(result.get("issued_count"), 5)
+            self.assertFalse(self.log)
+            gui_overlay.end_task(session_id="a", restore_focus=False)
+        self.assertEqual(moved.call_count, 2)
+
+    def test_same_field_confirmed_with_uia_reference_alone(self):
+        meta = {"window_id": "w-101", "pid": 21, "role": "textfield", "uia_key": "field"}
+        window = {"id": "w-101", "pid": 21, "hwnd": 101}
+        self.patch(mcp_server, "_require_ref", return_value=meta)
+        self.patch(mcp_server, "_native_ref", return_value={"ok": True})
+        self.patch(mcp_server, "_ensure_foreground")
+        self.patch(desktop_scope, "inspect_window_by_id", return_value=window)
+        self.patch(desktop_scope, "require_foreground")
+        self.patch(gui_assist, "_input_focus", return_value=(101, 777))
+        self.patch(win32_input, "type_unicode", return_value={"ok": True})
+        def probe(action, row, *args):
+            self.assertIs(row, window)
+            return {"ok": True, "data": {"editable": True, "ready": True}}
+        status = self.patch(mcp_server, "_uia3_request", side_effect=probe)
+        for mode in ("unicode_type", "uia"):
+            status.reset_mock()
+            self.log.clear()
+            result = self.script(f"gui.input('hello',ref='@u1',mode='{mode}')\ngui.press('enter')")
+            self.assertTrue(result["ok"], result)
+            self.assertTrue(status.called)
+            self.assertEqual(self.log, [("down", "a"), ("up", "a")])
+            gui_overlay.end_task(session_id="a", restore_focus=False)
+
+    def test_uia_native_focus_is_checked_after_the_final_provider_probe(self):
+        focus = [(101, 777)]
+        self.patch(gui_assist, "_input_focus", side_effect=lambda: focus[0])
+        def probe():
+            return {"ok": True, "data": {"ready": True}}
+        def switch():
+            focus[0] = (101, 888)
+        field = mcp_server._Field("w-101", None, "@u1", probe, 5)
+        self.assertTrue(field.check())
+        steps = mcp_server._DesktopSteps("a", "confirm", False, False, 0)
+        steps.field = field
+        with mock.patch.object(gui_overlay, "check_input_signal", side_effect=switch), \
+                mock.patch.object(mcp_server._AUDIT_CTX, "segments", new=steps, create=True):
+            try:
+                result = mcp_server.gui_press("enter", session_id="a")
+            finally:
+                steps.close()
+        self.assertEqual(result.get("error_code"), "TARGET_CHANGED", result)
+        self.assertTrue(result["do_not_retry"])
+        self.assertFalse(self.log)
+
+    def test_changed_window_under_the_pointer_never_receives_activation(self):
+        self.patch(desktop_scope, "window_from_point", return_value=304)
+        self.patch(desktop_scope, "window_ancestor", return_value=303)
+        self.patch(desktop_scope, "normalize_top_level_hwnd", return_value=303)
+        self.patch(desktop_scope, "is_popup_or_menu_hwnd", return_value=False)
+        self.patch(desktop_scope, "is_shell_or_transient_hwnd", return_value=False)
+        self.patch(desktop_scope, "window_pid", return_value=31)
+        focus = self.patch(desktop_scope, "force_focus_window", side_effect=AssertionError("no activation"))
+        for expected in ((202, 21), (303, 21)):
+            result = desktop_scope.activate_window_under_point(10, 11, expected=expected)
+            self.assertEqual(result.get("reason"), "target_changed", result)
+        focus.assert_not_called()
+
+    def test_unconfirmed_window_focus_stops_before_an_implicit_key(self):
+        self.patch(mcp_server, "_window", return_value={"id": "w-202", "hwnd": 202, "pid": 22})
+        self.patch(desktop_scope, "_is_target_or_owned_popup", return_value=False)
+        self.patch(desktop_scope, "foreground_window", return_value=101)
+        for ok in (True, False):
+            self.patch(desktop_scope, "force_focus_window", return_value=ok)
+            self.patch(mcp_server, "_driver", return_value={"ok": ok})
+            for script in (True, False):
+                result = (self.script("gui.focus('w-202')\ngui.press('enter')") if script else
+                          self.batch([{"action": "focus", "window_id": "w-202", "on_error": "continue"},
+                                      {"action": "press", "key": "enter"}], stop_on_error=False))
+                self.assertEqual(result.get("error_code"), "TARGET_CHANGED", result)
+                self.assertTrue(result["do_not_retry"])
+                self.assertFalse(self.log)
+                gui_overlay.end_task(session_id="a", restore_focus=False)
+
+    def test_clear_must_not_send_a_followup_enter_to_another_field(self):
+        meta = {"window_id": "w-101", "pid": 21, "role": "textfield", "uia_key": "field"}
+        self.patch(mcp_server, "_require_ref", return_value=meta)
+        self.patch(mcp_server, "_window", return_value={"id": "w-101", "pid": 21, "hwnd": 101})
+        cleared = self.patch(mcp_server, "_native_ref", return_value={"ok": True, "data": {"action": "clear"}})
+        self.patch(gui_assist, "_input_focus", return_value=(101, 888))
+        self.patch(mcp_server, "_uia3_request", return_value={"ok": True, "data": {"ready": False}})
+        for script in (True, False):
+            result = (self.script("gui.input('',ref='@u1',mode='uia',clear=True)\ngui.press('enter')") if script else
+                      self.batch([{"action": "clear", "ref": "@u1"},
+                                  {"action": "press", "key": "enter", "on_error": "continue"}], stop_on_error=False))
+            self.assertEqual(result.get("error_code"), "TARGET_CHANGED", result)
+            self.assertTrue(result["do_not_retry"])
+            self.assertFalse(self.log)
+            gui_overlay.end_task(session_id="a", restore_focus=False)
+        self.assertEqual(cleared.call_count, 2)
+
+    def test_subsequent_implicit_text_does_not_bind_to_a_newly_focused_field(self):
+        focus = [(101, 777)]
+        self.patch(gui_assist, "_input_focus", side_effect=lambda: focus[0])
+        self.patch(gui_assist, "run_agent_desktop", side_effect=AssertionError("no driver"))
+        typed = self.patch(win32_input, "type_unicode", return_value={"ok": True})
+        def switch():
+            if typed.called:
+                focus[0] = (101, 888)
+        self.patch(mcp_server, "_require_desktop", side_effect=switch)
+        for script in (False, True):
+            typed.reset_mock()
+            focus[0] = (101, 777)
+            result = (self.script("gui.input('hello',mode='unicode_type')\ngui.input('second',mode='unicode_type')\ngui.press('enter')")
+                      if script else self.batch([{"action": "input", "mode": "unicode_type", "text": "hello"},
+                                                 {"action": "input", "mode": "unicode_type", "text": "second"},
+                                                 {"action": "press", "key": "enter"}]))
+            self.assertEqual(result.get("error_code"), "TARGET_CHANGED", result)
+            self.assertTrue(result["do_not_retry"])
+            typed.assert_called_once()
+            self.assertFalse(self.log)
+            gui_overlay.end_task(session_id="a", restore_focus=False)
+
+    def test_old_handoff_cannot_disarm_a_later_peer(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for action in ("suspend_task", "release_lease", "end_task"):
+                self.log.clear()
+                with self.mgr.tasks.call("a"), win32_input.input_request("a", lambda: None, lambda: None):
+                    fresh = pool.submit(mcp_server.gui_press, "ctrl", action="down", session_id="a").result(timeout=3)
+                    self.assertTrue(fresh["ok"], fresh)
+                    result = getattr(self.mgr, action)(session_id="a")
+                    self.assertEqual(result.get("error_code"), "INPUT_CHANGED", result)
+                    self.assertEqual(self.log, [("down", "a")])
+                self.assertTrue(mcp_server.gui_press("ctrl", action="up", session_id="a")["ok"])
+                gui_overlay.end_task(session_id="a", restore_focus=False)
+
+    def test_user_takeover_during_return_validation_or_activation_skips_restore(self):
+        m = self.mgr
+        current = [(11, 100, 200)]
+        profile = {"hwnd": 7, "pid": 20, "proc_create_time": 400}
+        self.patch(m, "_foreground_identity", side_effect=lambda: current[0])
+        self.patch(desktop_scope, "window_pid", return_value=20)
+        self.patch(desktop_scope, "get_process_create_time", return_value=400)
+        for at in ("validate", "native", "none"):
+            current[0] = (11, 100, 200)
+            def validate(_):
+                if at == "validate":
+                    current[0] = (303, 102, 202)
+                return "valid", 7
+            def restore(hwnd):
+                if at == "native":
+                    current[0] = (303, 102, 202)
+                gui_overlay.check_focus_return()
+                current[0] = (hwnd, 20, 400)
+                gui_overlay.check_focus_return()
+                return True
+            with m._lock:
+                m._guard_return_locked({"last_activated": current[0]}, profile, None)
+            with mock.patch.object(m, "_validate_origin_profile", side_effect=validate), \
+                    mock.patch.object(m, "_focus_restore_callback", side_effect=restore) as dispatch:
+                self.assertEqual(m._dispatch_focus_restore(7, sync=True, profiles=(profile,)), at == "none")
+                self.assertEqual(dispatch.called, at != "validate")
+                self.assertEqual(current[0][0], 7 if at == "none" else 303)
+
+    def test_no_window_driver_after_a_takeover_during_permission_repair(self):
+        current = [101]
+        self.patch(desktop_scope, "foreground_window", side_effect=lambda: current[0])
+        self.patch(desktop_scope, "_is_target_or_owned_popup", return_value=False)
+        spawn = self.patch(mcp_server.subprocess, "Popen", side_effect=AssertionError("no process"))
+        with mcp_server._activation("w-202"):
+            current[0] = 303
+            for method in ("restore", "focus-window"):
+                with self.assertRaises(gui_overlay.TargetChangedError):
+                    mcp_server._run_subprocess_json(["driver", method, "--window-id", "w-202"], 1, "retry")
+        spawn.assert_not_called()
+
+    def test_legacy_inline_enter_rechecks_the_native_child_at_dispatch(self):
+        field = [(101, 777)]
+        checked = []
+        def focus(ref):
+            checked.append(ref)
+            return True
+        def switch():
+            if checked:
+                field[0] = (101, 888)
+        self.patch(mcp_server, "_require_ref", return_value={})
+        self.patch(gui_assist, "_legacy_ref_focused", side_effect=focus)
+        self.patch(gui_assist, "_input_focus", side_effect=lambda: field[0])
+        self.patch(gui_overlay, "check_input_signal", side_effect=switch)
+        driver = self.patch(gui_assist, "run_agent_desktop", return_value={"ok": True})
+        result = mcp_server.gui_smart_input("hello", ref="@s1:e1", mode="uia", press_enter=True, session_id="a")
+        self.assertFalse(result["ok"], result)
+        self.assertTrue(result["value_written"] and result["do_not_retry"], result)
+        self.assertEqual(driver.call_count, 2)
+        self.assertTrue(checked)
+        self.assertFalse(self.log)
+
+    def test_vanished_focus_target_cannot_be_ignored_to_press_enter(self):
+        self.patch(desktop_scope, "inspect_window_by_id", return_value=None)
+        self.patch(desktop_scope, "foreground_window", return_value=101)
+        for reply in ({"ok": True, "data": {"windows": []}}, {"ok": False}, [],
+                      {"ok": True, "data": {"windows": [None]}}):
+            self.patch(mcp_server, "_driver", return_value=reply)
+            attempts = [
+                lambda: self.script("try:\n    gui.focus('w-202')\nexcept Exception:\n    pass\ngui.press('enter')"),
+                lambda: self.batch([{"action": "focus", "window_id": "w-202", "on_error": "continue"},
+                                    {"action": "press", "key": "enter"}], stop_on_error=False),
+                lambda: self.batch([{"action": "window_action", "op": "focus", "window_id": "w-202",
+                                     "on_error": "ignore"}, {"action": "press", "key": "enter"}]),
+            ]
+            for run in attempts:
+                result = run()
+                self.assertEqual(result.get("error_code"), "TARGET_CHANGED", result)
+                self.assertTrue(result["do_not_retry"])
+                self.assertFalse(self.log)
+                gui_overlay.end_task(session_id="a", restore_focus=False)
+
+    def test_legacy_enter_never_reactivates_a_window_after_user_takeover(self):
+        self.patch(mcp_server, "_window", return_value={"id": "w-101", "pid": 21, "hwnd": 101})
+        self.patch(mcp_server, "_resolve_root", return_value=({}, "w-101"))
+        self.patch(mcp_server, "_require_ref", return_value={"window_id": "w-101"})
+        self.patch(mcp_server, "_activate_target", return_value=False)
+        self.patch(gui_assist, "AGENT_DESKTOP_EXE", new=Path(__file__))
+        self.patch(gui_assist, "_input_focus", return_value=(101, 777))
+        self.patch(gui_assist, "_legacy_ref_focused", return_value=True)
+        self.patch(desktop_scope, "_is_target_or_owned_popup", return_value=False)
+        self.patch(self.mgr, "register_task_window")
+        current = [101]
+        self.patch(desktop_scope, "foreground_window", side_effect=lambda: current[0])
+        self.patch(gui_overlay, "foreground_identity", side_effect=lambda: (current[0], 21, 41))
+        for race in ("value", "repair"):
+            def repair(*a):
+                current[0] = 303
+                return True
+            def dispatch(cmd, **kwargs):
+                self.assertEqual(current[0], 101)
+                if "set-value" in cmd:
+                    if race == "value":
+                        current[0] = 303
+                    payload = {"ok": True}
+                else:
+                    self.assertIn("focus", cmd)
+                    payload = {"ok": False, "error": {"code": "INTERNAL", "message": "DACL"}}
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(payload).encode(), b"")
+            with mock.patch.object(gui_assist, "_harden_agent_desktop_home", side_effect=repair), \
+                    mock.patch.object(gui_assist.subprocess, "run", side_effect=dispatch) as driver:
+                for batch in (False, True):
+                    current[0] = 101
+                    driver.reset_mock()
+                    kw = dict(text="hello", mode="uia", press_enter=True, ref="@s1:e1", window_id="w-101")
+                    result = (self.batch([dict(action="input", **kw), {"action": "press", "key": "enter"}])
+                              if batch else mcp_server.gui_smart_input(session_id="a", **kw))
+                    self.assertEqual(result.get("error_code"), "TARGET_CHANGED", result)
+                    self.assertTrue(result.get("value_written") and result["do_not_retry"], result)
+                    self.assertEqual(driver.call_count, 1 if race == "value" else 2)
+                    self.assertFalse(self.log)
+                    self.assertEqual(current[0], 303)
+                    gui_overlay.end_task(session_id="a", restore_focus=False)
 
 
 if __name__ == "__main__":

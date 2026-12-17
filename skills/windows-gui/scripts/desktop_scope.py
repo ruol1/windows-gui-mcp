@@ -205,7 +205,6 @@ set_foreground_window = _bind(user32, "SetForegroundWindow", wintypes.BOOL, wint
 bring_window_to_top = _bind(user32, "BringWindowToTop", wintypes.BOOL, wintypes.HWND)
 show_window = _bind(user32, "ShowWindow", wintypes.BOOL, wintypes.HWND, ctypes.c_int)
 attach_thread_input = _bind(user32, "AttachThreadInput", wintypes.BOOL, wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
-keybd_event = _bind(user32, "keybd_event", None, ctypes.c_ubyte, ctypes.c_ubyte, wintypes.DWORD, ctypes.c_size_t)
 is_user_an_admin = _bind(shell32, "IsUserAnAdmin", wintypes.BOOL)
 is_iconic = _bind(user32, "IsIconic", wintypes.BOOL, wintypes.HWND)
 is_window = _bind(user32, "IsWindow", wintypes.BOOL, wintypes.HWND)
@@ -872,6 +871,7 @@ def _launch_exe_as_medium_user(
     *,
     creation_flags: int = 0,
     hide_window: bool = False,
+    check_dispatch=None,
 ) -> int | None:
     """
     When running inside an elevated (High Integrity) MCP daemon, spawn a normal desktop app
@@ -905,6 +905,8 @@ def _launch_exe_as_medium_user(
             si.dwFlags = 0x00000001  # STARTF_USESHOWWINDOW
             si.wShowWindow = 0       # SW_HIDE
         pi = _PROCESS_INFORMATION()
+        if check_dispatch:
+            check_dispatch()
         ok = _create_process_with_token(
             h_dup,
             0x00000001,  # LOGON_WITH_PROFILE
@@ -1096,7 +1098,8 @@ def _guard_browser_profile(target: Path, args: list[str]) -> None:
         ) from exc
 
 
-def launch_app(app: str, args: list[str] | None = None, as_admin: bool = False) -> tuple[int | None, str, str]:
+def launch_app(app: str, args: list[str] | None = None, as_admin: bool = False,
+               *, check_dispatch=None) -> tuple[int | None, str, str]:
     """
     Launch any installed app, .lnk shortcut, or URL cleanly.
     Returns (pid_or_none, resolved_target_str, launch_mode).
@@ -1112,6 +1115,8 @@ def launch_app(app: str, args: list[str] | None = None, as_admin: bool = False) 
         if extra_args:
             _guard_browser_profile(target, extra_args)
         if target.is_dir():
+            if check_dispatch:
+                check_dispatch()
             subprocess.Popen(
                 ["explorer.exe", str(target)],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -1119,25 +1124,33 @@ def launch_app(app: str, args: list[str] | None = None, as_admin: bool = False) 
             return None, str(target), "shell_folder"
         if target.suffix.casefold() == ".lnk":
             if elevated_now and not want_elevated:
+                if check_dispatch:
+                    check_dispatch()
                 subprocess.Popen(
                     ["explorer.exe", str(target)],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
                 return None, str(target), "shell_medium_lnk"
+            if check_dispatch:
+                check_dispatch()
             os.startfile(str(target))
             return None, str(target), "startfile_lnk"
 
         if elevated_now and not want_elevated:
-            pid = _launch_exe_as_medium_user(target, extra_args)
+            pid = _launch_exe_as_medium_user(target, extra_args, check_dispatch=check_dispatch)
             if pid is not None:
                 return pid, str(target), "medium_integrity_token"
             if not extra_args:
+                if check_dispatch:
+                    check_dispatch()
                 subprocess.Popen(
                     ["explorer.exe", str(target)],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
                 return None, str(target), "shell_medium_exe"
 
+        if check_dispatch:
+            check_dispatch()
         child = subprocess.Popen(
             [str(target), *extra_args],
             cwd=target.parent,
@@ -1149,11 +1162,15 @@ def launch_app(app: str, args: list[str] | None = None, as_admin: bool = False) 
 
     # URL or shell verb/URI scheme
     if elevated_now and not want_elevated and not extra_args:
+        if check_dispatch:
+            check_dispatch()
         subprocess.Popen(
             ["explorer.exe", str(target)],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         return None, str(target), "shell_medium_uri"
+    if check_dispatch:
+        check_dispatch()
     os.startfile(str(target))
     return None, str(target), "startfile"
 
@@ -1442,7 +1459,7 @@ def _is_target_or_owned_popup(owner_hwnd: int, fg_hwnd: int, *, verify=False) ->
         return False
 
 
-def force_focus_window(window_id: str) -> bool:
+def force_focus_window(window_id: str, *, check_dispatch=None) -> bool:
     """
     Robust Win32 foreground activation fallback when Windows ForegroundLockTimeout
     blocks ordinary focus-window calls. Uses AttachThreadInput + SetForegroundWindow,
@@ -1460,8 +1477,27 @@ def force_focus_window(window_id: str) -> bool:
                 focus_target = int(popup)
     except Exception:
         pass
+    if check_dispatch is None:
+        from win32_input import check_activation as check_dispatch
+    return _activate_hwnd(hwnd, focus_target, check_dispatch)
+
+
+def _activate_hwnd(hwnd, focus_target, check_dispatch):
+    """Focus without emitting system keys or retrying after a takeover."""
+    initial = foreground_window()
+
+    def guard():
+        check_dispatch()
+        # Restoration and BringWindowToTop may themselves give focus to the
+        # requested window. Never follow an unrelated transition with a retry.
+        if foreground_window() not in (initial, hwnd, focus_target):
+            from gui_overlay import TargetChangedError
+            raise TargetChangedError()
+
     if is_iconic(focus_target):
+        guard()
         show_window(focus_target, 9)  # SW_RESTORE
+        guard()
     fg_now = foreground_window()
     if fg_now == focus_target or (focus_target != hwnd and fg_now == hwnd):
         return True
@@ -1474,22 +1510,16 @@ def force_focus_window(window_id: str) -> bool:
     attached_tgt = False
     try:
         if fg_tid and fg_tid != cur_tid:
+            guard()
             attached_fg = bool(attach_thread_input(cur_tid, fg_tid, True))
         if tgt_tid and tgt_tid != cur_tid and tgt_tid != fg_tid:
+            guard()
             attached_tgt = bool(attach_thread_input(cur_tid, tgt_tid, True))
+        guard()
         bring_window_to_top(focus_target)
+        guard()
         set_foreground_window(focus_target)
-        if foreground_window() != focus_target:
-            # Brief Alt virtual key tap releases Windows ForegroundLockTimeout cleanly
-            keybd_event(0x12, 0, 0, 0)       # VK_MENU down
-            keybd_event(0x12, 0, 0x0002, 0)  # VK_MENU up
-            try:
-                import win32_input as _wi
-                _wi.mark_ai_input()
-            except Exception:
-                pass
-            bring_window_to_top(focus_target)
-            set_foreground_window(focus_target)
+        guard()
     finally:
         if attached_tgt:
             attach_thread_input(cur_tid, tgt_tid, False)
@@ -2321,6 +2351,7 @@ def activate_window_under_point(
     y: int,
     *,
     exclude_hwnds: set[int] | None = None,
+    expected: tuple[int, int] | None = None,
 ) -> dict:
     """
     Click activation guard: before sending a physical coordinate click at (x, y), ensure
@@ -2340,6 +2371,8 @@ def activate_window_under_point(
     if is_popup_or_menu_hwnd(root):
         return {"activated": False, "reason": "popup_or_menu", "window_id": f"w-{root}"}
     top = normalize_top_level_hwnd(root, exclude_hwnds=exclude_hwnds) or root
+    if expected and expected != (top, window_pid(top)):
+        return {"activated": False, "reason": "target_changed"}
     if is_shell_or_transient_hwnd(top, exclude_hwnds=exclude_hwnds):
         return {"activated": False, "reason": "shell_or_transient"}
 

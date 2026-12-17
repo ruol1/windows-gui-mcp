@@ -81,7 +81,9 @@ _TRAY_I18N: dict[str, dict[str, str]] = {
         "header_active": "● Windows GUI MCP v{ver} · {elev}",
         "enable_control": "开启 AI 控屏",
         "disable_control": "关闭 AI 控屏",
-        "mouse_override": "物理甩鼠接管（大幅移鼠自动停止）",
+        "foreground": "前台展示操作",
+        "background": "后台优先，仅必要时使用前台",
+        "mouse_override": "物理甩鼠接管（前台操作 1.6 秒后生效）",
         "stop_submenu": "停止电脑操控",
         "esc_single": "单击 ESC",
         "esc_double": "双击 ESC",
@@ -100,7 +102,9 @@ _TRAY_I18N: dict[str, dict[str, str]] = {
         "header_active": "● Windows GUI MCP v{ver} · {elev}",
         "enable_control": "Enable AI Control",
         "disable_control": "Disable AI Control",
-        "mouse_override": "Mouse Takeover (Stop on Large Move)",
+        "foreground": "Show actions in foreground",
+        "background": "Prefer background when available",
+        "mouse_override": "Mouse takeover after 1.6s in foreground",
         "stop_submenu": "Stop Desktop Control",
         "esc_single": "Single Esc",
         "esc_double": "Double Esc",
@@ -125,6 +129,8 @@ ID_ESC_DOUBLE = 1004
 ID_ESC_OFF = 1005
 ID_OPEN_AUDIT = 1006
 ID_QUIT_DAEMON = 1007
+ID_BACKGROUND = 1008
+ID_FOREGROUND = 1009
 
 TIMER_POLL_ID = 91
 TIMER_POLL_MS = 1200
@@ -477,6 +483,11 @@ class TrayIconManager:
                 tr["enable_control"] if disabled else tr["disable_control"],
             )
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
+            user32.AppendMenuW(hmenu, MF_STRING, ID_BACKGROUND, tr["background"])
+            user32.AppendMenuW(hmenu, MF_STRING, ID_FOREGROUND, tr["foreground"])
+            selected = ID_FOREGROUND if st.get("default_execution_mode") == "foreground" else ID_BACKGROUND
+            user32.CheckMenuRadioItem(hmenu, ID_BACKGROUND, ID_FOREGROUND, selected, MF_BYCOMMAND)
+            user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
             user32.AppendMenuW(
                 hmenu,
                 MF_STRING | (MF_CHECKED if mouse_ovr else 0),
@@ -521,6 +532,8 @@ class TrayIconManager:
             else:
                 gui_overlay.trigger_cancel("manual_pause", release_inputs=True)
             self._sync_icon()
+        elif cmd in (ID_BACKGROUND, ID_FOREGROUND):
+            gui_overlay.configure(execution_mode="foreground" if cmd == ID_FOREGROUND else "background")
         elif cmd == ID_TOGGLE_MOUSE_OVR:
             cur = bool(gui_overlay.status().get("mouse_override"))
             gui_overlay.configure(mouse_override=not cur)

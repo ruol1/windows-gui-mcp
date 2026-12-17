@@ -19,7 +19,8 @@ from ctypes import wintypes
 import math
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from contextlib import contextmanager
 from typing import Iterable
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -593,19 +594,128 @@ def validate_key_action(key, action, repeat, hold_ms):
     return _resolve_single_key(key)
 
 
+_request_owner = globals().get("_request_owner") or threading.local()
+
+
+@dataclass(eq=False)
+class _Flight:
+    active: bool = True
+    admitted: tuple | None = None
+    claimed: bool = False
+
+
+_INPUT_IN_USE = (object(),)
+
+
+def capture_inputs(session_id, *, nonblocking=False):
+    """Keep strong references so even a same-key replacement is distinguishable."""
+    if not _KEY_LOCK.acquire(blocking=not nonblocking):
+        return _INPUT_IN_USE
+    try:
+        # Button modifiers share the button's lifetime and its flight.
+        keys = (item for item in _HELD_KEYS.values()
+                if item[0] == session_id and not isinstance(item[1], _ButtonHold))
+        return tuple(keys) + tuple(hold for hold in _HELD_BUTTONS.values() if hold.session_id == session_id)
+    finally:
+        _KEY_LOCK.release()
+
+
+def admission_current(session_id):
+    flight = _flight()
+    if flight is None:
+        return True
+    if flight.admitted is _INPUT_IN_USE:
+        return False
+    actual = capture_inputs(session_id, nonblocking=True)
+    if actual is _INPUT_IN_USE:
+        return False
+    if flight.claimed:
+        # An action may yield its lease between steps. Never adopt a new
+        # DOWN from another request which finished while this one waited.
+        return all(getattr(item, "flight", None) is flight for item in actual)
+    return len(actual) == len(flight.admitted) and all(
+        a is b for a, b in zip(actual, flight.admitted))
+
+
+def _flight():
+    return getattr(_request_owner, "flight", None)
+
+
+def _peer_hold(item):
+    origin = getattr(item, "flight", None)
+    return bool(origin and origin.active and origin is not _flight())
+
+
+class _HeldKey(tuple):
+    """Only an explicit DOWN can be continued by a later request."""
+
+    def __new__(cls, session_id, scope, *, temporary=False):
+        entry = super().__new__(cls, (session_id, scope))
+        entry.flight = _flight()
+        entry.temporary = temporary
+        entry.closing = False
+        return entry
+
+    def releasable(self):
+        return (not self.temporary or self.closing) and not _peer_hold(self)
+
+
+@contextmanager
+def input_request(session_id, scope_provider, check, *, admitted=None, check_activation=None):
+    """Supply ownership to legacy helpers without changing their public API."""
+    previous = getattr(_request_owner, "current", None)
+    root = _flight() is None
+    if root:
+        initial = capture_inputs(session_id, nonblocking=True) if admitted is None else admitted
+        _request_owner.flight = _Flight(admitted=initial)
+    _request_owner.current = session_id, scope_provider, check, check_activation or check
+    try:
+        yield
+    finally:
+        if root:
+            _request_owner.flight.active = False
+            _request_owner.flight = None
+        _request_owner.current = previous
+
+
+def check_request():
+    """Called immediately before a non-keyboard side effect in the current request."""
+    request = getattr(_request_owner, "current", None)
+    if request and request[2] is not None:
+        request[2]()
+
+
+def check_activation():
+    """Activation itself changes the foreground. Still honour cancellation and deadlines."""
+    request = getattr(_request_owner, "current", None)
+    if request and request[3] is not None:
+        request[3]()
+
+
+def _input_defaults(session_id, scope, check):
+    current = getattr(_request_owner, "current", None)
+    if current is None:
+        return session_id or "default", scope, check
+    sid, scope_provider, edge, _ = current
+    return (session_id or sid, scope if scope is not None else scope_provider(), check or edge)
+
+
 def press_key(combo: str, repeat: int = 1, hold_ms: int = 0, *,
-              cancel_check=None, verify_target=None, session_id="default", scope=None) -> dict:
+              cancel_check=None, verify_target=None, session_id=None, scope=None, check_edge=None) -> dict:
     """Check the original recipient before each down. Releases never depend on focus."""
+    session_id, scope, check_edge = _input_defaults(session_id, scope, check_edge)
     mod_vks, main_vk, main_ext = validate_key_action(combo, "press", repeat, hold_ms)
     with _KEY_LOCK:
-        if _held_identity(main_vk, main_ext) in _HELD_KEYS or any(sid != session_id for sid, _ in _HELD_KEYS.values()):
+        if (input_blocked(session_id) or _held_identity(main_vk, main_ext) in _HELD_KEYS
+                or any(sid != session_id for sid, _ in _HELD_KEYS.values())):
             return _key_error("KEY_BUSY")
         needed = _new_modifiers(mod_vks)
     down = _kb_input(main_vk, extended=main_ext)
 
+    owner = _HeldKey(session_id, scope, temporary=True)
+
     def release(keys):
-        with _KEY_LOCK:
-            return _release_keys(keys, pending_owner=(session_id, scope))
+        return _release_owned_keys(owner, keys)
 
     held = []
     completed = 0
@@ -630,10 +740,13 @@ def press_key(combo: str, repeat: int = 1, hold_ms: int = 0, *,
     def send_down(item):
         if not valid():
             return "TARGET_CHANGED"
-        try:
-            _send_inputs([item])
-        except (OSError, RuntimeError):
-            return "ACTION_UNCERTAIN"
+        with _KEY_LOCK:
+            if check_edge:
+                check_edge()
+            try:
+                _tracked_key_down(item, owner)
+            except (OSError, RuntimeError):
+                return "ACTION_UNCERTAIN"
         return None
 
     try:
@@ -715,21 +828,38 @@ def _key_error(code="ACTION_UNCERTAIN"):
             "error": "A required key is already held." if code == "KEY_BUSY" else "Key input not confirmed."}
 
 
+def _tracked_key_down(item, owner):
+    identity = (item.ki.wVk, bool(item.ki.dwFlags & KEYEVENTF_EXTENDEDKEY))
+    with _KEY_LOCK:
+        try:
+            _send_inputs([item])
+        except (OSError, RuntimeError) as exc:
+            if getattr(exc, "sent", 0):
+                _HELD_KEYS.setdefault(identity, owner)
+            raise
+        _HELD_KEYS.setdefault(identity, owner)
+
+
+def _release_owned_keys(owner, keys):
+    with _KEY_LOCK:
+        # A delayed finally cannot release an identical key pressed after cancellation.
+        return _release_keys([key for key in keys if _HELD_KEYS.get(key) is owner])
+
+
 def key_down(key: str, *, session_id="default", scope=None, check_edge=None) -> dict:
     """Hold down a single key (pair with key_up to release)."""
     vk, _, ext = _resolve_single_key(key)
     with _KEY_LOCK:
-        if _HELD_BUTTONS or any(sid != session_id for sid, _ in _HELD_KEYS.values()):
+        if input_blocked(session_id) or _HELD_BUTTONS or any(sid != session_id for sid, _ in _HELD_KEYS.values()):
             return _key_error("KEY_BUSY")
-        if _held_identity(vk, ext) != (vk, ext):
+        if _held_identity(vk, ext) in _HELD_KEYS:
             return _key_error("KEY_BUSY")
         if check_edge:
             check_edge()
         try:
-            _send_inputs([_kb_input(vk, extended=ext)])
+            _tracked_key_down(_kb_input(vk, extended=ext), _HeldKey(session_id, scope))
         except (OSError, RuntimeError):
             return _key_error()
-        _HELD_KEYS.setdefault((vk, ext), (session_id, scope))
     return {"ok": True, "engine": "win32_sendinput", "action": "key_down", "key": key, "vk": vk}
 
 
@@ -739,13 +869,16 @@ def key_up(key: str, *, session_id="default", paired_only=False, scope=None) -> 
     with _KEY_LOCK:
         vk, ext = _held_identity(vk, ext)
         current = _HELD_KEYS.get((vk, ext))
-        if not current and paired_only:
-            return None
-        if current and (current[0] != session_id or isinstance(current[1], _ButtonHold)):
+        if not current:
+            if paired_only:
+                return None
+            return {"ok": False, "do_not_retry": True, "count": 0, "error_code": "NO_HELD_KEY",
+                    "error": "No matching key down for this session."}
+        if current[0] != session_id or not isinstance(current, _HeldKey) or not current.releasable():
             return _key_error("KEY_BUSY")
         if current and scope is not None:
             # This call takes responsibility for an earlier press if UP fails.
-            _HELD_KEYS[(vk, ext)] = (session_id, scope)
+            _HELD_KEYS[(vk, ext)] = _HeldKey(session_id, scope)
         if not _release_keys([(vk, ext)]):
             return _key_error()
     return {"ok": True, "engine": "win32_sendinput", "action": "key_up", "key": key, "vk": vk}
@@ -761,8 +894,12 @@ def _release_keys(keys, *, pending_owner=None):
             clean = False
         if pending_owner is None and not remaining:
             _HELD_KEYS.pop((vk, ext), None)
-        elif pending_owner and remaining:
-            _HELD_KEYS.setdefault((vk, ext), pending_owner)
+        elif remaining:
+            item = _HELD_KEYS.get((vk, ext), pending_owner)
+            if item and not isinstance(item[1], _ButtonHold):
+                if not isinstance(item, _HeldKey):
+                    item = _HELD_KEYS[(vk, ext)] = _HeldKey(*item)
+                item.closing = True
     return clean
 
 
@@ -778,6 +915,65 @@ def release_key_scope(scope, *, end_session=None, buttons_only=False) -> bool:
             if (hold.scope is scope or hold.session_id == end_session) and not _release_button(name):
                 clean = False
         return _release_keys(keys) and clean
+
+
+def capture_release(session_id, action, params, *, guard_gesture=False):
+    """Snapshot the exact UP counterpart before validating a batch/script step.
+
+    A malformed UP must never turn the next key into a shortcut. Compensation
+    cannot release an identical key or button acquired by a later operation.
+    """
+    value = params.get("action", "press" if action == "press" else "click")
+    up = isinstance(value, str) and value.strip().casefold() == "up"
+    keyboard = action == "key_up" or (action == "press" and (guard_gesture or value not in ("press", "down")))
+    mouse = action == "mouse_up" or (action == "mouse_click" and (guard_gesture or value not in ("click", "move", "down")))
+    if not keyboard and not mouse:
+        return None
+    key = owner = button = None
+    with _KEY_LOCK:
+        if not has_held_inputs(session_id):
+            return None
+        if not admission_current(session_id):
+            return lambda **kw: False if kw.get("mark_only") else _key_error("KEY_BUSY")
+        if keyboard and (up or action == "key_up"):
+            try:
+                vk, _, ext = _resolve_single_key(params.get("key"))
+                key = _held_identity(vk, ext)
+                item = _HELD_KEYS.get(key)
+                if isinstance(item, _HeldKey) and item[0] == session_id and item.releasable():
+                    owner = item
+            except Exception:
+                # Unsupported characters and bad tokens still require a stop.
+                pass
+        elif mouse and (up or action == "mouse_up"):
+            name = params.get("button", "left")
+            item = _HELD_BUTTONS.get(name.lower().strip()) if isinstance(name, str) else None
+            if item and item.session_id == session_id and not _peer_hold(item):
+                button = item
+
+    def abort(*, mark_only=False):
+        with _KEY_LOCK:
+            key_live = owner is not None and _HELD_KEYS.get(key) is owner and not _peer_hold(owner)
+            button_live = (button is not None and not _peer_hold(button)
+                           and any(h is button for h in _HELD_BUTTONS.values()))
+            if mark_only:
+                # Invalid wire requests must not inject an UP before validation.
+                if key_live:
+                    owner.closing = True
+                if button_live:
+                    button.closing = True
+                return key_live or button_live
+            clean = True
+            if key_live:
+                clean = _release_keys([key])
+            if button_live:
+                clean = release_held(button)
+        message = ("Stopped after an invalid input release. Check the held input before continuing."
+                   if clean else "Could not confirm release of held input.")
+        return {"ok": False, "do_not_retry": True, "retryable": False, "partial_execution": True,
+                "error_code": "INPUT_PAIR_INTERRUPTED" if clean else "ACTION_UNCERTAIN",
+                "message": message, "error": message}
+    return abort
 
 
 def release_session_inputs(session_id) -> bool:
@@ -823,7 +1019,7 @@ def type_unicode(
     *,
     before_send=None,
     on_sent=None,
-    session_id="default",
+    session_id=None,
     scope=None,
 ) -> dict:
     """
@@ -836,6 +1032,7 @@ def type_unicode(
     if not 0 <= delay_ms <= 500:
         raise ValueError("delay_ms must be between 0 and 500.")
 
+    session_id, scope, edge = _input_defaults(session_id, scope, None)
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     effective_delay_ms = _effective_unicode_delay_ms(normalized, delay_ms)
     char_count = 0
@@ -844,11 +1041,14 @@ def type_unicode(
         if events:
             if before_send:
                 before_send()
-            try:
-                _send_inputs(events)
-            except (OSError, RuntimeError) as exc:
-                _release_partial_text(events, getattr(exc, "sent", 0), session_id, scope)
-                raise
+            with _KEY_LOCK:
+                if edge:
+                    edge()
+                try:
+                    _send_inputs(events)
+                except (OSError, RuntimeError) as exc:
+                    _release_partial_text(events, getattr(exc, "sent", 0), session_id, scope)
+                    raise
             if on_sent:
                 on_sent(char_count)
 
@@ -954,6 +1154,11 @@ def _move_pointer_abs(x: int, y: int, *, before_send=None):
     nx, ny = _abs_virtual_coords(x, y, strict=before_send is not None)
     if before_send is not None:
         before_send()
+    # Native motion, including every point of a glide or drag, is just as
+    # deadline-sensitive as the following button press. UP never moves here.
+    request = getattr(_request_owner, "current", None)
+    if request and request[2] is not before_send:
+        request[2]()
     _send_inputs(
         [
             INPUT(
@@ -1069,6 +1274,7 @@ class _ButtonHold:
     target: dict | None
     closing: bool = False
     button_released: bool = False
+    flight: _Flight | None = field(default_factory=_flight)
 
 
 def has_held_button():
@@ -1081,6 +1287,52 @@ def held_button(button=None):
         if button is None:
             return next(iter(_HELD_BUTTONS.values()), None)
         return _HELD_BUTTONS.get(button)
+
+
+def claim_input():
+    """Transfer an earlier DOWN to the request actually using it, under the sequence lock."""
+    request = getattr(_request_owner, "current", None)
+    if not request:
+        return True
+    sid = request[0]
+    with _KEY_LOCK:
+        if not admission_current(sid) or input_blocked(sid, releasing=True):
+            return False
+        _flight().claimed = True
+        _flight().admitted = None
+        for item in _HELD_KEYS.values():
+            if isinstance(item, _HeldKey) and item[0] == sid:
+                item.flight = _flight()
+        for hold in _HELD_BUTTONS.values():
+            if hold.session_id == sid:
+                hold.flight = _flight()
+        return True
+
+
+def fence_script_input(session_id, valid):
+    """A Python exception can occur while evaluating arguments, before the tool wrapper."""
+    with _KEY_LOCK:
+        if not has_held_inputs(session_id) or not admission_current(session_id) or not valid(session_id):
+            return False
+        for entry in _HELD_KEYS.values():
+            if isinstance(entry, _HeldKey) and entry[0] == session_id and entry.releasable():
+                entry.closing = True
+        for hold in _HELD_BUTTONS.values():
+            if hold.session_id == session_id and not _peer_hold(hold):
+                hold.closing = True
+        return True
+
+
+def input_blocked(session_id, *, releasing=False):
+    """Active peers and failed releases cannot be reused as modifiers."""
+    with _KEY_LOCK:
+        if (any(item[0] == session_id and _peer_hold(item) for item in _HELD_KEYS.values())
+                or any(h.session_id == session_id and _peer_hold(h) for h in _HELD_BUTTONS.values())):
+            return "KEY_BUSY"
+        if not releasing and any(item[0] == session_id and getattr(item, "closing", False)
+                                 for item in _HELD_KEYS.values()):
+            return "ACTION_UNCERTAIN"
+        return None
 
 
 def has_held_inputs(session_id):
@@ -1133,7 +1385,7 @@ def move_held(target, x, y, check_edge):
 def release_held(entry):
     with _KEY_LOCK:
         for button, current in _HELD_BUTTONS.items():
-            if current is entry:
+            if current is entry and not _peer_hold(entry) and admission_current(entry.session_id):
                 return _release_button(button)
         return False
 
@@ -1147,12 +1399,14 @@ def mouse_up(
     button = button.strip().lower()
     _button_spec(button)
     entry = held_button(button)
-    if not entry or entry.session_id != session_id:
+    if not entry or entry.session_id != session_id or _peer_hold(entry):
         return {"ok": False, "error_code": "BUTTON_BUSY" if entry else "NO_HELD_BUTTON",
                 "error": "No matching mouse down for this session.", "do_not_retry": True}
     valid = True
     try:
-        if position:
+        if entry.closing:
+            valid = False  # Cleanup only. Never move a button after an invalid UP.
+        elif position:
             valid = position(entry.target)
         elif x is not None and y is not None:
             _move_pointer_abs(x, y)
@@ -1175,11 +1429,12 @@ def mouse_click(
     smooth_ms: int = 0,
     settle_ms: int = 0,
     cancel_check=None,
-    *, verify_positioned=None, session_id="default", scope=None, hold=False, target=None, check_edge=None,
+    *, verify_positioned=None, session_id=None, scope=None, hold=False, target=None, check_edge=None,
 ) -> dict:
     """Click a screen point. With verify_positioned the caller already moved
     the cursor. Never pull it back if the user takes over during the pause.
     """
+    session_id, scope, check_edge = _input_defaults(session_id, scope, check_edge)
     if count not in (1, 2, 3):
         raise ValueError("Click count must be 1, 2, or 3.")
     if hold and count != 1:
@@ -1188,7 +1443,7 @@ def mouse_click(
     down_flag, up_flag, mdata = _button_spec(button)
     mod_vks = resolve_modifier_vks(modifiers)
     with _KEY_LOCK:
-        if _HELD_BUTTONS or any(sid != session_id for sid, _ in _HELD_KEYS.values()):
+        if input_blocked(session_id) or _HELD_BUTTONS or any(sid != session_id for sid, _ in _HELD_KEYS.values()):
             return _key_error("KEY_BUSY")
         mod_vks = _new_modifiers(mod_vks)
 
@@ -1198,7 +1453,7 @@ def mouse_click(
         else:
             if cancel_check is not None:
                 cancel_check()
-            _move_pointer_abs(x, y)
+            _move_pointer_abs(x, y, before_send=check_edge)
     time.sleep(0.012)
 
     def check_target():
@@ -1215,6 +1470,7 @@ def mouse_click(
         cancel_check()
     completed = 0
     held = []
+    owner = _HeldKey(session_id, scope, temporary=True)
     pair = [INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=mdata, dwFlags=flag,
                                                   time=0, dwExtraInfo=0)) for flag in (down_flag, up_flag)]
     error = None
@@ -1229,7 +1485,7 @@ def mouse_click(
                 if check_edge:
                     check_edge()
                 try:
-                    _send_inputs([_kb_input(vk, False)])
+                    _tracked_key_down(_kb_input(vk, False), owner)
                 except (OSError, RuntimeError):
                     if not verify_positioned:
                         raise
@@ -1254,7 +1510,10 @@ def mouse_click(
                         check_edge()
                     try:
                         _send_inputs(pair[:1])
-                    except (OSError, RuntimeError):
+                    except (OSError, RuntimeError) as exc:
+                        if getattr(exc, "sent", 0):
+                            _HELD_BUTTONS[button] = _ButtonHold(session_id, scope, target, closing=True)
+                            _release_button(button)
                         error = failed("ACTION_UNCERTAIN", "Mouse down not confirmed.")
                         break
                     entry = _ButtonHold(session_id, scope, target)
@@ -1264,19 +1523,20 @@ def mouse_click(
                     held.clear()
                 completed += 1
                 break
-            try:
-                _send_inputs(pair)
-            except (OSError, RuntimeError) as exc:
-                if getattr(exc, "sent", 0) == 1:
-                    # Only DOWN was accepted. Never repeat it.
-                    try:
-                        _send_inputs(pair[1:])
-                    except (OSError, RuntimeError):
-                        pass
-                if not verify_positioned:
-                    raise
-                error = failed("ACTION_UNCERTAIN", "Mouse input was not fully confirmed.")
-                break
+            with _KEY_LOCK:
+                if check_edge:
+                    check_edge()
+                try:
+                    _send_inputs(pair)
+                except (OSError, RuntimeError) as exc:
+                    if getattr(exc, "sent", 0) == 1:
+                        # The button went down. Keep a record if the emergency UP fails.
+                        _HELD_BUTTONS[button] = _ButtonHold(session_id, scope, target, closing=True)
+                        _release_button(button)
+                    if not verify_positioned:
+                        raise
+                    error = failed("ACTION_UNCERTAIN", "Mouse input was not fully confirmed.")
+                    break
             completed += 1
             if completed < count:
                 time.sleep(0.045)
@@ -1284,7 +1544,7 @@ def mouse_click(
         if held:
             time.sleep(0.015)
             with _KEY_LOCK:
-                released = _release_keys([(vk, vk in EXTENDED_VKS) for vk in held], pending_owner=(session_id, scope))
+                released = _release_owned_keys(owner, [(vk, vk in EXTENDED_VKS) for vk in held])
             if not released:
                 if not verify_positioned:
                     raise RuntimeError("Modifier release was not fully confirmed.")
@@ -1304,8 +1564,21 @@ def mouse_click(
     }
 
 
-def _release_modifiers(held: list[int]) -> bool:
-    return _release_inputs([_kb_input(vk, True) for vk in reversed(held)])
+def _release_modifiers(owner, held: list[int]) -> bool:
+    """Preserve batched key-up ordering and retain only the missing suffix."""
+    with _KEY_LOCK:
+        keys = [(vk, vk in EXTENDED_VKS) for vk in reversed(held)]
+        keys = [k for k in keys if _HELD_KEYS.get(k) is owner]
+        remaining = []
+        clean = _release_inputs([_kb_input(vk, True, ext) for vk, ext in keys], remaining)
+        missing = {(item.ki.wVk, bool(item.ki.dwFlags & KEYEVENTF_EXTENDEDKEY)) for item in remaining}
+        for key in keys:
+            if _HELD_KEYS.get(key) is owner:
+                if key in missing:
+                    owner.closing = True
+                else:
+                    del _HELD_KEYS[key]
+        return clean
 
 
 def _release_inputs(pending: list[INPUT], remaining=None) -> bool:
@@ -1338,10 +1611,13 @@ def mouse_wheel(
     dx: int = 0,
     dy: int = 0,
     modifiers: Iterable[str] | None = None,
-    *, cancel_check=None, verify_positioned=None,
+    *, cancel_check=None, verify_positioned=None, check_edge=None, session_id="default", scope=None,
 ) -> dict:
     """Verify the wheel target after moving, before modifiers and before each notch."""
-    mod_vks = resolve_modifier_vks(modifiers)
+    if blocked := input_blocked(session_id):
+        return _key_error(blocked)
+    mod_vks = _new_modifiers(resolve_modifier_vks(modifiers))
+    owner = _HeldKey(session_id, scope, temporary=True)
     completed = 0
     held = []
 
@@ -1369,12 +1645,15 @@ def mouse_wheel(
         for vk in mod_vks:
             if cancel_check:
                 cancel_check()
-            try:
-                _send_inputs([_kb_input(vk, False)])
-            except (OSError, RuntimeError):
-                error = failed()
-                break
-            held.append(vk)
+            with _KEY_LOCK:
+                if check_edge:
+                    check_edge()
+                try:
+                    _tracked_key_down(_kb_input(vk), owner)
+                except (OSError, RuntimeError):
+                    error = failed()
+                    break
+                held.append(vk)
         if held:
             time.sleep(0.015)
         for n, flag in ((dy, MOUSEEVENTF_WHEEL), (dx, MOUSEEVENTF_HWHEEL)):
@@ -1394,7 +1673,7 @@ def mouse_wheel(
                 completed += 1
                 time.sleep(0.012)
     finally:
-        if not _release_modifiers(held):
+        if not _release_modifiers(owner, held):
             error = failed()
     if error:
         return error
@@ -1418,6 +1697,7 @@ def mouse_drag_path(
     modifiers: Iterable[str] | None = None,
     cancel_check=None,
     *, already_positioned=False, verify_positioned=None, verify_destination=None,
+    check_edge=None, session_id="default", scope=None,
 ) -> dict:
     """
     Smoothly drag through 2 or more physical screen waypoints [(x1, y1), (x2, y2), ...].
@@ -1431,7 +1711,10 @@ def mouse_drag_path(
         raise ValueError("duration_ms must be between 50 and 10000.")
 
     down_flag, up_flag, mdata = _button_spec(button)
-    mod_vks = resolve_modifier_vks(modifiers)
+    if blocked := input_blocked(session_id):
+        return _key_error(blocked)
+    mod_vks = _new_modifiers(resolve_modifier_vks(modifiers))
+    owner = _HeldKey(session_id, scope, temporary=True)
 
     # Calculate segment lengths to distribute interpolation steps smoothly
     seg_lengths = [
@@ -1481,24 +1764,36 @@ def mouse_drag_path(
     try:
         for vk in mod_vks:
             check()
-            try:
-                _send_inputs([_kb_input(vk, False)])
-            except (OSError, RuntimeError):
-                error = failed()
-                break
-            held.append(vk)
+            with _KEY_LOCK:
+                if check_edge:
+                    check_edge()
+                try:
+                    _tracked_key_down(_kb_input(vk), owner)
+                except (OSError, RuntimeError):
+                    error = failed()
+                    break
+                held.append(vk)
         if held and not error:
             time.sleep(0.015)
             if not positioned():
                 error = failed("TARGET_CHANGED")
         if not error:
             check()
-            try:
-                _send_inputs([mouse(down_flag)])
-                pressed = True
-            except (OSError, RuntimeError):
-                error = failed()
-        if pressed:
+            with _KEY_LOCK:
+                if check_edge:
+                    check_edge()
+                if _HELD_BUTTONS:
+                    return _key_error("BUTTON_BUSY")
+                entry = _ButtonHold(session_id, scope, None, closing=True)
+                try:
+                    _send_inputs([mouse(down_flag)])
+                    pressed = True
+                except (OSError, RuntimeError) as exc:
+                    pressed = bool(getattr(exc, "sent", 0))
+                    error = failed()
+                if pressed:
+                    _HELD_BUTTONS[button] = entry
+        if pressed and not error:
             time.sleep(0.025)
             per_step_s = max(0.002, duration_ms / 1000.0 / len(interpolated))
             for px, py in interpolated:
@@ -1518,17 +1813,11 @@ def mouse_drag_path(
     finally:
         try:
             if pressed:
-                # Only retry an unsent button-up. Never repeat the press or motion.
-                for _ in range(2):
-                    try:
-                        _send_inputs([mouse(up_flag)])
-                        break
-                    except (OSError, RuntimeError) as exc:
+                with _KEY_LOCK:
+                    if _HELD_BUTTONS.get(button) is entry and not _release_button(button):
                         error = failed()
-                        if getattr(exc, "sent", 0):
-                            break
         finally:
-            if not _release_modifiers(held):
+            if not _release_modifiers(owner, held):
                 error = failed()
     if error:
         return error
@@ -1545,59 +1834,26 @@ def mouse_drag_path(
     }
 
 
-def release_all_inputs(*, active=None) -> dict:
-    """
-    Emergency safety cleanup: release any depressed modifier keys (Ctrl/Shift/Alt/Win)
-    or mouse buttons (left/right/middle) so an emergency Esc stop never leaves stuck keys.
-    """
-    get_key = user32.GetAsyncKeyState
-    get_key.argtypes = [ctypes.c_int]
-    get_key.restype = ctypes.c_short
-
-    mod_vks = [
-        (0xA2, "lctrl"), (0xA3, "rctrl"), (0x11, "ctrl"),
-        (0xA0, "lshift"), (0xA1, "rshift"), (0x10, "shift"),
-        (0xA4, "lalt"), (0xA5, "ralt"), (0x12, "alt"),
-        (0x5B, "lwin"), (0x5C, "rwin"),
-    ]
-    mouse_checks = [
-        (0x01, MOUSEEVENTF_LEFTUP, "left"),
-        (0x02, MOUSEEVENTF_RIGHTUP, "right"),
-        (0x04, MOUSEEVENTF_MIDDLEUP, "middle"),
-    ]
-    released_keys: list[str] = []
-    released_buttons: list[str] = []
-    events: list[INPUT] = []
-
+def release_all_inputs(*, active=None, session_id=None) -> dict:
+    """Release only inputs we actually injected. Physical state has no owner information."""
+    released_buttons = []
     with _KEY_LOCK:
         if active is not None and not active():
             return {"ok": True, "released_keys": [], "released_buttons": []}
-        tracked_keys = {_LEFT_ALIAS.get(vk, vk) for vk, _ in _HELD_KEYS}
-        tracked_buttons = set(_HELD_BUTTONS)
-        keys = [key for key, (_, owner) in _HELD_KEYS.items() if not isinstance(owner, _ButtonHold)]
+        keys = {key: record for key, record in _HELD_KEYS.items()
+                if session_id is None or record[0] == session_id}
+        buttons = {name: entry for name, entry in _HELD_BUTTONS.items()
+                   if session_id is None or entry.session_id == session_id}
         clean = True
-        for name in list(_HELD_BUTTONS):
+        for name in buttons:
             if not _release_button(name):
                 clean = False
             if name not in _HELD_BUTTONS:
                 released_buttons.append(name)
-        clean = _release_keys(keys) and clean
-        pending_buttons = _HELD_BUTTONS.copy()
-        pending_keys = {key: _HELD_KEYS[key] for key in keys if key in _HELD_KEYS}
-
-        for vk, label in mod_vks:
-            if _LEFT_ALIAS.get(vk, vk) not in tracked_keys and get_key(vk) & 0x8000:
-                events.append(_kb_input(vk, key_up=True))
-                released_keys.append(label)
-        for vk, up_flag, label in mouse_checks:
-            if label not in tracked_buttons and get_key(vk) & 0x8000:
-                events.append(INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=up_flag)))
-                released_buttons.append(label)
-        if events:
-            try:
-                _send_inputs(events)
-            except Exception:
-                clean = False
+        ordinary = [k for k, (_, owner) in keys.items() if not isinstance(owner, _ButtonHold)]
+        clean = _release_keys(ordinary) and clean
+        pending_buttons = {name: entry for name, entry in buttons.items() if _HELD_BUTTONS.get(name) is entry}
+        pending_keys = {key: keys[key] for key in ordinary if _HELD_KEYS.get(key) is keys[key]}
 
     # A stop has discarded the old lease. Retry *only* its outstanding
     # records, never a new press of the same key, even in the same session.
@@ -1606,6 +1862,8 @@ def release_all_inputs(*, active=None) -> dict:
             break
         time.sleep(delay)
         with _KEY_LOCK:
+            if active is not None and not active():
+                break
             for name, entry in list(pending_buttons.items()):
                 if _HELD_BUTTONS.get(name) is entry:
                     _release_button(name)
@@ -1616,6 +1874,9 @@ def release_all_inputs(*, active=None) -> dict:
             _release_keys([k for k, entry in pending_keys.items() if _HELD_KEYS.get(k) is entry])
             pending_keys = {k: v for k, v in pending_keys.items() if _HELD_KEYS.get(k) is v}
 
+    with _KEY_LOCK:
+        released_keys = [next((name for name, code in VK_MAP.items() if code == k[0]), f"vk_{k[0]}")
+                         for k, record in keys.items() if _HELD_KEYS.get(k) is not record]
     return {
         "ok": clean,
         "released_keys": released_keys,

@@ -268,11 +268,15 @@ def open_shell_surface(surface: str, driver_fn: Callable[..., dict]) -> dict[str
     s = surface.strip().lower()
     if s == "action-center":
         res = win32_input.press_key("win+n")
+        if not res.get("ok"):
+            return {**res, "surface": s}
         time.sleep(0.35)
         return {"ok": bool(res.get("ok")), "surface": "action-center", "method": "win32_hotkey_win_n", "press": res}
 
     if s == "quick-settings":
         res = win32_input.press_key("win+a")
+        if not res.get("ok"):
+            return {**res, "surface": s}
         time.sleep(0.35)
         return {"ok": bool(res.get("ok")), "surface": "quick-settings", "method": "win32_hotkey_win_a", "press": res}
 
@@ -288,6 +292,8 @@ def open_shell_surface(surface: str, driver_fn: Callable[..., dict]) -> dict[str
             )
             if chevron:
                 click_res = driver_fn("click", chevron["ref_id"])
+                if click_res.get("do_not_retry"):
+                    return {**click_res, "surface": s}
                 if click_res.get("ok"):
                     time.sleep(0.25)
                     return {
@@ -303,6 +309,8 @@ def open_shell_surface(surface: str, driver_fn: Callable[..., dict]) -> dict[str
                     cx = int(round(float(b["x"]) + float(b["width"]) / 2))
                     cy = int(round(float(b["y"]) + float(b["height"]) / 2))
                     mc = win32_input.mouse_click(cx, cy)
+                    if not mc.get("ok"):
+                        return {**mc, "surface": s}
                     time.sleep(0.25)
                     return {
                         "ok": bool(mc.get("ok")),
@@ -316,14 +324,18 @@ def open_shell_surface(surface: str, driver_fn: Callable[..., dict]) -> dict[str
 
     # start-menu, taskbar, system-tray
     res = driver_fn("--headed", "open-system-surface", "--surface", s)
-    if res.get("ok"):
+    if res.get("ok") or res.get("do_not_retry"):
         return res
     if s == "start-menu":
         pr = win32_input.press_key("win")
+        if not pr.get("ok"):
+            return {**pr, "surface": s}
         time.sleep(0.30)
         return {"ok": bool(pr.get("ok")), "surface": "start-menu", "method": "win32_hotkey_win", "driver_error": res.get("error")}
     if s == "system-tray":
         pr = win32_input.press_key("win+b")
+        if not pr.get("ok"):
+            return {**pr, "surface": s}
         time.sleep(0.20)
         return {"ok": bool(pr.get("ok")), "surface": "system-tray", "method": "win32_hotkey_win_b", "driver_error": res.get("error")}
     return res
@@ -494,6 +506,8 @@ def switch_virtual_desktop(direction: str) -> dict[str, Any]:
     if d not in mapping:
         raise ValueError("direction must be one of: left, right, new, close, overview.")
     res = win32_input.press_key(mapping[d])
+    if not res.get("ok"):
+        return {**res, "action": "switch_desktop", "direction": d}
     return {"ok": bool(res.get("ok")), "action": "switch_desktop", "direction": d, "shortcut": mapping[d]}
 
 

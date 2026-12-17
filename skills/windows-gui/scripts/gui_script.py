@@ -32,9 +32,11 @@ import json
 import math
 import re
 import sys
+import opcode
 import threading
 import time
 import traceback
+from contextlib import contextmanager
 from typing import Any, Callable
 
 import gui_overlay
@@ -127,6 +129,7 @@ _BLOCKED_BUILTIN_CALLS = frozenset({
 _SCRIPT_FILENAME = "<gui_script>"
 _LAST_EXPR_VAR = "__gui_script_last_expr__"
 _RETURN_SIG_NAME = "__gui_script_return__"
+_FINALLY_CHECK_NAME = "__gui_script_check_finally__"
 
 
 # ---------------------------------------------------------------------------
@@ -340,11 +343,51 @@ _ACTIVE_BOUNDS_RESOLVER: dict[int, Callable[[str], dict[str, Any] | None]] = {}
 _ACTIVE_CALL = threading.local()
 
 
+def _active_sleep(seconds):
+    # Aliases retained in the session must use this run's lease and deadline.
+    facade = getattr(_ACTIVE_CALL, "facade", None)
+    if facade is None:
+        raise RuntimeError("Sleep requires an active script.")
+    facade.sleep(float(seconds))
+
+
 def note_input_progress(count):
     """Keep only the completed character count for this action, never its text."""
     run = getattr(_ACTIVE_CALL, "facade", None)
     if run is not None:
         run._input_count = count
+
+
+def remaining_lease_wait(requested):
+    run = getattr(_ACTIVE_CALL, "facade", None)
+    if run is None:
+        return requested
+    check_dispatch_deadline()
+    default = gui_overlay.default_lease_wait_ms() if requested is None else requested
+    return max(0, min(default, int(run._remaining_s() * 1000)))
+
+
+def bounded_delay(seconds):
+    run = getattr(_ACTIVE_CALL, "facade", None)
+    return seconds if run is None else max(0, min(seconds, run._remaining_s()))
+
+
+def check_dispatch_deadline(*, possibly_sent=False):
+    """Recheck after waiting for a lease, before the first side effect."""
+    run = getattr(_ACTIVE_CALL, "facade", None)
+    if run is None:
+        return
+    if run._halt_payload is not None:
+        raise ScriptCancelledError(run._halt_payload)
+    run._on_check_cancelled()
+    if run._remaining_s() <= 0:
+        exc = ScriptTimeoutError(run._timeout_s, (time.perf_counter() - run._t0) * 1000.0)
+        run._halt_payload = dict(ok=False, error_code="SCRIPT_TIMEOUT", message=str(exc),
+                                 do_not_retry=True, retryable=False)
+        if possibly_sent:
+            run._halt_payload.update(error_code="ACTION_UNCERTAIN", partial_execution=True,
+                                     message="The deadline passed during dispatch. Check the result before continuing.")
+        raise exc
 
 
 def check_input_deadline():
@@ -750,6 +793,18 @@ class _ScriptASTValidatorAndRewriter(ast.NodeTransformer):
             node.type = ast.Name(id="Exception", ctx=ast.Load())
         return self.generic_visit(node)
 
+    def visit_Try(self, node):
+        self.generic_visit(node)
+        if node.finalbody:
+            # CPython disables tracing if the trace function raises. Recheck
+            # before entering cleanup, even in functions saved by a prior run.
+            guard = ast.Expr(value=ast.Call(func=ast.Name(id=_FINALLY_CHECK_NAME, ctx=ast.Load()),
+                                           args=[], keywords=[]))
+            node.finalbody.insert(0, ast.copy_location(guard, node.finalbody[0]))
+        return node
+
+    visit_TryStar = visit_Try
+
     def visit_Return(self, node: ast.Return):
         self.generic_visit(node)
         if self._func_depth == 0:
@@ -889,6 +944,7 @@ _INTERNAL_NS_KEYS = frozenset({
     "gui",
     _LAST_EXPR_VAR,
     _RETURN_SIG_NAME,
+    _FINALLY_CHECK_NAME,
     *ALLOWED_MODULES,
 })
 
@@ -1248,6 +1304,66 @@ class OfficeFacade:
         return self.call("ppt_save", presentation=presentation, file_path=file_path, save_as=save_as, **kwargs)
 
 
+def _live_method(method):
+    """Bound aliases retained by scripts always use the current budget and resources."""
+    gesture = method.__name__ in ("press", "mouse_click")
+    names = tuple(inspect.signature(method).parameters)[1:] if gesture else ()
+
+    @functools.wraps(method)
+    def call(self, *args, **kwargs):
+        active = getattr(_ACTIVE_CALL, "facade", None)
+        run = active if active is not None else self
+        if active is not None and run._halt_payload is not None:
+            raise ScriptCancelledError(run._halt_payload)
+        abort = None
+        if gesture:
+            import win32_input
+            positional = dict(zip(names, args))
+            params = {**positional, **kwargs}
+            # An invalid argument list can mention an UP twice. Never let
+            # Python's binding error erase a request to release a modifier.
+            target = "key" if method.__name__ == "press" else "button"
+            if target in positional and target in kwargs and positional[target] != kwargs[target]:
+                params["action"] = None  # stop without guessing which input to release
+            elif "action" in positional and "action" in kwargs and str(positional["action"]).strip().casefold() == "up":
+                params["action"] = "up"
+            abort = win32_input.capture_release(run._session_id, method.__name__, params,
+                                                guard_gesture=True)
+            gui_overlay.task_book().check()
+        try:
+            result = method(run, *args, **kwargs)
+            if abort and isinstance(result, dict) and result.get("ok") is False:
+                run._halt_payload = abort()
+                raise ScriptCancelledError(run._halt_payload)
+            return result
+        except (gui_overlay.TargetChangedError, gui_overlay.UserCancelledError) as exc:
+            run._halt_payload = dict(exc.payload)
+            raise ScriptCancelledError(run._halt_payload) from None
+        except (ScriptTimeoutError, ScriptActionLimitError) as exc:
+            run._remember_limit(exc)
+            raise
+        except (ScriptCancelledError, ScriptDesktopBusyError) as exc:
+            if run._halt_payload is None:
+                run._halt_payload = dict(exc.payload)
+            raise
+        except Exception as exc:
+            if not abort:
+                raise
+            run._halt_payload = abort()
+            raise ScriptCancelledError(run._halt_payload) from exc
+    return call
+
+
+def _bind_live_methods(cls):
+    # Redirect before any method reads a cached target, binding or deadline.
+    # OfficeFacade delegates through _invoke, so that path is covered too.
+    for name, member in list(vars(cls).items()):
+        if (name == "_invoke" or not name.startswith("_")) and inspect.isfunction(member):
+            setattr(cls, name, _live_method(member))
+    return cls
+
+
+@_bind_live_methods
 class GuiFacade:
     """
     Concise desktop automation facade injected as `gui` into `gui_script`.
@@ -1301,6 +1417,12 @@ class GuiFacade:
         """Native Windows Office background COM facade (`gui.office`)."""
         return self._office
 
+    def _remember_limit(self, exc):
+        if self._halt_payload is None:
+            code = "SCRIPT_TIMEOUT" if isinstance(exc, ScriptTimeoutError) else "SCRIPT_ACTION_LIMIT"
+            self._halt_payload = dict(ok=False, error_code=code, message=str(exc), retryable=False,
+                                      do_not_retry=True, partial_execution=bool(self.action_count))
+
     def _remaining_s(self) -> float:
         return self._deadline - time.monotonic()
 
@@ -1311,6 +1433,7 @@ class GuiFacade:
         mutating: bool = False,
         window_id: str | None = None,
         app: str | None = None,
+        wait_ms: float | None = None,
     ) -> None:
         if self._halt_payload is not None:
             raise ScriptCancelledError(self._halt_payload)
@@ -1322,13 +1445,22 @@ class GuiFacade:
             raise ScriptActionLimitError(self._max_actions, name)
         self.action_count += 1
         self.action_names.append(name)
+        if not mutating and name not in ("set_task", "status"):
+            before_read = self._bindings.get("before_read")
+            if before_read is not None:
+                before_read(name, wait_ms)
         if window_id and isinstance(window_id, str) and window_id.startswith("w-"):
             self.last_window_id = window_id
         if app and isinstance(app, str) and app.strip():
             self.last_app = app.strip()
         if mutating:
             self.mutating_count += 1
-            self._on_before_mutating(f"script:{name}", self.last_window_id, self.last_app)
+            try:
+                self._on_before_mutating(f"script:{name}", window_id, self.last_app)
+            except (gui_overlay.TargetChangedError, gui_overlay.DesktopBusyError, gui_overlay.UserCancelledError) as exc:
+                self._halt_payload = dict(exc.payload)
+                raise ScriptCancelledError(self._halt_payload) from None
+        check_dispatch_deadline()
         try:
             gui_overlay.heartbeat(session_id=self._session_id)
         except Exception:
@@ -1370,19 +1502,13 @@ class GuiFacade:
         _app: str | None = None,
         **kwargs,
     ) -> Any:
-        # Persistent scripts may save e.g. p = gui.press. Route bound methods
-        # through the live run so deadlines, action counts and leases agree.
-        active = getattr(_ACTIVE_CALL, "facade", None)
-        if active is not None and active is not self:
-            return active._invoke(binding_key, action_label, _mutating=_mutating,
-                                  _window_id=_window_id, _app=_app, **kwargs)
         fn = self._bindings.get(binding_key)
         if fn is None:
             raise RuntimeError(f"GUI capability '{binding_key}' is not available in this runtime.")
-        self._pre_call(action_label, mutating=_mutating, window_id=_window_id, app=_app)
+        self._pre_call(action_label, mutating=_mutating, window_id=_window_id, app=_app, wait_ms=kwargs.get("ms"))
         try:
             res = fn(**kwargs)
-        except gui_overlay.UserCancelledError as exc:
+        except (gui_overlay.UserCancelledError, gui_overlay.TargetChangedError) as exc:
             self._halt_payload = dict(exc.payload)
             raise ScriptCancelledError(exc.payload) from None
         except gui_overlay.DesktopBusyError as exc:
@@ -1423,7 +1549,7 @@ class GuiFacade:
 
     # --- Sleep / Wait ---
     def sleep(self, seconds: float) -> None:
-        self._pre_call("sleep", mutating=False)
+        self._pre_call("sleep", mutating=False, wait_ms=float(seconds) * 1000)
         self._on_sleep(float(seconds))
 
     def wait(self, ms: int | None = None, timeout_ms: int = 10000, **kwargs) -> Any:
@@ -1556,11 +1682,12 @@ class GuiFacade:
     def extract_text(self, window_id: Any = None, scroll_pages: int = 1, **kwargs) -> Any:
         wid = _unwrap_window_id(window_id)
         pages = max(1, min(10, int(scroll_pages or 1)))
-        is_mut = pages > 1
+        # The first UIA read can already contain the full document. Actual
+        # paging enters the shared foreground guard through gui_scroll.
         return self._invoke(
             "extract_text",
             "extract_text",
-            _mutating=is_mut,
+            _mutating=False,
             _window_id=wid,
             window_id=wid,
             scroll_pages=pages,
@@ -1981,7 +2108,7 @@ class GuiFacade:
         wid = None if window_id is _NO_INPUT_TARGET else _checked_window_id(window_id)
         return self._invoke(
             "press",
-            "press",
+            "key_up" if action == "up" else "press",
             _mutating=True,
             _window_id=wid,
             key=key,
@@ -2287,23 +2414,99 @@ _SESSIONS_LOCK = threading.RLock()
 _SESSIONS: dict[str, dict[str, Any]] = {}
 _SESSION_META: dict[str, dict[str, Any]] = {}
 _SESSION_RUN_LOCKS: dict[str, threading.RLock] = {}
+_SESSION_OWNERS: dict[str, Any] = {}
+_SESSION_USERS: dict[str, int] = {}
+
+
+def _discard_locked(sid):
+    _SESSIONS.pop(sid, None)
+    _SESSION_META.pop(sid, None)
+    _SESSION_OWNERS.pop(sid, None)
+    if not _SESSION_USERS.get(sid):
+        _SESSION_RUN_LOCKS.pop(sid, None)
+
+
+def release_namespace(owner):
+    """An old run's cleanup must never discard a newer run's state."""
+    with _SESSIONS_LOCK:
+        if _SESSION_OWNERS.get(owner.session) == owner:
+            _discard_locked(owner.session)
+
+
+@contextmanager
+def _acquire_namespace(lock, book, owner, budget):
+    """Time queued on another script counts against the same absolute deadline."""
+    if budget is None:
+        with lock:
+            yield
+        return
+    start, ticks, seconds = budget
+    deadline = start + seconds
+
+    def remaining():
+        gui_overlay.check_cancelled()
+        book.check(owner)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise ScriptTimeoutError(seconds, (time.perf_counter() - ticks) * 1000)
+        return left
+
+    while not lock.acquire(timeout=min(0.025, remaining())):
+        pass
+    previous = getattr(_ACTIVE_CALL, "budget", None)
+    try:
+        remaining()
+        _ACTIVE_CALL.budget = budget
+        yield
+    finally:
+        _ACTIVE_CALL.budget = previous
+        lock.release()
+
+
+def script_budget(seconds):
+    return (time.monotonic(), time.perf_counter(), max(MIN_TIMEOUT_S, min(MAX_TIMEOUT_S, float(seconds))))
+
+
+@contextmanager
+def use_namespace(book, owner, *, budget=None):
+    sid = owner.session
+    book.allow_idle(owner, SESSION_IDLE_TTL_S)
+    with book.borrow(("script", owner), owner) as retain:
+        with _SESSIONS_LOCK:
+            _SESSION_USERS[sid] = _SESSION_USERS.get(sid, 0) + 1
+            lock = _get_session_run_lock(sid)
+        try:
+            # Include reads and resets in the same critical section as writes.
+            with _acquire_namespace(lock, book, owner, budget):
+                book.check(owner)
+                with _SESSIONS_LOCK:
+                    if _SESSION_OWNERS.get(sid) not in (None, owner):
+                        _discard_locked(sid)
+                    _SESSION_OWNERS[sid] = owner
+                retain(lambda: release_namespace(owner))
+                yield
+        finally:
+            with _SESSIONS_LOCK:
+                _SESSION_USERS[sid] -= 1
+                if not _SESSION_USERS[sid]:
+                    del _SESSION_USERS[sid]
+                _prune_stale_sessions_locked(time.monotonic())
 
 
 def _prune_stale_sessions_locked(now: float) -> None:
     stale = [
         sid
         for sid, meta in _SESSION_META.items()
-        if (now - float(meta.get("last_used", now))) > SESSION_IDLE_TTL_S
+        if not _SESSION_USERS.get(sid) and (now - float(meta.get("last_used", now))) > SESSION_IDLE_TTL_S
     ]
     for sid in stale:
-        _SESSIONS.pop(sid, None)
-        _SESSION_META.pop(sid, None)
-        _SESSION_RUN_LOCKS.pop(sid, None)
+        _discard_locked(sid)
     while len(_SESSIONS) > MAX_SESSIONS:
-        oldest_sid = min(_SESSION_META.items(), key=lambda kv: float(kv[1].get("last_used", 0.0)))[0]
-        _SESSIONS.pop(oldest_sid, None)
-        _SESSION_META.pop(oldest_sid, None)
-        _SESSION_RUN_LOCKS.pop(oldest_sid, None)
+        idle = (s for s in _SESSION_META if not _SESSION_USERS.get(s))
+        oldest_sid = min(idle, key=lambda s: float(_SESSION_META[s].get("last_used", 0.0)), default=None)
+        if oldest_sid is None:
+            break
+        _discard_locked(oldest_sid)
 
 
 def _get_session_run_lock(session_id: str) -> threading.RLock:
@@ -2345,7 +2548,10 @@ def clear_all_sessions() -> int:
         n = len(_SESSIONS)
         _SESSIONS.clear()
         _SESSION_META.clear()
-        _SESSION_RUN_LOCKS.clear()
+        _SESSION_OWNERS.clear()
+        for key in tuple(_SESSION_RUN_LOCKS):
+            if not _SESSION_USERS.get(key):
+                _SESSION_RUN_LOCKS.pop(key)
         return n
 
 
@@ -2371,7 +2577,8 @@ def execute_script(
     and structured error fields (`error_code`, `error`, plus cancel/busy payload).
     """
     sid = gui_overlay.normalize_session_id(session_id)
-    eff_timeout = max(MIN_TIMEOUT_S, min(MAX_TIMEOUT_S, float(timeout_s)))
+    start, t0, eff_timeout = getattr(_ACTIVE_CALL, "budget", None) or script_budget(timeout_s)
+    deadline = start + eff_timeout
     eff_max_actions = max(MIN_MAX_ACTIONS, min(MAX_MAX_ACTIONS, int(max_actions)))
 
     run_lock = _get_session_run_lock(sid)
@@ -2385,8 +2592,6 @@ def execute_script(
             meta = _SESSION_META.setdefault(sid, {"last_used": now, "runs": 0})
             meta["last_used"] = now
 
-        t0 = time.perf_counter()
-        deadline = time.monotonic() + eff_timeout
         stdout_buf = io.StringIO()
 
         def _check_cancelled() -> None:
@@ -2395,6 +2600,9 @@ def execute_script(
                     gui_overlay.check_cancelled()
                 except gui_overlay.UserCancelledError as exc:
                     raise ScriptCancelledError(exc.payload) from None
+            if not gui_overlay.task_book().valid_call():
+                raise ScriptCancelledError({"ok": False, "error_code": "TASK_ENDED", "do_not_retry": True,
+                                            "message": "The task ended. Verify earlier actions before continuing."})
 
         def _interruptible_sleep(seconds: float) -> None:
             dur = max(0.0, float(seconds))
@@ -2463,7 +2671,7 @@ def execute_script(
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
             }
 
-        safe_modules = _build_safe_modules(_interruptible_sleep)
+        safe_modules = _build_safe_modules(_active_sleep)
         safe_builtins = _build_safe_builtins(safe_modules, stdout_buf)
 
         def _noop_mutating(_label: str, _wid: str | None, _app: str | None) -> None:
@@ -2485,19 +2693,50 @@ def execute_script(
         ns["__builtins__"] = safe_builtins
         ns["gui"] = facade
         ns[_RETURN_SIG_NAME] = _ScriptReturnSignal
+        ns[_FINALLY_CHECK_NAME] = check_dispatch_deadline
         ns.pop(_LAST_EXPR_VAR, None)
         for mod_name, mod_proxy in safe_modules.items():
             ns[mod_name] = mod_proxy
 
-        # Line trace scoped ONLY to `<gui_script>` frames: guarantees <1ms Esc abort & hard timeout
+        # Check only script frames. Native work checks its own dispatch boundaries.
+        ticks = 0
+
         def _trace_fn(frame, event, _arg):
+            nonlocal ticks
             if frame.f_code.co_filename != _SCRIPT_FILENAME:
                 return None
+            if (event == "exception" and facade._halt_payload is None
+                    and isinstance(_arg[1], Exception)):
+                # A generator return is a traced StopIteration on some CPython
+                # versions. Exclude only the instructions which consume it.
+                # An explicit next() without a default still fails at CALL.
+                if (isinstance(_arg[1], StopIteration) and frame.f_lasti >= 0
+                        and opcode.opname[frame.f_code.co_code[frame.f_lasti]]
+                        in ("FOR_ITER", "YIELD_FROM", "SEND", "END_SEND")):
+                    return _trace_fn
+                # Argument unpacking (including duplicate **kwargs) can fail
+                # before Python ever invokes the release method. Do not infer
+                # the intended receiver from a TypeError or a source string.
+                import win32_input
+                if win32_input.fence_script_input(sid, gui_overlay.task_book().valid_call):
+                    facade._halt_payload = dict(
+                        ok=False, error_code="INPUT_PAIR_INTERRUPTED", do_not_retry=True,
+                        retryable=False, partial_execution=True,
+                        message="An exception interrupted held input. Check the target before continuing.")
             if event in ("line", "call"):
+                # Give the hook thread a chance to run in tight Python loops,
+                # even on systems with a long scheduler quantum.
+                ticks += 1
+                if ticks == 16384:
+                    ticks = 0
+                    gui_overlay.input_signal().wait(.0001)
+                    _check_cancelled()
                 if gui_overlay.is_cancelled():
                     _check_cancelled()
                 if time.monotonic() >= deadline:
-                    raise ScriptTimeoutError(eff_timeout, (time.perf_counter() - t0) * 1000.0)
+                    timeout = ScriptTimeoutError(eff_timeout, (time.perf_counter() - t0) * 1000.0)
+                    facade._remember_limit(timeout)
+                    raise timeout
             return _trace_fn
 
         ok = True
@@ -2528,6 +2767,8 @@ def execute_script(
         prev_trace = sys.gettrace()
         sys.settrace(_trace_fn)
         try:
+            if reserve := bindings.get("reserve_session"):
+                reserve()
             exec(compiled, ns, ns)
             if captures_last_expr and _LAST_EXPR_VAR in ns:
                 ret_val = ns.pop(_LAST_EXPR_VAR, None)
@@ -2608,11 +2849,19 @@ def execute_script(
                 _ACTIVE_BOUNDS_RESOLVER[tid] = prev_resolver
             ns.pop(_LAST_EXPR_VAR, None)
             ns.pop(_RETURN_SIG_NAME, None)
+            ns.pop(_FINALLY_CHECK_NAME, None)
             with _SESSIONS_LOCK:
                 if sid in _SESSION_META:
                     _SESSION_META[sid]["last_used"] = time.monotonic()
                     _SESSION_META[sid]["runs"] = int(_SESSION_META[sid].get("runs", 0)) + 1
 
+        if ok and facade._halt_payload is None:
+            try:
+                _check_cancelled()
+            except ScriptCancelledError as exc:
+                facade._halt_payload = dict(exc.payload)
+            if time.monotonic() >= deadline:
+                facade._remember_limit(ScriptTimeoutError(eff_timeout, (time.perf_counter() - t0) * 1000.0))
         if facade._halt_payload is not None:
             ok, ret_val = False, None
             cancelled_payload = facade._halt_payload
