@@ -14392,7 +14392,7 @@ $pv=Select-ExcelInstance $p @('Excel.Application') '' 'Q4'
 
 
 @contextmanager
-def _uia3_test_window(*, large=False, nested_item=False):
+def _uia3_test_window(*, large=False, nested_item=False, read_only=False):
     """Non-activating WPF provider. Test messages only target this child process's own HWND."""
     import ctypes
 
@@ -14473,6 +14473,14 @@ foreach ($row in 1..4100) {
 $group.Content=$items
 [void]$p.Children.Add($group)
 }
+if ([Boolean]::Parse('READ_ONLY_DOC')) {
+    $doc=[Windows.Controls.RichTextBox]::new()
+    [Windows.Automation.AutomationProperties]::SetAutomationId($doc,'readOnlyDoc')
+    $doc.IsReadOnly=$true
+    $doc.Height=33
+    $doc.AppendText('Read only')
+    [void]$p.Children.Add($doc)
+}
 $w.Content=$p
 $hook=[Windows.Interop.HwndSourceHook]{
     param([IntPtr]$hwnd,[int]$msg,[IntPtr]$wp,[IntPtr]$lp,[ref]$handled)
@@ -14484,14 +14492,6 @@ $hook=[Windows.Interop.HwndSourceHook]{
             4 { $p.Children.Remove($extra) }
             5 { $p.Children.Remove($buttons[0]) }
             6 { $p.Children.Remove($buttons[1]) }
-            7 {
-                $doc=[Windows.Controls.RichTextBox]::new()
-                [Windows.Automation.AutomationProperties]::SetAutomationId($doc,'readOnlyDoc')
-                $doc.IsReadOnly=$true
-                $doc.Height=33
-                $doc.AppendText('Read only')
-                [void]$p.Children.Add($doc)
-            }
             8 { $list.ScrollIntoView($list.Items[15]) }
             14 {
                 $box.IsChecked=$true
@@ -14539,6 +14539,7 @@ $w.Show()
 [Windows.Threading.Dispatcher]::Run()
 """
     source = source.replace("BIG_ARCHIVE", str(large)).replace("NESTED_ITEM", str(nested_item))
+    source = source.replace("READ_ONLY_DOC", str(read_only))
     encoded = base64.b64encode(source.encode("utf-16le")).decode("ascii")
     proc = subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive", "-STA",
                              "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
@@ -15160,13 +15161,14 @@ class TestGroup32V290PersistentUia3RuntimeIdAndEvents(unittest.TestCase):
             self.driver.assert_not_called()
 
     def test_text_pattern_read_only_document_rejects_all_input(self):
-        with _uia3_test_window() as (wid, change), \
+        # Initialize WPF RichTextBox before ContentRendered. Its first construction
+        # can block the provider's dispatcher while UIA is subscribing on ARM64.
+        with _uia3_test_window(read_only=True) as (wid, _), \
                 mock.patch.object(mcp_server, "_ensure_foreground") as activate, \
                 mock.patch.object(gui_assist, "clipboard_backup") as clipboard, \
                 mock.patch.object(win32_input, "type_unicode") as send, \
                 mock.patch.object(win32_input, "press_key") as press:
             self.status()
-            change(7)
             found = mcp_server.gui_wait(window_id=wid, native_id="readOnlyDoc", element_appear=True, timeout_ms=2000)
             self.assertTrue(found["ok"], found)
             self.assertEqual(found["match"]["role"], "document")
@@ -15174,7 +15176,7 @@ class TestGroup32V290PersistentUia3RuntimeIdAndEvents(unittest.TestCase):
                 result = mcp_server.gui_smart_input("No", ref=found["ref_id"], mode=mode,
                                                     allow_paste=True, clear=True, press_enter=True)
                 self.assertEqual(result["error"]["code"], "NOT_EDITABLE")
-            for method in (activate, clipboard, send, press):
+            for method in (activate, clipboard, send, press, self.driver):
                 method.assert_not_called()
 
     def test_explicit_realize_scrolls_already_loaded_offscreen_item(self):
